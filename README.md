@@ -6,8 +6,6 @@ profile with a Workers AI LLM, and pushes only the good matches to Telegram with
 into future classifications. A 1-minute cron trigger stays as a watchdog that re-arms the alarm and falls back to a
 direct cycle if the poller is ever down.
 
-It supersedes an earlier Python/Docker prototype, which was archived locally outside this repo.
-
 ```
 Durable Object alarm (~20 s) ──► runCycle ──► D1 (seen deals, classifier cache, feedback, mutes, prefs)
                                       ├──► OzBargain /api/live?last=<ts>
