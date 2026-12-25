@@ -564,6 +564,52 @@ describe("scheduled heartbeat and poller admin", () => {
     expect(deal?.title).toContain("Samsung 990 Pro 2TB SSD");
   });
 
+  it("throttles cron fallback feed alerts until three consecutive failed cycles", async () => {
+    const db = new MemoryD1();
+    const { namespace } = fakePollerNamespace([], () => {
+      throw new Error("poller unavailable");
+    });
+    const env = makeEnv(db, { POLLER: namespace });
+    const messages: string[] = [];
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+        const url = String(input);
+        if (url.includes("api.telegram.org")) {
+          if (url.endsWith("/sendMessage")) {
+            const body = JSON.parse(String(init?.body ?? "{}")) as { text?: string };
+            messages.push(String(body.text ?? ""));
+          }
+          return new Response(
+            JSON.stringify({
+              ok: true,
+              result: url.endsWith("/getWebhookInfo")
+                ? { url: "https://x.test/telegram/webhook", pending_update_count: 0 }
+                : { message_id: 1 },
+            }),
+            { status: 200, headers: { "content-type": "application/json" } },
+          );
+        }
+        throw new Error("The operation was aborted due to timeout");
+      }),
+    );
+
+    const runCron = async () => {
+      const { ctx, flush } = waitUntilContext();
+      await worker.scheduled!(scheduledController(Date.now()), env, ctx);
+      await flush();
+    };
+    const feedAlerts = () => messages.filter((m) => m.includes("OzBargain feed failed"));
+
+    await runCron();
+    await runCron();
+    expect(feedAlerts()).toHaveLength(0);
+    await runCron();
+    expect(feedAlerts()).toHaveLength(1);
+    await runCron();
+    expect(feedAlerts()).toHaveLength(1);
+  });
+
   it("does nothing in cron when the poller is disabled by admin", async () => {
     const db = new MemoryD1();
     const { namespace } = fakePollerNamespace(

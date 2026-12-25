@@ -320,9 +320,12 @@ Every cycle logs one JSON summary (visible with `npx wrangler tail`) such as
 
 Every cron heartbeat (once a minute) checks:
 
-- **Poller issues:** the poller keeps recent issues for an hour (cycle crash, 2+ AI classification errors in one cycle,
-  permanently failed Telegram alerts, OzBargain feed errors) and exposes them as `recent_issues` on `/admin/poller`.
-  If the poller is unreachable, the cron heartbeat runs a cycle directly and reports that too.
+- **Poller issues:** transient failures are logged (`last_error`, `last_feed_error`, counters on `/admin/poller`) but only
+  raised in `recent_issues` once they persist: feed errors after 3 consecutive failed cycles (~60 s), cycle crashes and
+  classifier-failure cycles after 2 in a row (~40 s). Active issues (`feed_error`, `classifier_errors`,
+  `poller_cycle_crashed`) clear on the first clean cycle; permanently failed Telegram alerts remain visible for an hour.
+  The cron fallback applies the same consecutive thresholds (stored in D1 `kv` as `cron_issue_streaks`). If the poller is
+  unreachable, the cron heartbeat runs a cycle directly and reports that too.
 - **Telegram webhook:** every `WEBHOOK_CHECK_INTERVAL_SECONDS` (default 5 min) it calls `getWebhookInfo`; if the webhook
   is missing or points somewhere other than `${PUBLIC_BASE_URL}/telegram/webhook`, it re-registers it automatically using
   `TELEGRAM_WEBHOOK_SECRET`. Recent Telegram delivery errors are also reported.

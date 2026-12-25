@@ -13,7 +13,13 @@ import { buildShopperState } from "./learning";
 import { fetchLive } from "./ozbargain";
 import { defaultLogger, MAX_CONSECUTIVE_CLASSIFIER_ERRORS, runCycle } from "./pipeline";
 import { maybeSendSummaries } from "./summary";
-import { DealPoller, POLLER_INSTANCE_NAME } from "./poller";
+import {
+  CLASSIFIER_ALERT_AFTER_CYCLES,
+  CRASH_ALERT_AFTER_FAILURES,
+  DealPoller,
+  FEED_ALERT_AFTER_FAILURES,
+  POLLER_INSTANCE_NAME,
+} from "./poller";
 import { localParts } from "./schedule";
 import { Repo } from "./repo";
 import { TelegramClient, webhookSecretMatches } from "./telegram";
@@ -115,9 +121,10 @@ async function maybeRunRetention(env: Env, config: AppConfig, now: number): Prom
  */
 async function heartbeat(env: Env, now: number): Promise<void> {
   const config = loadConfig(env);
+  const repo = new Repo(env.DB);
   const problems: HealthProblem[] = [];
   try {
-    await new Repo(env.DB).setKV("last_heartbeat_at", String(now));
+    await repo.setKV("last_heartbeat_at", String(now));
   } catch {
     // liveness write is best-effort
   }
@@ -173,13 +180,25 @@ async function heartbeat(env: Env, now: number): Promise<void> {
     return;
   }
 
+  const streaks = { feed: 0, classifier: 0, crash: 0 };
+  try {
+    const raw = await repo.getKV("cron_issue_streaks");
+    if (raw) Object.assign(streaks, JSON.parse(raw) as Partial<typeof streaks>);
+  } catch {
+    // start counters fresh if state is unreadable
+  }
   try {
     const summary = await runCycle(env, now);
     defaultLogger("info", "cycle complete", { source: "cron", ...summary });
-    if (summary.classifier_errors >= MAX_CONSECUTIVE_CLASSIFIER_ERRORS) {
+    const feedFailed = summary.feed.startsWith("error:");
+    const classifierFailed = summary.classifier_errors >= MAX_CONSECUTIVE_CLASSIFIER_ERRORS;
+    streaks.feed = feedFailed ? streaks.feed + 1 : 0;
+    streaks.classifier = classifierFailed ? streaks.classifier + 1 : 0;
+    streaks.crash = 0;
+    if (classifierFailed && streaks.classifier >= CLASSIFIER_ALERT_AFTER_CYCLES) {
       problems.push({
         key: "classifier_errors",
-        message: `Workers AI classification failed ${summary.classifier_errors} times in one cycle`,
+        message: `Workers AI classification failed in ${streaks.classifier} consecutive cron fallback cycles`,
       });
     }
     if (summary.notifications_failed > 0) {
@@ -188,19 +207,27 @@ async function heartbeat(env: Env, now: number): Promise<void> {
         message: `${summary.notifications_failed} Telegram alert(s) failed permanently`,
       });
     }
-    if (summary.feed.startsWith("error:")) {
+    if (feedFailed && streaks.feed >= FEED_ALERT_AFTER_FAILURES) {
       problems.push({
         key: "feed_error",
-        message: `OzBargain feed error: ${summary.feed.slice(0, 200)}`,
+        message: `OzBargain feed failed ${streaks.feed} cron fallback cycles in a row: ${summary.feed.slice(0, 180)}`,
       });
     }
   } catch (err) {
     const message = errorMessage(err);
     defaultLogger("error", "scheduled cycle crashed", { error: message });
-    problems.push({
-      key: "cron_cycle_crashed",
-      message: `cron fallback cycle crashed: ${message}`,
-    });
+    streaks.crash += 1;
+    if (streaks.crash >= CRASH_ALERT_AFTER_FAILURES) {
+      problems.push({
+        key: "cron_cycle_crashed",
+        message: `cron fallback cycle failed ${streaks.crash} times in a row: ${message}`,
+      });
+    }
+  }
+  try {
+    await repo.setKV("cron_issue_streaks", JSON.stringify(streaks));
+  } catch {
+    // counter persistence is best-effort
   }
   await sendHealthAlerts(env, config, now, problems);
   await maybeSendSummaries(env, config, now);

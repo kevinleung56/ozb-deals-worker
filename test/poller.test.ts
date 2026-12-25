@@ -135,7 +135,117 @@ describe("DealPoller alarm", () => {
     expect(storage.alarm!).toBeLessThanOrEqual(after + 20_000 + 5);
   });
 
-  it("keeps the alarm chain alive when the cycle throws", async () => {
+  it("only raises feed_error after three consecutive feed failures and resets on recovery", async () => {
+    const db = new MemoryD1();
+    const storage = new FakeDurableStorage();
+    const poller = makePoller(storage, pollerEnv(db));
+    let fail = true;
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async () => {
+        if (fail) throw new Error("The operation was aborted due to timeout");
+        return new Response(
+          JSON.stringify({ timestamp: Math.floor(Date.now() / 1000), records: [] }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        );
+      }),
+    );
+    const status = async () =>
+      (await (await poller.fetch(new Request("https://poller/status"))).json()) as {
+        recent_issues: Array<{ key: string }>;
+        consecutive_feed_failures: number;
+      };
+
+    await poller.alarm();
+    await poller.alarm();
+    expect((await status()).consecutive_feed_failures).toBe(2);
+    expect((await status()).recent_issues.some((i) => i.key === "feed_error")).toBe(false);
+
+    await poller.alarm();
+    expect((await status()).consecutive_feed_failures).toBe(3);
+    expect((await status()).recent_issues.some((i) => i.key === "feed_error")).toBe(true);
+
+    fail = false;
+    await poller.alarm();
+    expect((await status()).consecutive_feed_failures).toBe(0);
+    expect((await status()).recent_issues.some((i) => i.key === "feed_error")).toBe(false);
+  });
+
+  it("raises classifier_errors only after two consecutive failed cycles and clears on recovery", async () => {
+    const db = new MemoryD1();
+    const storage = new FakeDurableStorage();
+    let aiFail = true;
+    const env = pollerEnv(db, {
+      AI: {
+        run: async () => {
+          if (aiFail) throw new Error("AI unavailable");
+          return {
+            response: JSON.stringify({
+              verdict: "alert",
+              confidence: 0.9,
+              match: 4,
+              category: "electronics",
+            }),
+            usage: { prompt_tokens: 600, completion_tokens: 24 },
+          };
+        },
+      },
+    });
+    const poller = makePoller(storage, env);
+    let nextId = 5201;
+    let fail = true;
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async () => {
+        const now = Math.floor(Date.now() / 1000);
+        const records = fail
+          ? [
+              {
+                action: "Post",
+                type: "Deal",
+                title: `Samsung 990 Pro 2TB SSD $149 @ Amazon AU`,
+                link: `/node/${nextId++}`,
+                timestamp: now - 5,
+              },
+              {
+                action: "Post",
+                type: "Deal",
+                title: `LG C4 55 inch OLED TV $1499 @ JB Hi-Fi`,
+                link: `/node/${nextId++}`,
+                timestamp: now - 5,
+              },
+            ]
+          : [];
+        return new Response(JSON.stringify({ timestamp: now, records }), {
+          status: 200,
+          headers: { "content-type": "application/json" },
+        });
+      }),
+    );
+    const status = async () =>
+      (await (await poller.fetch(new Request("https://poller/status"))).json()) as {
+        recent_issues: Array<{ key: string }>;
+        consecutive_classifier_failure_cycles: number;
+        last_summary: { classifier_errors: number };
+      };
+
+    await poller.alarm();
+    expect((await status()).last_summary.classifier_errors).toBe(2);
+    expect((await status()).consecutive_classifier_failure_cycles).toBe(1);
+    expect((await status()).recent_issues.some((i) => i.key === "classifier_errors")).toBe(false);
+
+    await poller.alarm();
+    expect((await status()).consecutive_classifier_failure_cycles).toBe(2);
+    expect((await status()).recent_issues.some((i) => i.key === "classifier_errors")).toBe(true);
+
+    fail = false;
+    aiFail = false;
+    await poller.alarm();
+    expect((await status()).consecutive_classifier_failure_cycles).toBe(0);
+    expect((await status()).recent_issues.some((i) => i.key === "classifier_errors")).toBe(false);
+  });
+
+  it("only records poller_cycle_crashed after two consecutive crashes", async () => {
     const broken = {
       DB: {
         prepare() {
@@ -148,12 +258,15 @@ describe("DealPoller alarm", () => {
     const poller = makePoller(storage, broken);
 
     await expect(poller.alarm()).resolves.toBeUndefined();
-
-    const state = (await storage.get<Record<string, unknown>>("state"))!;
+    let state = (await storage.get<Record<string, unknown>>("state"))!;
     expect(state.runs).toBe(1);
     expect(state.consecutiveErrors).toBe(1);
-    expect(String(state.lastError)).toContain("D1 unavailable");
+    expect(state.issues ?? []).toEqual([]);
     expect(storage.alarm).not.toBeNull();
+
+    await expect(poller.alarm()).resolves.toBeUndefined();
+    state = (await storage.get<Record<string, unknown>>("state"))!;
+    expect(state.consecutiveErrors).toBe(2);
     expect(state.issues).toEqual([
       expect.objectContaining({
         key: "poller_cycle_crashed",
