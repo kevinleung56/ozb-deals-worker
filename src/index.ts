@@ -1,5 +1,6 @@
 /** Worker entry point: fetch routes + scheduled cron handler. */
 import {
+  autoSyncTelegramCommands,
   checkTelegramWebhook,
   sendHealthAlerts,
   syncTelegramCommands,
@@ -115,6 +116,11 @@ async function maybeRunRetention(env: Env, config: AppConfig, now: number): Prom
 async function heartbeat(env: Env, now: number): Promise<void> {
   const config = loadConfig(env);
   const problems: HealthProblem[] = [];
+  try {
+    await new Repo(env.DB).setKV("last_heartbeat_at", String(now));
+  } catch {
+    // liveness write is best-effort
+  }
   let handled = false;
   const stub = pollerStub(env);
   if (stub) {
@@ -159,6 +165,7 @@ async function heartbeat(env: Env, now: number): Promise<void> {
 
   problems.push(...(await checkTelegramWebhook(env, config, now)));
   problems.push(...(await storedHealthProblems(env, now)));
+  await autoSyncTelegramCommands(env, config, now);
   if (handled) {
     await sendHealthAlerts(env, config, now, problems);
     await maybeSendSummaries(env, config, now);
@@ -395,6 +402,20 @@ export default {
 
     if ((path === "/" || path === "/health") && request.method === "GET") {
       return json({ ok: true, service: "ozb-deals-worker" });
+    }
+    if (path === "/health/deep" && request.method === "GET") {
+      let lastHeartbeat: number | null = null;
+      try {
+        lastHeartbeat = await new Repo(env.DB).getIntKV("last_heartbeat_at");
+      } catch {
+        // treat D1 errors as unhealthy
+      }
+      const now = nowSeconds();
+      const fresh = lastHeartbeat !== null && now - lastHeartbeat <= 300;
+      return json(
+        { ok: fresh, last_heartbeat_at: lastHeartbeat, max_age_seconds: 300 },
+        fresh ? 200 : 503,
+      );
     }
     const config = loadConfig(env);
     if (path === "/telegram/webhook" && request.method === "POST") {

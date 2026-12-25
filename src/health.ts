@@ -49,6 +49,16 @@ export async function sendHealthAlerts(
   return sent;
 }
 
+export function commandsHash(): string {
+  const payload = JSON.stringify(BOT_COMMANDS);
+  let hash = 2166136261;
+  for (let i = 0; i < payload.length; i += 1) {
+    hash ^= payload.charCodeAt(i);
+    hash = Math.imul(hash, 16777619);
+  }
+  return (hash >>> 0).toString(16);
+}
+
 /** Register the Telegram "/" command menu; throttled to once per day unless forced. */
 export async function syncTelegramCommands(
   env: Env,
@@ -67,6 +77,7 @@ export async function syncTelegramCommands(
     await tg.setMyCommands(BOT_COMMANDS);
     try {
       await repo.setKV("telegram_commands_synced_at", String(now));
+      await repo.setKV("telegram_commands_hash", commandsHash());
     } catch (err) {
       defaultLogger("warn", "could not record command menu sync time", {
         error: errorMessage(err),
@@ -75,6 +86,21 @@ export async function syncTelegramCommands(
     return true;
   } catch (err) {
     defaultLogger("warn", "telegram command menu sync failed", { error: errorMessage(err) });
+    return false;
+  }
+}
+
+export async function autoSyncTelegramCommands(
+  env: Env,
+  config: AppConfig,
+  now: number,
+): Promise<boolean> {
+  if (!config.telegramBotToken || !config.publicBaseUrl) return false;
+  try {
+    const repo = new Repo(env.DB);
+    if ((await repo.getKV("telegram_commands_hash")) === commandsHash()) return false;
+    return await syncTelegramCommands(env, config, now, true);
+  } catch {
     return false;
   }
 }

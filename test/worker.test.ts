@@ -79,12 +79,19 @@ afterEach(() => {
 
 describe("worker HTTP routes", () => {
   it("serves health without auth and 404s unknown routes", async () => {
-    const env = makeEnv(new MemoryD1());
+    const db = new MemoryD1();
+    const env = makeEnv(db);
     const health = await worker.fetch(new Request("https://x.test/health"), env);
     expect(health.status).toBe(200);
     expect(await health.json()).toMatchObject({ ok: true, service: "ozb-deals-worker" });
     const missing = await worker.fetch(new Request("https://x.test/nope"), env);
     expect(missing.status).toBe(404);
+    const staleDeep = await worker.fetch(new Request("https://x.test/health/deep"), env);
+    expect(staleDeep.status).toBe(503);
+    const now = Math.floor(Date.now() / 1000);
+    await new Repo(db.asD1()).setKV("last_heartbeat_at", String(now));
+    const freshDeep = await worker.fetch(new Request("https://x.test/health/deep"), env);
+    expect(freshDeep.status).toBe(200);
   });
 
   it("rejects webhook calls with a missing or wrong secret", async () => {

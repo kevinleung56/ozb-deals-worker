@@ -293,14 +293,22 @@ cycle:
 
 - **Delayed `maybe` second-pass:** a `maybe` verdict gets one recheck after `MAYBE_RECHECK_SECONDS` (default 30 min). If
   metadata is fresh and not expired/stale, and community signal is strong (`votesUp >= 5`, net `votesUp - votesDown >= 5`,
-  `votesUp > votesDown`), the classification is promoted to `alert`, a notification is queued (duplicate-checked) and
-  `maybe_promoted` increments. Clear `alert` matches still go out immediately.
+  `votesUp > votesDown`), it also passes the same new-low price gate and duplicate check, then the classification is
+  promoted to `alert`, a notification is queued and `maybe_promoted` increments. Missing metadata at recheck retries once
+  (10 min) before giving up; terminal `maybe_rechecks` rows are pruned by retention. Clear `alert` matches still go out
+  immediately.
 - **Alert visibility:** alert messages include fresh community votes/comments/expiry and a `New low: $X vs $Y (#node)`
   line when applicable; each alert has a `❓ Why?` button (shows verdict/confidence/reason toast) and `/why <nodeId>`
   shows price history plus alert status/suppression reason.
 - **Health/stats:** `/admin/stats` includes `deal_meta` total/fresh/expired, `product_prices` total, price-gated
   suppressions and pending maybe-rechecks. Health alerts also fire on repeated RSS metadata failures, digest failures
-  and retention failures (stored in KV, checked by the cron heartbeat).
+  and retention failures (stored in KV, checked by the cron heartbeat). The heartbeat records `last_heartbeat_at`;
+  `GET /health/deep` returns 200 while the heartbeat is fresh (≤5 min) and 503 otherwise, suitable for a free external
+  uptime monitor. `/stats` in Telegram also shows feedback breakdown by category.
+- **Pipeline architecture:** classification/metadata/price-gate/maybe-recheck logic is split into focused modules
+  (`meta-sync.ts`, `price-gate.ts`, `maybe-recheck.ts`), with classification outcomes plus price updates persisted in one
+  D1 batch per cycle. The Telegram `/` command menu auto-syncs when `BOT_COMMANDS` changes (hash stored in KV), in
+  addition to `POST /admin/telegram-commands` and webhook-repair sync.
 - **Deploy workflow:** `.github/workflows/deploy.yml` is a manual `workflow_dispatch` that runs lint/format/typecheck/
   tests, applies remote D1 migrations and deploys using repository secrets `CLOUDFLARE_API_TOKEN` and
   `CLOUDFLARE_ACCOUNT_ID`. Add those secrets in GitHub before dispatching; manual `npx wrangler deploy` still works.
@@ -446,6 +454,9 @@ src/learning.ts            Learned notes, learning-mode detection + prompt shopp
 src/dedupe.ts              Near-duplicate alert detection (title fingerprint + store check)
 src/rss.ts                 /deals/feed parser + conditional fetcher (votes/comments/expiry)
 src/pricing.ts             Product key + price-in-cents helpers (new-low gate)
+src/meta-sync.ts           On-demand RSS metadata sync (health/retention hooks)
+src/maybe-recheck.ts       Delayed community second-pass for maybe verdicts
+src/price-gate.ts          Shared 5% new-low gate helper
 eslint.config.js           ESLint flat config (CI runs lint + format:check)
 .github/dependabot.yml     Weekly npm / monthly actions updates
 src/health.ts              Webhook self-healing + rate-limited admin health alerts

@@ -147,6 +147,14 @@ function formatStats(s: Record<string, unknown>, config?: AppConfig): string {
     `Feedback: ${s.feedback_total ?? 0} · Mutes: ${s.mutes_total ?? 0} · Preferences: ${s.preferences_total ?? 0}`,
     `Metadata: ${s.meta_total ?? 0} (fresh ${s.meta_fresh ?? 0}) · Prices: ${s.prices_total ?? 0} · Maybe pending: ${s.maybe_pending ?? 0}`,
   ];
+  if (Array.isArray(s.feedback_by_category) && s.feedback_by_category.length > 0) {
+    const parts = (
+      s.feedback_by_category as Array<{ category: string; likes: number; nopes: number }>
+    )
+      .map((row) => `${row.category} 👍${row.likes} 👎${row.nopes}`)
+      .join(" · ");
+    lines.push(`Feedback by category: ${parts}`);
+  }
   if (config) {
     const signals =
       Number(s.feedback_total ?? 0) + Number(s.mutes_total ?? 0) + Number(s.preferences_total ?? 0);

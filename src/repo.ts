@@ -338,14 +338,20 @@ export class Repo {
       priceDays?: number;
       batchLimit?: number;
     },
-  ): Promise<{ calls: number; notifications: number; meta: number; prices: number }> {
+  ): Promise<{
+    calls: number;
+    notifications: number;
+    meta: number;
+    prices: number;
+    maybe: number;
+  }> {
     const limit = opts.batchLimit ?? 500;
     const statements: D1PreparedStatement[] = [];
     const callsCutoff = now - opts.callsDays * 86_400;
     const notesCutoff = now - opts.notificationsDays * 86_400;
     const metaCutoff = now - opts.metaDays * 86_400;
     const priceCutoff = now - (opts.priceDays ?? 0) * 86_400;
-    const order: Array<"calls" | "notifications" | "meta" | "prices"> = [];
+    const order: Array<"calls" | "notifications" | "meta" | "prices" | "maybe"> = [];
     if (opts.callsDays > 0) {
       order.push("calls");
       statements.push(
@@ -406,7 +412,20 @@ export class Repo {
           .bind(priceCutoff, limit),
       );
     }
-    const result = { calls: 0, notifications: 0, meta: 0, prices: 0 };
+    if (opts.metaDays > 0) {
+      order.push("maybe");
+      statements.push(
+        this.db
+          .prepare(
+            `DELETE FROM maybe_rechecks WHERE node_id IN (
+               SELECT node_id FROM maybe_rechecks
+               WHERE status <> 'pending' AND created_at < ? LIMIT ?
+             )`,
+          )
+          .bind(metaCutoff, limit),
+      );
+    }
+    const result = { calls: 0, notifications: 0, meta: 0, prices: 0, maybe: 0 };
     if (statements.length === 0) return result;
     const results = await this.db.batch(statements);
     order.forEach((name, i) => {
@@ -598,13 +617,34 @@ export class Repo {
     await this.enqueueNotificationStatement(nodeId, now, contextJson).run();
   }
 
-  async scheduleMaybeRecheck(nodeId: number, now: number, recheckAt: number): Promise<void> {
+  async scheduleMaybeRecheck(
+    nodeId: number,
+    now: number,
+    recheckAt: number,
+    info: {
+      productKey?: string | null;
+      priceCents?: number | null;
+      previousBestPriceCents?: number | null;
+      previousBestNodeId?: number | null;
+    } = {},
+  ): Promise<void> {
     await this.db
       .prepare(
-        `INSERT INTO maybe_rechecks (node_id, created_at, recheck_at, status)
-         VALUES (?, ?, ?, 'pending') ON CONFLICT(node_id) DO NOTHING`,
+        `INSERT INTO maybe_rechecks (
+           node_id, created_at, recheck_at, status, product_key, price_cents,
+           previous_best_price_cents, previous_best_node_id, attempts
+         ) VALUES (?, ?, ?, 'pending', ?, ?, ?, ?, 0)
+         ON CONFLICT(node_id) DO NOTHING`,
       )
-      .bind(nodeId, now, recheckAt)
+      .bind(
+        nodeId,
+        now,
+        recheckAt,
+        info.productKey ?? null,
+        info.priceCents ?? null,
+        info.previousBestPriceCents ?? null,
+        info.previousBestNodeId ?? null,
+      )
       .run();
   }
 
@@ -624,6 +664,11 @@ export class Repo {
       commentCount: number;
       expiresAt: number | null;
       fetchedAt: number | null;
+      productKey: string | null;
+      priceCents: number | null;
+      previousBestPriceCents: number | null;
+      previousBestNodeId: number | null;
+      attempts: number;
     }>
   > {
     const res = await this.db
@@ -631,7 +676,10 @@ export class Repo {
         `SELECT r.node_id AS node_id, d.title AS title, d.permalink AS permalink, d.merchant AS merchant,
                 d.posted_ts AS posted_ts, COALESCE(d.expired, 0) AS expired,
                 m.votes_up AS votes_up, m.votes_down AS votes_down, m.comment_count AS comment_count,
-                m.expires_at AS expires_at, m.fetched_at AS fetched_at
+                m.expires_at AS expires_at, m.fetched_at AS fetched_at,
+                r.product_key AS product_key, r.price_cents AS price_cents,
+                r.previous_best_price_cents AS previous_best_price_cents,
+                r.previous_best_node_id AS previous_best_node_id, r.attempts AS attempts
          FROM maybe_rechecks r
          JOIN deals d ON d.node_id = r.node_id
          LEFT JOIN deal_meta m ON m.node_id = r.node_id
@@ -651,6 +699,11 @@ export class Repo {
         comment_count: number | null;
         expires_at: number | null;
         fetched_at: number | null;
+        product_key: string | null;
+        price_cents: number | null;
+        previous_best_price_cents: number | null;
+        previous_best_node_id: number | null;
+        attempts: number;
       }>();
     return rowsOf(res).map((row) => ({
       nodeId: Number(row.node_id),
@@ -664,7 +717,26 @@ export class Repo {
       commentCount: Number(row.comment_count ?? 0),
       expiresAt: row.expires_at ?? null,
       fetchedAt: row.fetched_at ?? null,
+      productKey: row.product_key ?? null,
+      priceCents:
+        row.price_cents === null || row.price_cents === undefined ? null : Number(row.price_cents),
+      previousBestPriceCents:
+        row.previous_best_price_cents === null || row.previous_best_price_cents === undefined
+          ? null
+          : Number(row.previous_best_price_cents),
+      previousBestNodeId:
+        row.previous_best_node_id === null || row.previous_best_node_id === undefined
+          ? null
+          : Number(row.previous_best_node_id),
+      attempts: Number(row.attempts ?? 0),
     }));
+  }
+
+  async retryMaybeRecheck(nodeId: number, attempts: number, nextAt: number): Promise<void> {
+    await this.db
+      .prepare("UPDATE maybe_rechecks SET attempts = ?, recheck_at = ? WHERE node_id = ?")
+      .bind(attempts, nextAt, nodeId)
+      .run();
   }
 
   async markMaybeRecheck(nodeId: number, status: string): Promise<void> {
@@ -1150,6 +1222,118 @@ export class Repo {
     return Number(res.meta?.changes ?? 0) > 0;
   }
 
+  private priceUpsertStatement(p: ProductPrice): D1PreparedStatement {
+    return this.db
+      .prepare(
+        `INSERT INTO product_prices (
+           product_key, product_label, first_seen_at, last_seen_at, last_price_cents,
+           last_node_id, observations, best_seen_price_cents, best_seen_node_id, best_seen_at
+         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+         ON CONFLICT(product_key) DO UPDATE SET
+           product_label = excluded.product_label,
+           first_seen_at = excluded.first_seen_at,
+           last_seen_at = excluded.last_seen_at,
+           last_price_cents = excluded.last_price_cents,
+           last_node_id = excluded.last_node_id,
+           observations = excluded.observations,
+           best_seen_price_cents = excluded.best_seen_price_cents,
+           best_seen_node_id = excluded.best_seen_node_id,
+           best_seen_at = excluded.best_seen_at`,
+      )
+      .bind(
+        p.productKey,
+        p.productLabel,
+        p.firstSeenAt,
+        p.lastSeenAt,
+        p.lastPriceCents,
+        p.lastNodeId,
+        p.observations,
+        p.bestSeenPriceCents,
+        p.bestSeenNodeId,
+        p.bestSeenAt,
+      );
+  }
+
+  private maybeRecheckStatement(
+    nodeId: number,
+    now: number,
+    recheckAt: number,
+    info: {
+      productKey?: string | null;
+      priceCents?: number | null;
+      previousBestPriceCents?: number | null;
+      previousBestNodeId?: number | null;
+    } = {},
+  ): D1PreparedStatement {
+    return this.db
+      .prepare(
+        `INSERT INTO maybe_rechecks (
+           node_id, created_at, recheck_at, status, product_key, price_cents,
+           previous_best_price_cents, previous_best_node_id, attempts
+         ) VALUES (?, ?, ?, 'pending', ?, ?, ?, ?, 0)
+         ON CONFLICT(node_id) DO NOTHING`,
+      )
+      .bind(
+        nodeId,
+        now,
+        recheckAt,
+        info.productKey ?? null,
+        info.priceCents ?? null,
+        info.previousBestPriceCents ?? null,
+        info.previousBestNodeId ?? null,
+      );
+  }
+
+  async saveClassificationBatch(
+    outcomes: Array<{
+      nodeId: number;
+      result: ClassificationResult;
+      now: number;
+      call: {
+        latencyMs: number | null;
+        inputTokens: number | null;
+        outputTokens: number | null;
+      };
+      queueNotification: boolean;
+      suppressedReason?: string | null;
+      contextJson?: string | null;
+      maybeRecheckAt?: number | null;
+      maybeInfo?: {
+        productKey?: string | null;
+        priceCents?: number | null;
+        previousBestPriceCents?: number | null;
+        previousBestNodeId?: number | null;
+      };
+    }>,
+    priceUpdates: ProductPrice[] = [],
+  ): Promise<void> {
+    const statements: D1PreparedStatement[] = [];
+    for (const o of outcomes) {
+      statements.push(
+        this.classifierCallStatement(
+          o.nodeId,
+          o.now,
+          true,
+          o.call.latencyMs,
+          o.call.inputTokens,
+          o.call.outputTokens,
+          null,
+        ),
+        this.classificationStatement(o.nodeId, o.result, o.now),
+      );
+      if (o.queueNotification) {
+        statements.push(this.enqueueNotificationStatement(o.nodeId, o.now, o.contextJson ?? null));
+      } else if (o.suppressedReason) {
+        statements.push(this.suppressedNotificationStatement(o.nodeId, o.now, o.suppressedReason));
+      }
+      if (o.maybeRecheckAt !== null && o.maybeRecheckAt !== undefined) {
+        statements.push(this.maybeRecheckStatement(o.nodeId, o.now, o.maybeRecheckAt, o.maybeInfo));
+      }
+    }
+    for (const p of priceUpdates) statements.push(this.priceUpsertStatement(p));
+    if (statements.length > 0) await this.db.batch(statements);
+  }
+
   async savePriceUpdates(prices: ProductPrice[]): Promise<void> {
     if (prices.length === 0) return;
     await this.db.batch(
@@ -1361,6 +1545,18 @@ export class Repo {
       .all<{ status: string; n: number }>();
     for (const row of noteRows.results ?? []) notifications[row.status] = Number(row.n);
 
+    const feedbackByCategory = await this.db
+      .prepare(
+        `SELECT COALESCE(NULLIF(c.category, ''), 'other') AS category,
+                SUM(CASE WHEN f.signal = 'like' THEN 1 ELSE 0 END) AS likes,
+                SUM(CASE WHEN f.signal = 'nope' THEN 1 ELSE 0 END) AS nopes
+         FROM feedback f
+         JOIN classifications c ON c.node_id = f.node_id
+         GROUP BY c.category
+         ORDER BY (likes + nopes) DESC, c.category ASC
+         LIMIT 8`,
+      )
+      .all<{ category: string; likes: number; nopes: number }>();
     return {
       deals_total: await scalar("SELECT COUNT(*) AS n FROM deals"),
       unclassified: await scalar(
@@ -1400,6 +1596,7 @@ export class Repo {
       maybe_pending: await scalar(
         "SELECT COUNT(*) AS n FROM maybe_rechecks WHERE status = 'pending'",
       ),
+      feedback_by_category: feedbackByCategory.results ?? [],
       live_last_ts: await this.getIntKV("live_last_ts"),
     };
   }

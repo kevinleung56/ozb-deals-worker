@@ -7,7 +7,10 @@ import { fetchLive, FeedError } from "./ozbargain";
 import { buildShopperState, isLearningMode } from "./learning";
 import { isQuietTime } from "./schedule";
 import { priceCents, productKey } from "./pricing";
-import { fetchDealsFeed, type CommunityContext } from "./rss";
+import type { CommunityContext } from "./rss";
+import { refreshDealMetadata } from "./meta-sync";
+import { processMaybeRechecks } from "./maybe-recheck";
+import { priceGateAllows } from "./price-gate";
 import { Repo, type ProductPrice } from "./repo";
 import { TelegramClient } from "./telegram";
 import type { ClassificationResult, CycleSummary, DealRow, Env } from "./types";
@@ -99,7 +102,7 @@ export async function runCycle(
 
   try {
     await pollLive(env, repo, config, deps, now, summary, log);
-    await refreshDealMetadata(repo, config, deps, now, summary, log);
+    await refreshDealMetadata(repo, config, deps.fetchImpl, now, summary, log);
     await classifyPending(env, repo, config, deps, now, summary, log);
     await processMaybeRechecks(repo, config, now, summary, log);
     await flushNotifications(repo, config, deps, now, summary, log);
@@ -156,139 +159,6 @@ async function pollLive(
   }
   await repo.setKV("live_last_ts", String(newest));
   summary.feed = "ok";
-}
-
-interface RssSyncState {
-  etag?: string | null;
-  lastModified?: string | null;
-  checkedAt?: number | null;
-}
-
-async function refreshDealMetadata(
-  repo: Repo,
-  config: AppConfig,
-  deps: PipelineDeps,
-  now: number,
-  summary: CycleSummary,
-  log: Logger,
-): Promise<void> {
-  if (!config.rssUrl) return;
-  let state: RssSyncState = {};
-  const newDeals = summary.new_deals > 0;
-  if (!newDeals) {
-    try {
-      const raw = await repo.getKV("rss_sync_state");
-      if (raw) state = JSON.parse(raw) as RssSyncState;
-    } catch {
-      state = {};
-    }
-    if (state.checkedAt && now - state.checkedAt < config.metaRefreshMinSeconds) return;
-    const needed = await repo.needsDealMetaRefresh(now, config.metaMaxAgeSeconds);
-    if (!needed) return;
-  }
-  try {
-    const res = await fetchDealsFeed(config.rssUrl, {
-      fetchImpl: deps.fetchImpl,
-      timeoutMs: config.feedTimeoutMs,
-      etag: newDeals ? null : (state.etag ?? null),
-      lastModified: newDeals ? null : (state.lastModified ?? null),
-    });
-    await repo.setKV(
-      "rss_sync_state",
-      JSON.stringify({
-        etag: res.etag ?? state.etag ?? null,
-        lastModified: res.lastModified ?? state.lastModified ?? null,
-        checkedAt: now,
-      }),
-    );
-    if (res.notModified || res.metas.length === 0) return;
-    const result = await repo.upsertDealMetadata(res.metas, now);
-    await repo.setKV("meta_failure_count", "0");
-    log("info", "deal metadata refreshed", {
-      items: result.updated,
-      expired: result.expired,
-    });
-  } catch (err) {
-    const failures = (await repo.getIntKV("meta_failure_count")) ?? 0;
-    await repo.setKV("meta_failure_count", String(failures + 1));
-    await repo.setKV("meta_last_failure_at", String(now));
-    log("warn", "deal metadata refresh failed", {
-      error: errorMessage(err),
-      consecutive_failures: failures + 1,
-    });
-  }
-}
-
-async function processMaybeRechecks(
-  repo: Repo,
-  config: AppConfig,
-  now: number,
-  summary: CycleSummary,
-  log: Logger,
-): Promise<void> {
-  if (config.maybeRecheckSeconds <= 0) return;
-  const due = await repo.dueMaybeRechecks(now, 5);
-  if (due.length === 0) return;
-  let refs: AlertRef[] | null = null;
-  for (const item of due) {
-    if (item.expired || (item.expiresAt !== null && item.expiresAt <= now)) {
-      await repo.markMaybeRecheck(item.nodeId, "expired");
-      continue;
-    }
-    if (item.postedTs !== null && now - item.postedTs > config.maxAlertAgeSeconds) {
-      await repo.markMaybeRecheck(item.nodeId, "stale");
-      continue;
-    }
-    const fresh = item.fetchedAt !== null && now - item.fetchedAt <= config.metaMaxAgeSeconds;
-    if (!fresh) {
-      await repo.markMaybeRecheck(item.nodeId, "no_meta");
-      continue;
-    }
-    const score = item.votesUp - item.votesDown;
-    if (!(item.votesUp >= 5 && score >= 5 && item.votesUp > item.votesDown)) {
-      await repo.markMaybeRecheck(item.nodeId, "not_promoted");
-      continue;
-    }
-    if (refs === null) {
-      refs =
-        config.duplicateWindowHours > 0
-          ? await repo.loadRecentAlerts(now - config.duplicateWindowHours * 3600)
-          : [];
-    }
-    const duplicate = findDuplicateAlert(
-      { nodeId: item.nodeId, title: item.title, merchant: item.merchant },
-      refs,
-    );
-    if (duplicate) {
-      await repo.markMaybeRecheck(item.nodeId, "duplicate");
-      continue;
-    }
-    await repo.promoteClassificationToAlert(item.nodeId);
-    refs.push({ nodeId: item.nodeId, title: item.title, merchant: item.merchant });
-    await repo.enqueueNotification(
-      item.nodeId,
-      now,
-      JSON.stringify({
-        community: {
-          votesUp: item.votesUp,
-          votesDown: item.votesDown,
-          commentCount: item.commentCount,
-          expiresAt: item.expiresAt,
-          fetchedAt: item.fetchedAt,
-        },
-        priceCents: null,
-        previousBestPriceCents: null,
-        previousBestNodeId: null,
-      }),
-    );
-    await repo.markMaybeRecheck(item.nodeId, "promoted");
-    summary.maybe_promoted += 1;
-    log("info", "maybe promoted by community", {
-      node_id: item.nodeId,
-      votes_up: item.votesUp,
-      votes_down: item.votesDown,
-    });
-  }
 }
 
 async function classifyPending(
@@ -372,6 +242,8 @@ async function classifyPending(
   const concurrency = Math.max(1, Math.min(3, config.classifyConcurrency));
   let primaryFailures = 0;
 
+  const pendingOutcomes: Parameters<Repo["saveClassificationBatch"]>[0] = [];
+
   const processSuccess = async (
     row: DealRow,
     nodeId: number,
@@ -401,7 +273,7 @@ async function classifyPending(
         refs.push({ nodeId, title: row.title, merchant });
         if (historyEnabled && info?.key && info.price !== null) {
           const current = priceState.get(info.key);
-          if (current && info.price > current.bestSeenPriceCents * 0.95) {
+          if (current && !priceGateAllows(info.price, current.bestSeenPriceCents)) {
             suppressedReason = `not a new low: best seen $${(current.bestSeenPriceCents / 100).toFixed(2)} (#${current.bestSeenNodeId})`;
             priceGated = true;
           }
@@ -409,22 +281,29 @@ async function classifyPending(
       }
     }
     const queued = push && !config.dryRun && !suppressedReason;
-    await repo.saveClassificationOutcome(
+    pendingOutcomes.push({
       nodeId,
       result,
       now,
-      {
+      call: {
         latencyMs: result.latencyMs,
         inputTokens: result.inputTokens,
         outputTokens: result.outputTokens,
       },
-      queued,
+      queueNotification: queued,
       suppressedReason,
-      queued ? alertContext : null,
-    );
-    if (result.verdict === "maybe" && !config.dryRun && config.maybeRecheckSeconds > 0) {
-      await repo.scheduleMaybeRecheck(nodeId, now, now + config.maybeRecheckSeconds);
-    }
+      contextJson: queued ? alertContext : null,
+      maybeRecheckAt:
+        result.verdict === "maybe" && !config.dryRun && config.maybeRecheckSeconds > 0
+          ? now + config.maybeRecheckSeconds
+          : null,
+      maybeInfo: {
+        productKey: info?.key ?? null,
+        priceCents: info?.price ?? null,
+        previousBestPriceCents: existingPrice?.bestSeenPriceCents ?? null,
+        previousBestNodeId: existingPrice?.bestSeenNodeId ?? null,
+      },
+    });
     summary.classified += 1;
     if (suppressedReason) {
       if (priceGated) {
@@ -606,11 +485,10 @@ async function classifyPending(
       if (consecutiveErrors >= MAX_CONSECUTIVE_CLASSIFIER_ERRORS) break;
     }
   } finally {
-    if (touchedPrices.size > 0) {
-      await repo.savePriceUpdates(
-        [...touchedPrices].map((key) => priceState.get(key)!).filter(Boolean),
-      );
-    }
+    await repo.saveClassificationBatch(
+      pendingOutcomes,
+      [...touchedPrices].map((key) => priceState.get(key)!).filter(Boolean),
+    );
   }
 }
 
