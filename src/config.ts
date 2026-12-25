@@ -5,6 +5,8 @@ import { DEFAULT_TIMEZONE, isValidTimeZone } from "./schedule";
 export const DEFAULT_LIVE_URL =
   "https://www.ozbargain.com.au/api/live?disable=comments%2Cvotes%2Cwiki&types=Forum%2CComp%2CAd";
 
+export const DEFAULT_RSS_URL = "https://www.ozbargain.com.au/deals/feed";
+
 export const DEFAULT_CLASSIFIER_MODEL = "@cf/mistralai/mistral-small-3.1-24b-instruct";
 
 // No baked-in taste: the profile starts blank and is learned from 👍/👎 taps,
@@ -30,6 +32,12 @@ export interface AppConfig {
   weeklySummaryWeekday: number | null;
   weeklySummaryHour: number | null;
   maxAlertAgeSeconds: number;
+  rssUrl: string;
+  metaMaxAgeSeconds: number;
+  metaRefreshMinSeconds: number;
+  retentionCallsDays: number;
+  retentionNotificationsDays: number;
+  retentionMetaDays: number;
   initialLookbackSeconds: number;
   maxClassifyPerCycle: number;
   maxClassifyPerDay: number;
@@ -115,6 +123,14 @@ export function loadConfig(env: Env): AppConfig {
     weeklySummaryWeekday: parseWeekday(env.WEEKLY_SUMMARY_DAY, 1),
     weeklySummaryHour: parseHour(env.WEEKLY_SUMMARY_HOUR, 9),
     maxAlertAgeSeconds: Math.max(0, Math.floor(num(env.MAX_ALERT_AGE_SECONDS, 7200))),
+    // RSS deal feed (votes/comments/expiry); blank disables metadata enrichment.
+    rssUrl: (env.RSS_URL ?? "").trim(),
+    metaMaxAgeSeconds: clamp(Math.floor(num(env.META_MAX_AGE_SECONDS, 900)), 60, 86_400),
+    metaRefreshMinSeconds: clamp(Math.floor(num(env.META_REFRESH_MIN_SECONDS, 60)), 0, 3600),
+    // Operational retention (days; 0 disables that cleanup).
+    retentionCallsDays: clamp(Math.floor(num(env.RETENTION_CALLS_DAYS, 30)), 0, 3650),
+    retentionNotificationsDays: clamp(Math.floor(num(env.RETENTION_NOTIFICATIONS_DAYS, 90)), 0, 3650),
+    retentionMetaDays: clamp(Math.floor(num(env.RETENTION_META_DAYS, 30)), 0, 3650),
     initialLookbackSeconds: Math.max(60, Math.floor(num(env.INITIAL_LOOKBACK_SECONDS, 180))),
     // Workers Free allows 50 subrequests per invocation and D1 queries count as
     // subrequests. A worst-case cycle costs roughly 11 + 2*classified + 2*notified

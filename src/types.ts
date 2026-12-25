@@ -21,6 +21,12 @@ export interface Env {
   DIGEST_HOUR?: string;
   WEEKLY_SUMMARY_DAY?: string;
   WEEKLY_SUMMARY_HOUR?: string;
+  RSS_URL?: string;
+  META_MAX_AGE_SECONDS?: string;
+  META_REFRESH_MIN_SECONDS?: string;
+  RETENTION_CALLS_DAYS?: string;
+  RETENTION_NOTIFICATIONS_DAYS?: string;
+  RETENTION_META_DAYS?: string;
   MAX_ALERT_AGE_SECONDS?: string;
   INITIAL_LOOKBACK_SECONDS?: string;
   MAX_CLASSIFY_PER_CYCLE?: string;
@@ -86,6 +92,15 @@ export interface DealRow {
   first_seen_at: number;
   merchant: string;
   expired: number;
+  // Joined from deal_meta (optional; absent until metadata is fetched).
+  votes_up?: number | null;
+  votes_down?: number | null;
+  comment_count?: number | null;
+  click_count?: number | null;
+  expires_at?: number | null;
+  expired_flag?: number | null;
+  title_note?: string | null;
+  meta_fetched_at?: number | null;
 }
 
 export interface AlertContext {

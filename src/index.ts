@@ -8,6 +8,7 @@ import { fetchLive } from "./ozbargain";
 import { defaultLogger, MAX_CONSECUTIVE_CLASSIFIER_ERRORS, runCycle } from "./pipeline";
 import { maybeSendSummaries } from "./summary";
 import { DealPoller, POLLER_INSTANCE_NAME } from "./poller";
+import { localParts } from "./schedule";
 import { Repo } from "./repo";
 import { TelegramClient, webhookSecretMatches } from "./telegram";
 import type { Env, TelegramUpdate } from "./types";
@@ -46,6 +47,23 @@ export { DealPoller };
 function pollerStub(env: Env): DurableObjectStub | null {
   if (!env.POLLER) return null;
   return env.POLLER.get(env.POLLER.idFromName(POLLER_INSTANCE_NAME));
+}
+
+async function maybeRunRetention(env: Env, config: AppConfig, now: number): Promise<void> {
+  try {
+    const repo = new Repo(env.DB);
+    const local = localParts(now, config.timeZone);
+    if ((await repo.getKV("retention_date")) === local.dateKey) return;
+    const result = await repo.runRetention(now, {
+      callsDays: config.retentionCallsDays,
+      notificationsDays: config.retentionNotificationsDays,
+      metaDays: config.retentionMetaDays,
+    });
+    await repo.setKV("retention_date", local.dateKey);
+    defaultLogger("info", "retention complete", result);
+  } catch (err) {
+    defaultLogger("warn", "retention failed", { error: errorMessage(err) });
+  }
 }
 
 /**
@@ -100,6 +118,7 @@ async function heartbeat(env: Env, now: number): Promise<void> {
   if (handled) {
     await sendHealthAlerts(env, config, now, problems);
     await maybeSendSummaries(env, config, now);
+    await maybeRunRetention(env, config, now);
     return;
   }
 
@@ -131,6 +150,7 @@ async function heartbeat(env: Env, now: number): Promise<void> {
   }
   await sendHealthAlerts(env, config, now, problems);
   await maybeSendSummaries(env, config, now);
+  await maybeRunRetention(env, config, now);
 }
 
 async function handleWebhook(request: Request, env: Env, config: AppConfig): Promise<Response> {

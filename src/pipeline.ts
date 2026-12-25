@@ -6,6 +6,7 @@ import { findDuplicateAlert, type AlertRef } from "./dedupe";
 import { fetchLive, FeedError } from "./ozbargain";
 import { buildShopperState, isLearningMode } from "./learning";
 import { isQuietTime } from "./schedule";
+import { fetchDealsFeed, type CommunityContext } from "./rss";
 import { Repo } from "./repo";
 import { TelegramClient } from "./telegram";
 import type { ClassificationResult, CycleSummary, Env } from "./types";
@@ -90,6 +91,7 @@ export async function runCycle(env: Env, now: number, deps: PipelineDeps = {}): 
 
   try {
     await pollLive(env, repo, config, deps, now, summary, log);
+    await refreshDealMetadata(repo, config, deps, now, summary, log);
     await classifyPending(env, repo, config, deps, now, summary, log);
     await flushNotifications(repo, config, deps, now, summary, log);
     return summary;
@@ -145,6 +147,60 @@ async function pollLive(
   summary.feed = "ok";
 }
 
+interface RssSyncState {
+  etag?: string | null;
+  lastModified?: string | null;
+  checkedAt?: number | null;
+}
+
+async function refreshDealMetadata(
+  repo: Repo,
+  config: AppConfig,
+  deps: PipelineDeps,
+  now: number,
+  summary: CycleSummary,
+  log: Logger,
+): Promise<void> {
+  if (!config.rssUrl) return;
+  let state: RssSyncState = {};
+  try {
+    const raw = await repo.getKV("rss_sync_state");
+    if (raw) state = JSON.parse(raw) as RssSyncState;
+  } catch {
+    state = {};
+  }
+  const newDeals = summary.new_deals > 0;
+  if (!newDeals) {
+    if (state.checkedAt && now - state.checkedAt < config.metaRefreshMinSeconds) return;
+    const needed = await repo.needsDealMetaRefresh(now, config.metaMaxAgeSeconds);
+    if (!needed) return;
+  }
+  try {
+    const res = await fetchDealsFeed(config.rssUrl, {
+      fetchImpl: deps.fetchImpl,
+      timeoutMs: config.feedTimeoutMs,
+      etag: state.etag ?? null,
+      lastModified: state.lastModified ?? null,
+    });
+    await repo.setKV(
+      "rss_sync_state",
+      JSON.stringify({
+        etag: res.etag ?? state.etag ?? null,
+        lastModified: res.lastModified ?? state.lastModified ?? null,
+        checkedAt: now,
+      }),
+    );
+    if (res.notModified || res.metas.length === 0) return;
+    const result = await repo.upsertDealMetadata(res.metas, now);
+    log("info", "deal metadata refreshed", {
+      items: result.updated,
+      expired: result.expired,
+    });
+  } catch (err) {
+    log("warn", "deal metadata refresh failed", { error: errorMessage(err) });
+  }
+}
+
 async function classifyPending(
   env: Env,
   repo: Repo,
@@ -154,7 +210,7 @@ async function classifyPending(
   summary: CycleSummary,
   log: Logger,
 ): Promise<void> {
-  const rows = await repo.unclassifiedDeals(config.maxClassifyPerCycle);
+  const rows = await repo.unclassifiedDeals(config.maxClassifyPerCycle, now);
   if (rows.length === 0) return;
 
   let rowsToProcess = rows;
@@ -219,6 +275,21 @@ async function classifyPending(
       continue;
     }
 
+    let community: CommunityContext | null = null;
+    if (row.meta_fetched_at !== null && row.meta_fetched_at !== undefined) {
+      const fetchedAt = Number(row.meta_fetched_at);
+      if (now - fetchedAt <= config.metaMaxAgeSeconds) {
+        community = {
+          votesUp: Number(row.votes_up ?? 0),
+          votesDown: Number(row.votes_down ?? 0),
+          commentCount: Number(row.comment_count ?? 0),
+          expiresAt:
+            row.expires_at !== null && row.expires_at !== undefined ? Number(row.expires_at) : null,
+          fetchedAt,
+        };
+      }
+    }
+
     let result: ClassificationResult;
     try {
       result = await classifyDeal({
@@ -228,6 +299,7 @@ async function classifyPending(
         deal: { title: row.title, merchant, postedTs },
         now,
         learningMode,
+        community,
       });
     } catch (err) {
       const message = errorMessage(err);

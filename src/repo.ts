@@ -11,6 +11,7 @@ import type {
 } from "./types";
 import { extractMerchant, merchantKey } from "./util";
 import type { AlertRef } from "./dedupe";
+import type { DealMeta } from "./rss";
 import {
   formatCategoryNotes,
   formatMerchantNotes,
@@ -199,20 +200,174 @@ export class Repo {
    * a classifier call move behind fresh deals so one bad title cannot block the
    * queue (they are still retried and age out via maxAlertAgeSeconds).
    */
-  async unclassifiedDeals(limit: number): Promise<DealRow[]> {
+  async unclassifiedDeals(limit: number, now: number = Math.floor(Date.now() / 1000)): Promise<DealRow[]> {
     const res = await this.db
       .prepare(
-        `SELECT d.* FROM deals d
+        `SELECT d.*, m.votes_up AS votes_up, m.votes_down AS votes_down,
+                m.comment_count AS comment_count, m.click_count AS click_count,
+                m.expires_at AS expires_at, m.expired_flag AS expired_flag,
+                m.title_note AS title_note, m.fetched_at AS meta_fetched_at
+         FROM deals d
          LEFT JOIN classifications c ON c.node_id = d.node_id
+         LEFT JOIN deal_meta m ON m.node_id = d.node_id
          WHERE c.node_id IS NULL AND d.expired = 0
+           AND (m.expires_at IS NULL OR m.expires_at > ?)
          ORDER BY (
            SELECT COUNT(*) FROM classifier_calls cc WHERE cc.node_id = d.node_id AND cc.ok = 0
          ) ASC, COALESCE(d.posted_ts, d.first_seen_at) ASC, d.node_id ASC
          LIMIT ?`,
       )
-      .bind(limit)
+      .bind(now, limit)
       .all<DealRow>();
     return res.results ?? [];
+  }
+
+  /** Store the latest RSS metadata snapshot for every parsed feed item. */
+  async upsertDealMetadata(
+    metas: DealMeta[],
+    now: number,
+  ): Promise<{ updated: number; expired: number }> {
+    if (metas.length === 0) return { updated: 0, expired: 0 };
+    const statements: D1PreparedStatement[] = [];
+    const expiredResultIndexes: number[] = [];
+    for (const meta of metas) {
+      const effectiveExpired =
+        meta.expiredFlag || (meta.expiresAt !== null && meta.expiresAt <= now) ? 1 : 0;
+      statements.push(
+        this.db
+          .prepare(
+            `INSERT INTO deal_meta (
+               node_id, votes_up, votes_down, comment_count, click_count,
+               expires_at, expired_flag, title_note, fetched_at
+             ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+             ON CONFLICT(node_id) DO UPDATE SET
+               votes_up = excluded.votes_up,
+               votes_down = excluded.votes_down,
+               comment_count = excluded.comment_count,
+               click_count = excluded.click_count,
+               expires_at = excluded.expires_at,
+               expired_flag = excluded.expired_flag,
+               title_note = excluded.title_note,
+               fetched_at = excluded.fetched_at`,
+          )
+          .bind(
+            meta.nodeId,
+            meta.votesUp,
+            meta.votesDown,
+            meta.commentCount,
+            meta.clickCount,
+            meta.expiresAt,
+            effectiveExpired,
+            meta.titleNote.slice(0, 100),
+            now,
+          ),
+      );
+      if (effectiveExpired) {
+        expiredResultIndexes.push(statements.length);
+        statements.push(
+          this.db
+            .prepare("UPDATE deals SET expired = 1 WHERE node_id = ? AND expired = 0")
+            .bind(meta.nodeId),
+        );
+      }
+    }
+    const results = await this.db.batch(statements);
+    let newlyExpired = 0;
+    for (const index of expiredResultIndexes) {
+      newlyExpired += Number(results[index]?.meta?.changes ?? 0);
+    }
+    return { updated: metas.length, expired: newlyExpired };
+  }
+
+  /** True when unclassified or due-pending deals lack fresh metadata. */
+  async needsDealMetaRefresh(now: number, maxAgeSeconds: number): Promise<boolean> {
+    const staleBefore = now - maxAgeSeconds;
+    const row = await this.db
+      .prepare(
+        `SELECT 1 AS x FROM (
+           SELECT 1 FROM deals d
+           LEFT JOIN classifications c ON c.node_id = d.node_id
+           LEFT JOIN deal_meta m ON m.node_id = d.node_id
+           WHERE c.node_id IS NULL AND d.expired = 0
+             AND (m.node_id IS NULL OR m.fetched_at < ?)
+           UNION ALL
+           SELECT 1 FROM notifications n
+           LEFT JOIN deal_meta m ON m.node_id = n.node_id
+           WHERE n.status = 'pending' AND n.next_attempt_ts <= ?
+             AND (m.node_id IS NULL OR m.fetched_at < ?)
+         ) LIMIT 1`,
+      )
+      .bind(staleBefore, now, staleBefore)
+      .first<{ x: number }>();
+    return row !== null;
+  }
+
+  /** Bounded daily cleanup of operational history; user learning data untouched. */
+  async runRetention(
+    now: number,
+    opts: { callsDays: number; notificationsDays: number; metaDays: number; batchLimit?: number },
+  ): Promise<{ calls: number; notifications: number; meta: number }> {
+    const limit = opts.batchLimit ?? 500;
+    const statements: D1PreparedStatement[] = [];
+    const callsCutoff = now - opts.callsDays * 86_400;
+    const notesCutoff = now - opts.notificationsDays * 86_400;
+    const metaCutoff = now - opts.metaDays * 86_400;
+    const order: Array<"calls" | "notifications" | "meta"> = [];
+    if (opts.callsDays > 0) {
+      order.push("calls");
+      statements.push(
+        this.db
+          .prepare(
+            `DELETE FROM classifier_calls WHERE id IN (
+               SELECT cc.id FROM classifier_calls cc
+               WHERE cc.called_at < ?
+                 AND (cc.node_id IS NULL OR EXISTS (
+                   SELECT 1 FROM classifications c WHERE c.node_id = cc.node_id
+                 ))
+               LIMIT ?
+             )`,
+          )
+          .bind(callsCutoff, limit),
+      );
+    }
+    if (opts.notificationsDays > 0) {
+      order.push("notifications");
+      statements.push(
+        this.db
+          .prepare(
+            `DELETE FROM notifications WHERE node_id IN (
+               SELECT node_id FROM notifications
+               WHERE status <> 'pending' AND created_at < ?
+               LIMIT ?
+             )`,
+          )
+          .bind(notesCutoff, limit),
+      );
+    }
+    if (opts.metaDays > 0) {
+      order.push("meta");
+      statements.push(
+        this.db
+          .prepare(
+            `DELETE FROM deal_meta WHERE node_id IN (
+               SELECT m.node_id FROM deal_meta m
+               WHERE m.fetched_at < ?
+                 AND NOT EXISTS (
+                   SELECT 1 FROM notifications n WHERE n.node_id = m.node_id AND n.status = 'pending'
+                 )
+               LIMIT ?
+             )`,
+          )
+          .bind(metaCutoff, limit),
+      );
+    }
+    const result = { calls: 0, notifications: 0, meta: 0 };
+    if (statements.length === 0) return result;
+    const results = await this.db.batch(statements);
+    order.forEach((name, i) => {
+      result[name] = Number(results[i]?.meta?.changes ?? 0);
+    });
+    return result;
   }
 
   // -------------------------------------------------------- classifications
@@ -406,13 +561,14 @@ export class Repo {
     const res = await this.db
       .prepare(
         `SELECT n.node_id AS node_id, n.attempts AS attempts,
-                COALESCE(d.expired, 0) AS expired,
+                COALESCE(d.expired, 0) AS expired, m.expires_at AS expires_at,
                 d.title AS title, d.permalink AS permalink, d.merchant AS merchant, d.posted_ts AS posted_ts,
                 c.verdict AS verdict, c.verdict_confidence AS verdict_confidence,
                 c.category AS category, c.match_score AS match_score
          FROM notifications n
          LEFT JOIN deals d ON d.node_id = n.node_id
          LEFT JOIN classifications c ON c.node_id = n.node_id
+         LEFT JOIN deal_meta m ON m.node_id = n.node_id
          WHERE n.status = 'pending' AND n.next_attempt_ts <= ?
          ORDER BY n.created_at ASC, n.node_id ASC
          LIMIT ?`,
@@ -422,6 +578,7 @@ export class Repo {
         node_id: number;
         attempts: number;
         expired: number;
+        expires_at: number | null;
         title: string | null;
         permalink: string | null;
         merchant: string | null;
@@ -449,7 +606,9 @@ export class Repo {
       return {
         nodeId: Number(row.node_id),
         attempts: Number(row.attempts ?? 0),
-        expired: Number(row.expired) === 1,
+        expired:
+          Number(row.expired) === 1 ||
+          (row.expires_at !== null && row.expires_at !== undefined && Number(row.expires_at) <= now),
         ctx,
       };
     });

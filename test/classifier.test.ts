@@ -293,6 +293,12 @@ describe("config defaults", () => {
     expect(config.digestHour).toBe(8);
     expect(config.weeklySummaryWeekday).toBe(1);
     expect(config.weeklySummaryHour).toBe(9);
+    expect(config.rssUrl).toBe("");
+    expect(config.metaMaxAgeSeconds).toBe(900);
+    expect(config.metaRefreshMinSeconds).toBe(60);
+    expect(config.retentionCallsDays).toBe(30);
+    expect(config.retentionNotificationsDays).toBe(90);
+    expect(config.retentionMetaDays).toBe(30);
     expect(config.profile).toEqual({ about: "", want: [], avoid: [] });
     expect(config.dryRun).toBe(false);
   });

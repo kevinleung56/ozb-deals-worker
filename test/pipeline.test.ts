@@ -542,6 +542,104 @@ describe("runCycle", () => {
     expect(telegram.sentAlerts.map((s) => s.ctx.nodeId)).toEqual([9401]);
   });
 
+  it("enriches new deals from RSS metadata and includes fresh community signals in the prompt", async () => {
+    const { db, env } = setup();
+    const now = 1_800_000_000;
+    const rssUrl = "https://www.ozbargain.com.au/deals/feed";
+    const xml = `<rss><channel><item><link>https://www.ozbargain.com.au/node/9901</link><ozb:meta votes-pos="12" votes-neg="1" comment-count="4" click-count="50" expiry="2027-02-01T00:00:00+11:00"/></item></channel></rss>`;
+    const payload = {
+      timestamp: now - 10,
+      records: [rawDeal(9901, "Samsung 990 Pro 2TB SSD $149 @ Amazon AU", now - 30)],
+    };
+    const fetchImpl = (async (input: RequestInfo | URL) => {
+      if (String(input) === rssUrl) {
+        return new Response(xml, {
+          status: 200,
+          headers: { "content-type": "application/rss+xml", etag: "e1" },
+        });
+      }
+      return new Response(JSON.stringify(payload), {
+        status: 200,
+        headers: { "content-type": "application/json" },
+      });
+    }) as typeof fetch;
+    const { ai, prompts } = keywordAi();
+    const telegram = new FakeTelegram();
+    const summary = await runCycle(
+      env,
+      now,
+      depsWith(fetchImpl, ai, telegram, makeConfig({ rssUrl })),
+    );
+    expect(summary).toMatchObject({ new_deals: 1, classified: 1, alerts_queued: 1 });
+    expect(prompts[0]).toContain(
+      "Community: +12/-1 votes, 4 comments, expires 2027-01-31 13:00 UTC",
+    );
+    const meta = await db
+      .prepare("SELECT votes_up, votes_down, comment_count, expires_at FROM deal_meta WHERE node_id = 9901")
+      .first<Record<string, unknown>>();
+    expect(meta).toMatchObject({
+      votes_up: 12,
+      votes_down: 1,
+      comment_count: 4,
+      expires_at: Date.parse("2027-02-01T00:00:00+11:00") / 1000,
+    });
+  });
+
+  it("skips deals RSS marks expired before classification", async () => {
+    const { db, env } = setup();
+    const now = 1_800_000_000;
+    const rssUrl = "https://www.ozbargain.com.au/deals/feed";
+    const xml = `<rss><channel><item><link>https://www.ozbargain.com.au/node/9902</link><ozb:meta votes-pos="3" comment-count="1" expiry="2027-01-01T00:00:00+11:00"/><ozb:title-msg type="expired">out of stock</ozb:title-msg></item></channel></rss>`;
+    const payload = {
+      timestamp: now - 10,
+      records: [rawDeal(9902, "Samsung 990 Pro 2TB SSD $149 @ Amazon AU", now - 30)],
+    };
+    const fetchImpl = (async (input: RequestInfo | URL) => {
+      if (String(input) === rssUrl) return new Response(xml, { status: 200 });
+      return new Response(JSON.stringify(payload), {
+        status: 200,
+        headers: { "content-type": "application/json" },
+      });
+    }) as typeof fetch;
+    const { ai, prompts } = keywordAi();
+    const summary = await runCycle(
+      env,
+      now,
+      depsWith(fetchImpl, ai, new FakeTelegram(), makeConfig({ rssUrl })),
+    );
+    expect(summary).toMatchObject({ new_deals: 1, classified: 0, alerts_queued: 0 });
+    expect(prompts).toHaveLength(0);
+    const deal = await db.prepare("SELECT expired FROM deals WHERE node_id = 9902").first<{ expired: number }>();
+    expect(deal).toEqual({ expired: 1 });
+  });
+
+  it("still classifies and alerts when RSS metadata fetch fails", async () => {
+    const { env } = setup();
+    const now = 1_800_000_000;
+    const rssUrl = "https://www.ozbargain.com.au/deals/feed";
+    const payload = {
+      timestamp: now - 10,
+      records: [rawDeal(9903, "Samsung 990 Pro 2TB SSD $149 @ Amazon AU", now - 30)],
+    };
+    const fetchImpl = (async (input: RequestInfo | URL) => {
+      if (String(input) === rssUrl) return new Response("<html>blocked</html>", { status: 403 });
+      return new Response(JSON.stringify(payload), {
+        status: 200,
+        headers: { "content-type": "application/json" },
+      });
+    }) as typeof fetch;
+    const { ai, prompts } = keywordAi();
+    const telegram = new FakeTelegram();
+    const summary = await runCycle(
+      env,
+      now,
+      depsWith(fetchImpl, ai, telegram, makeConfig({ rssUrl })),
+    );
+    expect(summary).toMatchObject({ classified: 1, alerts_queued: 1, notifications_sent: 1 });
+    expect(prompts[0]).not.toContain("Community:");
+    expect(telegram.sentAlerts).toHaveLength(1);
+  });
+
   it("retries failed pushes with exponential backoff and succeeds later", async () => {
     const { db, env } = setup();
     const now = 1_800_000_000;
