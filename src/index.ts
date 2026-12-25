@@ -58,6 +58,7 @@ async function maybeRunRetention(env: Env, config: AppConfig, now: number): Prom
       callsDays: config.retentionCallsDays,
       notificationsDays: config.retentionNotificationsDays,
       metaDays: config.retentionMetaDays,
+      priceDays: config.priceHistoryDays,
     });
     await repo.setKV("retention_date", local.dateKey);
     defaultLogger("info", "retention complete", result);

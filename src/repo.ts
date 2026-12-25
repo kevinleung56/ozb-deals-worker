@@ -47,6 +47,19 @@ export interface PeriodSummary {
   feedback: { like: number; nope: number; mute: number };
 }
 
+export interface ProductPrice {
+  productKey: string;
+  productLabel: string;
+  firstSeenAt: number;
+  lastSeenAt: number;
+  lastPriceCents: number;
+  lastNodeId: number;
+  observations: number;
+  bestSeenPriceCents: number;
+  bestSeenNodeId: number;
+  bestSeenAt: number;
+}
+
 export interface ClassificationDetail {
   nodeId: number;
   title: string;
@@ -305,14 +318,21 @@ export class Repo {
   /** Bounded daily cleanup of operational history; user learning data untouched. */
   async runRetention(
     now: number,
-    opts: { callsDays: number; notificationsDays: number; metaDays: number; batchLimit?: number },
-  ): Promise<{ calls: number; notifications: number; meta: number }> {
+    opts: {
+      callsDays: number;
+      notificationsDays: number;
+      metaDays: number;
+      priceDays?: number;
+      batchLimit?: number;
+    },
+  ): Promise<{ calls: number; notifications: number; meta: number; prices: number }> {
     const limit = opts.batchLimit ?? 500;
     const statements: D1PreparedStatement[] = [];
     const callsCutoff = now - opts.callsDays * 86_400;
     const notesCutoff = now - opts.notificationsDays * 86_400;
     const metaCutoff = now - opts.metaDays * 86_400;
-    const order: Array<"calls" | "notifications" | "meta"> = [];
+    const priceCutoff = now - (opts.priceDays ?? 0) * 86_400;
+    const order: Array<"calls" | "notifications" | "meta" | "prices"> = [];
     if (opts.callsDays > 0) {
       order.push("calls");
       statements.push(
@@ -361,7 +381,19 @@ export class Repo {
           .bind(metaCutoff, limit),
       );
     }
-    const result = { calls: 0, notifications: 0, meta: 0 };
+    if ((opts.priceDays ?? 0) > 0) {
+      order.push("prices");
+      statements.push(
+        this.db
+          .prepare(
+            `DELETE FROM product_prices WHERE product_key IN (
+               SELECT product_key FROM product_prices WHERE last_seen_at < ? LIMIT ?
+             )`,
+          )
+          .bind(priceCutoff, limit),
+      );
+    }
+    const result = { calls: 0, notifications: 0, meta: 0, prices: 0 };
     if (statements.length === 0) return result;
     const results = await this.db.batch(statements);
     order.forEach((name, i) => {
@@ -903,6 +935,85 @@ export class Repo {
 
   async getLearnedContext(now: number, exampleLimit = 4, notesLimit = 3): Promise<LearnedContext> {
     return (await this.loadClassifierInputs(now, exampleLimit, notesLimit)).learned;
+  }
+
+  // ---------------------------------------------------------- price history
+  async loadProductPrices(keys: string[]): Promise<Map<string, ProductPrice>> {
+    const out = new Map<string, ProductPrice>();
+    const unique = [...new Set(keys)].filter((key) => key.length > 0);
+    if (unique.length === 0) return out;
+    const placeholders = unique.map(() => "?").join(", ");
+    const res = await this.db
+      .prepare(
+        `SELECT product_key, product_label, first_seen_at, last_seen_at, last_price_cents,
+                last_node_id, observations, best_seen_price_cents, best_seen_node_id, best_seen_at
+         FROM product_prices WHERE product_key IN (${placeholders})`,
+      )
+      .bind(...unique)
+      .all<{
+        product_key: string;
+        product_label: string;
+        first_seen_at: number;
+        last_seen_at: number;
+        last_price_cents: number;
+        last_node_id: number;
+        observations: number;
+        best_seen_price_cents: number;
+        best_seen_node_id: number;
+        best_seen_at: number;
+      }>();
+    for (const row of rowsOf(res)) {
+      out.set(row.product_key, {
+        productKey: row.product_key,
+        productLabel: row.product_label ?? "",
+        firstSeenAt: Number(row.first_seen_at),
+        lastSeenAt: Number(row.last_seen_at),
+        lastPriceCents: Number(row.last_price_cents),
+        lastNodeId: Number(row.last_node_id),
+        observations: Number(row.observations),
+        bestSeenPriceCents: Number(row.best_seen_price_cents),
+        bestSeenNodeId: Number(row.best_seen_node_id),
+        bestSeenAt: Number(row.best_seen_at),
+      });
+    }
+    return out;
+  }
+
+  async savePriceUpdates(prices: ProductPrice[]): Promise<void> {
+    if (prices.length === 0) return;
+    await this.db.batch(
+      prices.map((p) =>
+        this.db
+          .prepare(
+            `INSERT INTO product_prices (
+               product_key, product_label, first_seen_at, last_seen_at, last_price_cents,
+               last_node_id, observations, best_seen_price_cents, best_seen_node_id, best_seen_at
+             ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+             ON CONFLICT(product_key) DO UPDATE SET
+               product_label = excluded.product_label,
+               first_seen_at = excluded.first_seen_at,
+               last_seen_at = excluded.last_seen_at,
+               last_price_cents = excluded.last_price_cents,
+               last_node_id = excluded.last_node_id,
+               observations = excluded.observations,
+               best_seen_price_cents = excluded.best_seen_price_cents,
+               best_seen_node_id = excluded.best_seen_node_id,
+               best_seen_at = excluded.best_seen_at`,
+          )
+          .bind(
+            p.productKey,
+            p.productLabel,
+            p.firstSeenAt,
+            p.lastSeenAt,
+            p.lastPriceCents,
+            p.lastNodeId,
+            p.observations,
+            p.bestSeenPriceCents,
+            p.bestSeenNodeId,
+            p.bestSeenAt,
+          ),
+      ),
+    );
   }
 
   // ------------------------------------------------------------------ mutes

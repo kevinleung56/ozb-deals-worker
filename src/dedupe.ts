@@ -162,6 +162,11 @@ function fingerprint(title: string): TitleFingerprint {
   };
 }
 
+/** Sorted normalised tokens used to identify a product across listing variants. */
+export function productTokens(title: string): string[] {
+  return [...fingerprint(title).tokens].sort();
+}
+
 function sameStringSet(a: string[], b: string[]): boolean {
   return a.length === b.length && a.every((value, index) => value === b[index]);
 }

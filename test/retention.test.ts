@@ -71,7 +71,7 @@ describe("runRetention", () => {
       metaDays: 30,
       batchLimit: 500,
     });
-    expect(res).toEqual({ calls: 1, notifications: 1, meta: 2 });
+    expect(res).toEqual({ calls: 1, notifications: 1, meta: 2, prices: 0 });
 
     const calls = await db
       .prepare("SELECT node_id FROM classifier_calls ORDER BY node_id")

@@ -137,6 +137,7 @@ describe("runCycle", () => {
       notifications_suppressed: 0,
       duplicates_suppressed: 0,
       classify_budget_skipped: 0,
+      price_gated_suppressed: 0,
     });
     expect(prompts).toHaveLength(2);
     expect(telegram.sentAlerts).toHaveLength(1);
@@ -318,6 +319,79 @@ describe("runCycle", () => {
     expect(prompts[0]).not.toContain("Learning mode");
     expect(prompts[0]).toContain("Wants: Espresso machines");
     expect(telegram.sentAlerts[0]?.learningMode).toBe(false);
+  });
+
+  it("records product prices and gates repeat alerts unless first sighting or ≥5% lower", async () => {
+    const { db, env } = setup();
+    const now = 1_800_000_000;
+    const config = makeConfig({ duplicateWindowHours: 0, maxAlertAgeSeconds: 1_000_000 });
+    const telegram = new FakeTelegram();
+    const run = async (nodeId: number, title: string, offset: number) => {
+      const t = now + offset;
+      const { impl } = feedFetch({ timestamp: t - 5, records: [rawDeal(nodeId, title, t - 10)] });
+      return runCycle(env, t, depsWith(impl, alwaysAlertAi, telegram, config));
+    };
+
+    expect(
+      await run(9951, "Samsung 990 Pro 2TB SSD $149 @ Amazon AU", 0),
+    ).toMatchObject({ alerts_queued: 1, price_gated_suppressed: 0, notifications_sent: 1 });
+    expect(
+      await run(9952, "Samsung 990 Pro 2TB SSD $159 @ Amazon AU", 60),
+    ).toMatchObject({ alerts_queued: 0, price_gated_suppressed: 1, notifications_sent: 0 });
+    expect(
+      await run(9953, "Samsung 990 Pro 2TB SSD $145 @ Amazon AU", 120),
+    ).toMatchObject({ alerts_queued: 0, price_gated_suppressed: 1, notifications_sent: 0 });
+    expect(
+      await run(9954, "Samsung 990 Pro 2TB SSD $140 @ Amazon AU", 180),
+    ).toMatchObject({ alerts_queued: 1, price_gated_suppressed: 0, notifications_sent: 1 });
+    expect(
+      await run(9955, "Samsung 990 Pro 2TB SSD $139 @ Amazon AU", 240),
+    ).toMatchObject({ alerts_queued: 0, price_gated_suppressed: 1 });
+
+    const reason = await db
+      .prepare("SELECT status, error FROM notifications WHERE node_id = ?")
+      .bind(9952)
+      .first<{ status: string; error: string }>();
+    expect(reason).toEqual({
+      status: "suppressed",
+      error: "not a new low: best seen $149.00 (#9951)",
+    });
+    const price = await db
+      .prepare("SELECT observations, best_seen_price_cents, last_price_cents FROM product_prices")
+      .first<Record<string, number>>();
+    expect(price).toEqual({ observations: 5, best_seen_price_cents: 14000, last_price_cents: 13900 });
+  });
+
+  it("uses ignored listings as the product price baseline", async () => {
+    const { env } = setup();
+    const now = 1_800_000_000;
+    const config = makeConfig({ duplicateWindowHours: 0, maxAlertAgeSeconds: 1_000_000 });
+    const telegram = new FakeTelegram();
+    let verdict: "ignore" | "alert" = "ignore";
+    const ai: AiRunner = async () => ({
+      response: JSON.stringify({
+        verdict,
+        confidence: verdict === "ignore" ? 1 : 0.9,
+        match: verdict === "ignore" ? 0 : 4,
+        category: "electronics",
+        reason: "test",
+      }),
+    });
+    const feed1 = feedFetch({
+      timestamp: now - 5,
+      records: [rawDeal(9961, "Samsung 990 Pro 2TB SSD $99 @ Amazon AU", now - 10)],
+    });
+    const s1 = await runCycle(env, now, depsWith(feed1.impl, ai, telegram, config));
+    expect(s1).toMatchObject({ classified: 1, alerts_queued: 0 });
+    verdict = "alert";
+    const next = now + 60;
+    const feed2 = feedFetch({
+      timestamp: next - 5,
+      records: [rawDeal(9962, "Samsung 990 Pro 2TB SSD $109 @ Amazon AU", next - 10)],
+    });
+    const s2 = await runCycle(env, next, depsWith(feed2.impl, ai, telegram, config));
+    expect(s2).toMatchObject({ classified: 1, alerts_queued: 0, price_gated_suppressed: 1 });
+    expect(telegram.sentAlerts).toHaveLength(0);
   });
 
   it("suppresses a near-duplicate of a recent alert instead of queueing it", async () => {

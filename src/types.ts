@@ -27,6 +27,7 @@ export interface Env {
   RETENTION_CALLS_DAYS?: string;
   RETENTION_NOTIFICATIONS_DAYS?: string;
   RETENTION_META_DAYS?: string;
+  PRICE_HISTORY_DAYS?: string;
   MAX_ALERT_AGE_SECONDS?: string;
   INITIAL_LOOKBACK_SECONDS?: string;
   MAX_CLASSIFY_PER_CYCLE?: string;
@@ -143,6 +144,7 @@ export interface CycleSummary {
   notifications_suppressed: number;
   duplicates_suppressed: number;
   classify_budget_skipped: number;
+  price_gated_suppressed: number;
 }
 
 export interface TelegramUser {

@@ -38,6 +38,7 @@ export interface AppConfig {
   retentionCallsDays: number;
   retentionNotificationsDays: number;
   retentionMetaDays: number;
+  priceHistoryDays: number;
   initialLookbackSeconds: number;
   maxClassifyPerCycle: number;
   maxClassifyPerDay: number;
@@ -131,6 +132,8 @@ export function loadConfig(env: Env): AppConfig {
     retentionCallsDays: clamp(Math.floor(num(env.RETENTION_CALLS_DAYS, 30)), 0, 3650),
     retentionNotificationsDays: clamp(Math.floor(num(env.RETENTION_NOTIFICATIONS_DAYS, 90)), 0, 3650),
     retentionMetaDays: clamp(Math.floor(num(env.RETENTION_META_DAYS, 30)), 0, 3650),
+    // Days a product's price baseline is kept (0 disables the price gate/history).
+    priceHistoryDays: clamp(Math.floor(num(env.PRICE_HISTORY_DAYS, 90)), 0, 3650),
     initialLookbackSeconds: Math.max(60, Math.floor(num(env.INITIAL_LOOKBACK_SECONDS, 180))),
     // Workers Free allows 50 subrequests per invocation and D1 queries count as
     // subrequests. A worst-case cycle costs roughly 11 + 2*classified + 2*notified

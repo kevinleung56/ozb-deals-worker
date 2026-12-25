@@ -6,8 +6,9 @@ import { findDuplicateAlert, type AlertRef } from "./dedupe";
 import { fetchLive, FeedError } from "./ozbargain";
 import { buildShopperState, isLearningMode } from "./learning";
 import { isQuietTime } from "./schedule";
+import { priceCents, productKey } from "./pricing";
 import { fetchDealsFeed, type CommunityContext } from "./rss";
-import { Repo } from "./repo";
+import { Repo, type ProductPrice } from "./repo";
 import { TelegramClient } from "./telegram";
 import type { ClassificationResult, CycleSummary, Env } from "./types";
 import { extractMerchant, merchantKey } from "./util";
@@ -50,6 +51,7 @@ function emptySummary(feed = "ok"): CycleSummary {
     notifications_suppressed: 0,
     duplicates_suppressed: 0,
     classify_budget_skipped: 0,
+    price_gated_suppressed: 0,
   };
 }
 
@@ -246,6 +248,23 @@ async function classifyPending(
   const ai = resolveAi(env, deps);
   let consecutiveErrors = 0;
 
+  const historyEnabled = config.priceHistoryDays > 0;
+  const rowInfo = new Map<number, { key: string | null; price: number | null }>();
+  const priceState = new Map<string, ProductPrice>();
+  const touchedPrices = new Set<string>();
+  if (historyEnabled) {
+    const candidateKeys: string[] = [];
+    for (const row of rowsToProcess) {
+      const nodeId = Number(row.node_id);
+      const key = productKey(row.title);
+      const price = priceCents(row.title);
+      rowInfo.set(nodeId, { key, price });
+      if (key && price !== null) candidateKeys.push(key);
+    }
+    const loaded = await repo.loadProductPrices(candidateKeys);
+    for (const [key, value] of loaded) priceState.set(key, value);
+  }
+
   // Loaded lazily on the first alert-worthy deal; grows with alerts queued in
   // this cycle so same-cycle duplicates are caught too.
   let alertRefs: AlertRef[] | null = null;
@@ -259,7 +278,8 @@ async function classifyPending(
     return alertRefs;
   };
 
-  for (const row of rowsToProcess) {
+  try {
+    for (const row of rowsToProcess) {
     const nodeId = Number(row.node_id);
     const postedTs = Number(row.posted_ts ?? row.first_seen_at ?? now);
     if (now - postedTs > config.maxAlertAgeSeconds) {
@@ -320,6 +340,7 @@ async function classifyPending(
 
     const push = shouldPush(result, config.alertMinConfidence);
     let suppressedReason: string | null = null;
+    let priceGated = false;
     if (push && !config.dryRun) {
       const refs = await recentAlerts();
       const duplicate = findDuplicateAlert({ nodeId, title: row.title, merchant }, refs);
@@ -327,6 +348,14 @@ async function classifyPending(
         suppressedReason = `near-duplicate of #${duplicate.nodeId} (${Math.round(duplicate.score * 100)}% similar)`;
       } else {
         refs.push({ nodeId, title: row.title, merchant });
+        const info = rowInfo.get(nodeId);
+        if (historyEnabled && info?.key && info.price !== null) {
+          const current = priceState.get(info.key);
+          if (current && info.price > current.bestSeenPriceCents * 0.95) {
+            suppressedReason = `not a new low: best seen $${(current.bestSeenPriceCents / 100).toFixed(2)} (#${current.bestSeenNodeId})`;
+            priceGated = true;
+          }
+        }
       }
     }
     await repo.saveClassificationOutcome(
@@ -339,14 +368,57 @@ async function classifyPending(
     );
     summary.classified += 1;
     if (suppressedReason) {
-      summary.duplicates_suppressed += 1;
-      log("info", "duplicate alert suppressed", {
-        node_id: nodeId,
-        title: row.title.slice(0, 120),
-        reason: suppressedReason,
-      });
+      if (priceGated) {
+        summary.price_gated_suppressed += 1;
+        log("info", "price gate suppressed alert", {
+          node_id: nodeId,
+          title: row.title.slice(0, 120),
+          reason: suppressedReason,
+        });
+      } else {
+        summary.duplicates_suppressed += 1;
+        log("info", "duplicate alert suppressed", {
+          node_id: nodeId,
+          title: row.title.slice(0, 120),
+          reason: suppressedReason,
+        });
+      }
     } else if (push) {
       summary.alerts_queued += 1;
+    }
+    if (historyEnabled) {
+      const info = rowInfo.get(nodeId);
+      if (info?.key && info.price !== null) {
+        const existing = priceState.get(info.key);
+        const updateBest = !(push && suppressedReason);
+        if (existing) {
+          const isNewBest = updateBest && info.price < existing.bestSeenPriceCents;
+          priceState.set(info.key, {
+            ...existing,
+            lastSeenAt: now,
+            lastPriceCents: info.price,
+            lastNodeId: nodeId,
+            observations: existing.observations + 1,
+            bestSeenPriceCents: isNewBest ? info.price : existing.bestSeenPriceCents,
+            bestSeenNodeId: isNewBest ? nodeId : existing.bestSeenNodeId,
+            bestSeenAt: isNewBest ? now : existing.bestSeenAt,
+          });
+        } else {
+          priceState.set(info.key, {
+            productKey: info.key,
+            productLabel: row.title.slice(0, 120),
+            firstSeenAt: now,
+            lastSeenAt: now,
+            lastPriceCents: info.price,
+            lastNodeId: nodeId,
+            observations: 1,
+            bestSeenPriceCents: info.price,
+            bestSeenNodeId: nodeId,
+            bestSeenAt: now,
+          });
+        }
+        touchedPrices.add(info.key);
+      }
     }
     log("info", "classified", {
       node_id: nodeId,
@@ -356,10 +428,18 @@ async function classifyPending(
       match: result.matchScore,
       push,
       learning_mode: learningMode,
-      duplicate_suppressed: Boolean(suppressedReason),
+      duplicate_suppressed: Boolean(suppressedReason) && !priceGated,
+      price_gated: priceGated,
       latency_ms: result.latencyMs,
       title: row.title.slice(0, 120),
     });
+  }
+  } finally {
+    if (touchedPrices.size > 0) {
+      await repo.savePriceUpdates(
+        [...touchedPrices].map((key) => priceState.get(key)!).filter(Boolean),
+      );
+    }
   }
 }
 

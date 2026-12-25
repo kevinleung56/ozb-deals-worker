@@ -299,6 +299,7 @@ describe("config defaults", () => {
     expect(config.retentionCallsDays).toBe(30);
     expect(config.retentionNotificationsDays).toBe(90);
     expect(config.retentionMetaDays).toBe(30);
+    expect(config.priceHistoryDays).toBe(90);
     expect(config.profile).toEqual({ about: "", want: [], avoid: [] });
     expect(config.dryRun).toBe(false);
   });
