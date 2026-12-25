@@ -25,6 +25,13 @@ export interface FeedbackRow {
   created_at: number;
 }
 
+export interface RecentFeedbackRow {
+  nodeId: number;
+  signal: FeedbackSignal;
+  createdAt: number;
+  title: string;
+}
+
 export interface FeedbackWithDeal extends FeedbackRow {
   title: string;
   merchant: string;
@@ -518,6 +525,40 @@ export class Repo {
 
   async deleteFeedback(id: number): Promise<void> {
     await this.db.prepare("DELETE FROM feedback WHERE id = ?").bind(id).run();
+  }
+
+  async listRecentFeedback(limit = 10): Promise<RecentFeedbackRow[]> {
+    const res = await this.db
+      .prepare(
+        `SELECT f.node_id AS node_id, f.signal AS signal, f.created_at AS created_at,
+                COALESCE(d.title, '') AS title
+         FROM feedback f
+         LEFT JOIN deals d ON d.node_id = f.node_id
+         ORDER BY f.created_at DESC, f.id DESC
+         LIMIT ?`,
+      )
+      .bind(limit)
+      .all<{ node_id: number; signal: FeedbackSignal; created_at: number; title: string }>();
+    return rowsOf(res).map((row) => ({
+      nodeId: Number(row.node_id),
+      signal: row.signal,
+      createdAt: Number(row.created_at),
+      title: row.title ?? "",
+    }));
+  }
+
+  /** Wipe all learned signals (feedback, preferences, mutes) and return the removed counts. */
+  async clearShopperSignals(): Promise<{ feedback: number; preferences: number; mutes: number }> {
+    const results = await this.db.batch([
+      this.db.prepare("DELETE FROM feedback"),
+      this.db.prepare("DELETE FROM preferences"),
+      this.db.prepare("DELETE FROM mutes"),
+    ]);
+    return {
+      feedback: Number(results[0]?.meta?.changes ?? 0),
+      preferences: Number(results[1]?.meta?.changes ?? 0),
+      mutes: Number(results[2]?.meta?.changes ?? 0),
+    };
   }
 
   /**

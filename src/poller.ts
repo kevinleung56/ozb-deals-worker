@@ -9,6 +9,12 @@ import type { CycleSummary, Env } from "./types";
 
 export const POLLER_INSTANCE_NAME = "default";
 
+export interface PollerIssue {
+  key: string;
+  message: string;
+  at: number;
+}
+
 interface StoredPollerState {
   enabled?: boolean;
   runs?: number;
@@ -16,6 +22,7 @@ interface StoredPollerState {
   lastSummary?: CycleSummary | null;
   lastError?: string | null;
   consecutiveErrors?: number;
+  issues?: PollerIssue[];
 }
 
 export interface PollerSnapshot {
@@ -28,6 +35,7 @@ export interface PollerSnapshot {
   last_summary: CycleSummary | null;
   last_error: string | null;
   consecutive_errors: number;
+  recent_issues: PollerIssue[];
 }
 
 function errorMessage(err: unknown): string {
@@ -70,6 +78,7 @@ export class DealPoller {
       last_summary: stored.lastSummary ?? null,
       last_error: stored.lastError ?? null,
       consecutive_errors: stored.consecutiveErrors ?? 0,
+      recent_issues: stored.issues ?? [],
     };
   }
 
@@ -127,13 +136,37 @@ export class DealPoller {
     }
 
     let next: StoredPollerState = { ...stored, runs: (stored.runs ?? 0) + 1, lastRunAt: now };
+    const priorIssues = (stored.issues ?? []).filter((issue) => now - issue.at < 3600);
+    let cycleIssues: PollerIssue[] = [];
     try {
       const summary = await runCycle(this.env, now);
       next = { ...next, lastSummary: summary, lastError: null, consecutiveErrors: 0 };
       this.logger("info", "cycle complete", { source: "poller", ...summary });
+      if (summary.classifier_errors >= 2) {
+        cycleIssues.push({
+          key: "classifier_errors",
+          message: `Workers AI classification failed ${summary.classifier_errors} times in one cycle`,
+          at: now,
+        });
+      }
+      if (summary.notifications_failed > 0) {
+        cycleIssues.push({
+          key: "notification_failed",
+          message: `${summary.notifications_failed} Telegram alert(s) failed permanently`,
+          at: now,
+        });
+      }
+      if (summary.feed.startsWith("error:")) {
+        cycleIssues.push({
+          key: "feed_error",
+          message: `OzBargain feed error: ${summary.feed.slice(0, 200)}`,
+          at: now,
+        });
+      }
     } catch (err) {
       const message = errorMessage(err);
       next = { ...next, lastError: message, consecutiveErrors: (stored.consecutiveErrors ?? 0) + 1 };
+      cycleIssues = [{ key: "poller_cycle_crashed", message: `poller cycle crashed: ${message}`, at: now }];
       this.logger("error", "poller cycle crashed", {
         error: message,
         consecutive_errors: next.consecutiveErrors,
@@ -141,6 +174,11 @@ export class DealPoller {
     } finally {
       this.running = false;
     }
+
+    const mergedIssues = new Map<string, PollerIssue>();
+    for (const issue of priorIssues) mergedIssues.set(issue.key, issue);
+    for (const issue of cycleIssues) mergedIssues.set(issue.key, issue);
+    next = { ...next, issues: [...mergedIssues.values()].slice(-10) };
 
     try {
       await this.storage.put("state", next);

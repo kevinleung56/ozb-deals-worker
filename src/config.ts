@@ -19,6 +19,9 @@ export interface AppConfig {
   maxPushesPerDay: number;
   coldStartMaxPushesPerDay: number;
   duplicateWindowHours: number;
+  publicBaseUrl: string;
+  webhookCheckIntervalSeconds: number;
+  healthAlertCooldownSeconds: number;
   maxAlertAgeSeconds: number;
   initialLookbackSeconds: number;
   maxClassifyPerCycle: number;
@@ -66,6 +69,15 @@ export function loadConfig(env: Env): AppConfig {
     // Suppress near-duplicate alert pushes against alerts sent (or still queued)
     // within this many hours. 0 disables duplicate suppression.
     duplicateWindowHours: clamp(Math.floor(num(env.DUPLICATE_WINDOW_HOURS, 6)), 0, 168),
+    publicBaseUrl: (env.PUBLIC_BASE_URL ?? "").trim().replace(/\/+$/, ""),
+    // How often the cron heartbeat checks/re-registers the Telegram webhook (0 disables).
+    webhookCheckIntervalSeconds: clamp(Math.floor(num(env.WEBHOOK_CHECK_INTERVAL_SECONDS, 300)), 0, 3600),
+    // Minimum gap between repeated admin health alerts for the same problem.
+    healthAlertCooldownSeconds: clamp(
+      Math.floor(num(env.HEALTH_ALERT_COOLDOWN_SECONDS, 3600)),
+      60,
+      86_400,
+    ),
     maxAlertAgeSeconds: Math.max(0, Math.floor(num(env.MAX_ALERT_AGE_SECONDS, 7200))),
     initialLookbackSeconds: Math.max(60, Math.floor(num(env.INITIAL_LOOKBACK_SECONDS, 180))),
     // Workers Free allows 50 subrequests per invocation and D1 queries count as

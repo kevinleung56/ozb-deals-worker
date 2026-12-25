@@ -54,6 +54,10 @@ function cleanList(values: string[] | undefined, itemMax = 160): string[] {
   return out;
 }
 
+export function hasBaseProfile(profile: Profile): boolean {
+  return Boolean(profile.about.trim()) || profile.want.length > 0 || profile.avoid.length > 0;
+}
+
 /** True while the shopper has no profile, preferences, feedback, notes or mutes yet. */
 export function isLearningMode(
   profile: Profile,
@@ -64,9 +68,7 @@ export function isLearningMode(
     mutedCount?: number;
   } = {},
 ): boolean {
-  const hasBase =
-    Boolean(profile.about.trim()) || profile.want.length > 0 || profile.avoid.length > 0;
-  if (hasBase) return false;
+  if (hasBaseProfile(profile)) return false;
   const learned = signals.learned;
   return (
     (signals.extraWant?.length ?? 0) === 0 &&

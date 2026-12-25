@@ -149,6 +149,51 @@ describe("DealPoller alarm", () => {
     expect(state.consecutiveErrors).toBe(1);
     expect(String(state.lastError)).toContain("D1 unavailable");
     expect(storage.alarm).not.toBeNull();
+    expect(state.issues).toEqual([
+      expect.objectContaining({ key: "poller_cycle_crashed", message: expect.stringContaining("D1 unavailable") }),
+    ]);
+    const status = await poller.fetch(new Request("https://poller/status"));
+    const body = (await status.json()) as { recent_issues: Array<{ key: string }> };
+    expect(body.recent_issues.map((issue) => issue.key)).toEqual(["poller_cycle_crashed"]);
+  });
+
+  it("records a notification_failed issue when an alert fails permanently", async () => {
+    const db = new MemoryD1();
+    const env = pollerEnv(db, { MAX_PUSH_ATTEMPTS: "1" });
+    const storage = new FakeDurableStorage();
+    const poller = makePoller(storage, env);
+    const now = Math.floor(Date.now() / 1000);
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (input: RequestInfo | URL) => {
+        if (String(input).includes("api.telegram.org")) {
+          return new Response(JSON.stringify({ ok: false, description: "chat not found" }), { status: 400 });
+        }
+        return new Response(
+          JSON.stringify({
+            timestamp: now,
+            records: [
+              {
+                action: "Post",
+                type: "Deal",
+                title: "Samsung SSD $149 @ Amazon AU",
+                link: "/node/5002",
+                timestamp: now - 5,
+              },
+            ],
+          }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        );
+      }),
+    );
+
+    await poller.alarm();
+
+    const status = await poller.fetch(new Request("https://poller/status"));
+    const body = (await status.json()) as { recent_issues: Array<{ key: string; message: string }> };
+    expect(body.recent_issues).toEqual([
+      expect.objectContaining({ key: "notification_failed", message: expect.stringContaining("failed permanently") }),
+    ]);
   });
 
   it("does not run a cycle or re-arm when a stale alarm fires after stop", async () => {

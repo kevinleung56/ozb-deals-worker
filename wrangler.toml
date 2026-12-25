@@ -44,6 +44,11 @@ COLD_START_MAX_PUSHES_PER_DAY = "3"
 # Suppress near-duplicate alert pushes against alerts sent (or queued) in this
 # many hours. 0 disables duplicate suppression.
 DUPLICATE_WINDOW_HOURS = "6"
+PUBLIC_BASE_URL = "https://ozb-deals.ninjakevslol.workers.dev"
+# Cron heartbeat checks the Telegram webhook every 5 min and auto-registers it if
+# missing; admin health alerts for the same problem are rate-limited to 1/hour.
+WEBHOOK_CHECK_INTERVAL_SECONDS = "300"
+HEALTH_ALERT_COOLDOWN_SECONDS = "3600"
 MAX_ALERT_AGE_SECONDS = "7200"
 INITIAL_LOOKBACK_SECONDS = "180"
 MAX_CLASSIFY_PER_CYCLE = "6"

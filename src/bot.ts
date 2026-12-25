@@ -1,5 +1,6 @@
 /** Telegram update handling: inline feedback buttons + text commands. */
 import type { AppConfig } from "./config";
+import { hasBaseProfile } from "./learning";
 import { feedbackFooter, parseCallbackData, TelegramError, type TelegramClient } from "./telegram";
 import type { Repo } from "./repo";
 import type { FeedbackSignal, TelegramUpdate } from "./types";
@@ -46,6 +47,8 @@ export const HELP_TEXT = [
   "/avoid <text> — add something to avoid",
   "/unwant <text> or /unavoid <text> — remove an added preference",
   "/prefs — show added preferences and muted stores",
+  "/feedback — show your latest 👍 / 👎 / 🔕 feedback",
+  "/clear — reset learned data (send /clear confirm)",
   "/mute <store> — never alert deals from this store",
   "/unmute <store> — allow this store again",
   "/mutes — list muted stores",
@@ -56,7 +59,7 @@ export const HELP_TEXT = [
   "Those taps become examples in future classifications; mutes skip AI entirely.",
 ].join("\n");
 
-function formatStats(s: Record<string, unknown>): string {
+function formatStats(s: Record<string, unknown>, config?: AppConfig): string {
   const obj = (v: unknown): Record<string, number> =>
     typeof v === "object" && v !== null ? (v as Record<string, number>) : {};
   const verdicts = obj(s.verdicts);
@@ -69,7 +72,7 @@ function formatStats(s: Record<string, unknown>): string {
     Object.entries(notes)
       .map(([k, v]) => `${k} ${v}`)
       .join(", ") || "none";
-  return [
+  const lines = [
     "ozb-deals stats",
     `Deals: ${s.deals_total ?? 0} (unclassified: ${s.unclassified ?? 0})`,
     `Verdicts: ${verdictText}`,
@@ -77,7 +80,14 @@ function formatStats(s: Record<string, unknown>): string {
     `Sent last 24h: ${s.sent_last_24h ?? 0}`,
     `Classifier calls 24h: ${s.classifier_calls_24h ?? 0} (failures: ${s.classifier_failures_24h ?? 0})`,
     `Feedback: ${s.feedback_total ?? 0} · Mutes: ${s.mutes_total ?? 0} · Preferences: ${s.preferences_total ?? 0}`,
-  ].join("\n");
+  ];
+  if (config) {
+    const signals =
+      Number(s.feedback_total ?? 0) + Number(s.mutes_total ?? 0) + Number(s.preferences_total ?? 0);
+    const learning = !hasBaseProfile(config.profile) && signals === 0;
+    lines.push(`Learning mode: ${learning ? "on (no signals yet)" : "off"}`);
+  }
+  return lines.join("\n");
 }
 
 async function handleCallback(update: TelegramUpdate, ctx: BotContext): Promise<string> {
@@ -239,8 +249,36 @@ async function handleCommand(update: TelegramUpdate, ctx: BotContext): Promise<s
       reply = `Undid last feedback: ${SIGNAL_LABEL[latest.signal]} on "${truncate(latest.title, 90)}".${extra}`;
       break;
     }
+    case "feedback": {
+      const recent = await ctx.repo.listRecentFeedback(10);
+      if (recent.length === 0) {
+        reply = "No feedback yet. Tap 👍 or 👎 on an alert to teach me.";
+      } else {
+        const lines = recent.map(
+          (row) => `${SIGNAL_LABEL[row.signal]} — ${truncate(row.title || `#${row.nodeId}`, 90)}`,
+        );
+        reply = ["Recent feedback (newest first):", ...lines, "", "Send /undo to remove the latest."].join(
+          "\n",
+        );
+      }
+      break;
+    }
+    case "clear": {
+      if (args.trim().toLowerCase() !== "confirm") {
+        reply = "This deletes ALL feedback, wants/avoids and muted stores.\nSend /clear confirm to proceed.";
+        break;
+      }
+      const cleared = await ctx.repo.clearShopperSignals();
+      reply = [
+        `Cleared ${cleared.feedback} feedback, ${cleared.preferences} preferences and ${cleared.mutes} mutes.`,
+        hasBaseProfile(ctx.config.profile)
+          ? "Your base profile from Worker vars still applies."
+          : "Learning mode is back on — future starter alerts will have the learning hint.",
+      ].join("\n");
+      break;
+    }
     case "stats": {
-      reply = formatStats(await ctx.repo.stats(ctx.now));
+      reply = formatStats(await ctx.repo.stats(ctx.now), ctx.config);
       break;
     }
     default:

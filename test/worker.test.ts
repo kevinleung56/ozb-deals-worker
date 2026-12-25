@@ -484,6 +484,121 @@ describe("scheduled heartbeat and poller admin", () => {
     expect(await new Repo(db.asD1()).getKV("live_last_ts")).toBeNull();
   });
 
+  it("sends a rate-limited Telegram health alert for recent poller issues", async () => {
+    const db = new MemoryD1();
+    const issue = {
+      key: "classifier_errors",
+      message: "Workers AI classification failed 2 times in one cycle",
+      at: 1_800_000_000,
+    };
+    const { namespace } = fakePollerNamespace([], () =>
+      new Response(
+        JSON.stringify({ enabled: true, interval_seconds: 20, alarm_at: 123, recent_issues: [issue] }),
+        { status: 200, headers: { "content-type": "application/json" } },
+      ),
+    );
+    const env = makeEnv(db, { POLLER: namespace });
+    const calls: Array<{ url: string; body: Record<string, unknown> }> = [];
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+        calls.push({
+          url: String(input),
+          body: JSON.parse(String(init?.body ?? "{}")) as Record<string, unknown>,
+        });
+        return new Response(JSON.stringify({ ok: true, result: { message_id: 1 } }), {
+          status: 200,
+          headers: { "content-type": "application/json" },
+        });
+      }),
+    );
+    const now = 1_800_000_000;
+    const first = waitUntilContext();
+    await worker.scheduled!(scheduledController(now * 1000), env, first.ctx);
+    await first.flush();
+
+    expect(calls).toHaveLength(1);
+    expect(calls[0].url).toBe("https://api.telegram.org/bot123:test-token/sendMessage");
+    expect(calls[0].body).toMatchObject({ chat_id: "12345" });
+    expect(String(calls[0].body.text)).toContain(
+      "⚠️ ozb-deals: Workers AI classification failed 2 times in one cycle",
+    );
+
+    const second = waitUntilContext();
+    await worker.scheduled!(scheduledController((now + 30) * 1000), env, second.ctx);
+    await second.flush();
+    expect(calls).toHaveLength(1);
+  });
+
+  it("auto-registers a missing Telegram webhook on the cron heartbeat", async () => {
+    const db = new MemoryD1();
+    const poller = fakePollerNamespace([], () =>
+      new Response(JSON.stringify({ enabled: true, interval_seconds: 20, alarm_at: 123 }), {
+        status: 200,
+        headers: { "content-type": "application/json" },
+      }),
+    );
+    const env = makeEnv(db, {
+      POLLER: poller.namespace,
+      PUBLIC_BASE_URL: "https://ozb-deals.example",
+      WEBHOOK_CHECK_INTERVAL_SECONDS: "300",
+    });
+    const calls: Array<{ url: string; body: Record<string, unknown> }> = [];
+    let webhookUrl = "";
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+        const url = String(input);
+        const body = JSON.parse(String(init?.body ?? "{}")) as Record<string, unknown>;
+        calls.push({ url, body });
+        if (url.endsWith("/getWebhookInfo")) {
+          return new Response(JSON.stringify({ ok: true, result: { url: webhookUrl } }), {
+            status: 200,
+            headers: { "content-type": "application/json" },
+          });
+        }
+        if (url.endsWith("/setWebhook")) {
+          webhookUrl = String(body.url);
+          return new Response(JSON.stringify({ ok: true, result: true }), {
+            status: 200,
+            headers: { "content-type": "application/json" },
+          });
+        }
+        return new Response(JSON.stringify({ ok: true, result: { message_id: 5 } }), {
+          status: 200,
+          headers: { "content-type": "application/json" },
+        });
+      }),
+    );
+
+    const now = 1_800_000_000;
+    const first = waitUntilContext();
+    await worker.scheduled!(scheduledController(now * 1000), env, first.ctx);
+    await first.flush();
+
+    const set = calls.find((c) => c.url.endsWith("/setWebhook"));
+    expect(set?.body).toMatchObject({
+      url: "https://ozb-deals.example/telegram/webhook",
+      secret_token: "webhook-secret",
+      allowed_updates: ["message", "callback_query"],
+    });
+    const alert = calls.find((c) => c.url.endsWith("/sendMessage"));
+    expect(String(alert?.body.text)).toContain(
+      "Telegram webhook was missing; automatically re-registered it.",
+    );
+
+    const countBefore = calls.length;
+    const withinInterval = waitUntilContext();
+    await worker.scheduled!(scheduledController((now + 60) * 1000), env, withinInterval.ctx);
+    await withinInterval.flush();
+    expect(calls.length).toBe(countBefore);
+
+    const afterInterval = waitUntilContext();
+    await worker.scheduled!(scheduledController((now + 400) * 1000), env, afterInterval.ctx);
+    await afterInterval.flush();
+    expect(calls.filter((c) => c.url.endsWith("/setWebhook"))).toHaveLength(1);
+  });
+
   it("proxies /admin/poller status and start/stop actions to the Durable Object", async () => {
     const calls: string[] = [];
     const { namespace, stub } = fakePollerNamespace(calls, (url) => {

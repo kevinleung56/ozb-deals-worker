@@ -1,0 +1,109 @@
+/** Health checks + rate-limited admin Telegram alerts. */
+import type { AppConfig } from "./config";
+import { defaultLogger } from "./pipeline";
+import { Repo } from "./repo";
+import { TelegramClient } from "./telegram";
+import type { Env } from "./types";
+
+export interface HealthProblem {
+  key: string;
+  message: string;
+}
+
+function errorMessage(err: unknown): string {
+  return err instanceof Error ? err.message : String(err);
+}
+
+/**
+ * Send one Telegram warning per problem kind, at most once per
+ * HEALTH_ALERT_COOLDOWN_SECONDS. Never throws (health alerting must not break
+ * the cron heartbeat).
+ */
+export async function sendHealthAlerts(
+  env: Env,
+  config: AppConfig,
+  now: number,
+  problems: HealthProblem[],
+): Promise<string[]> {
+  if (problems.length === 0 || !config.telegramBotToken || !config.telegramChatId) return [];
+  const unique = new Map<string, HealthProblem>();
+  for (const problem of problems) {
+    if (!unique.has(problem.key)) unique.set(problem.key, problem);
+  }
+  const repo = new Repo(env.DB);
+  const tg = new TelegramClient(config.telegramBotToken);
+  const sent: string[] = [];
+  for (const problem of unique.values()) {
+    const kvKey = `health_alert:${problem.key}`;
+    try {
+      const last = await repo.getIntKV(kvKey);
+      if (last !== null && now - last < config.healthAlertCooldownSeconds) continue;
+      await repo.setKV(kvKey, String(now));
+      await tg.sendText(config.telegramChatId, `⚠️ ozb-deals: ${problem.message}`);
+      sent.push(problem.key);
+    } catch (err) {
+      defaultLogger("warn", "health alert failed", { key: problem.key, error: errorMessage(err) });
+    }
+  }
+  return sent;
+}
+
+/**
+ * Throttled check of Telegram's webhook registration. Re-registers automatically
+ * when the webhook is missing or points elsewhere (e.g. after a bot token
+ * rotation cleared it), and reports recent delivery errors.
+ */
+export async function checkTelegramWebhook(
+  env: Env,
+  config: AppConfig,
+  now: number,
+): Promise<HealthProblem[]> {
+  if (
+    !config.publicBaseUrl ||
+    !config.telegramBotToken ||
+    !config.telegramWebhookSecret ||
+    config.webhookCheckIntervalSeconds <= 0
+  ) {
+    return [];
+  }
+  const repo = new Repo(env.DB);
+  const lastChecked = await repo.getIntKV("webhook_checked_at");
+  if (lastChecked !== null && now - lastChecked < config.webhookCheckIntervalSeconds) return [];
+  try {
+    await repo.setKV("webhook_checked_at", String(now));
+  } catch (err) {
+    defaultLogger("warn", "could not record webhook check time", { error: errorMessage(err) });
+  }
+
+  const expected = `${config.publicBaseUrl}/telegram/webhook`;
+  const tg = new TelegramClient(config.telegramBotToken);
+  try {
+    const info = await tg.getWebhookInfo();
+    const url = typeof info.url === "string" ? info.url : "";
+    if (url !== expected) {
+      await tg.setWebhook(expected, config.telegramWebhookSecret);
+      defaultLogger("warn", "telegram webhook re-registered", {
+        was: url || "(missing)",
+        expected,
+      });
+      return [
+        {
+          key: "webhook_repaired",
+          message: `Telegram webhook was ${url ? `set to ${url}` : "missing"}; automatically re-registered it.`,
+        },
+      ];
+    }
+    const lastError = typeof info.last_error_message === "string" ? info.last_error_message : "";
+    const lastErrorDate = Number(info.last_error_date ?? 0);
+    if (lastError && lastErrorDate > 0 && now - lastErrorDate < 3600) {
+      return [
+        { key: "webhook_delivery_error", message: `Telegram reports webhook errors: ${lastError}` },
+      ];
+    }
+    return [];
+  } catch (err) {
+    const message = errorMessage(err);
+    defaultLogger("warn", "telegram webhook health check failed", { error: message });
+    return [{ key: "webhook_check_failed", message: `Telegram webhook health check failed: ${message}` }];
+  }
+}

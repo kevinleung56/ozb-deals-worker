@@ -155,11 +155,13 @@ mode using feedback and preferences.
 | `/avoid <text>` | Add an avoid (max 30) |
 | `/unwant <text>` / `/unavoid <text>` | Remove an added entry (case-insensitive exact text) |
 | `/prefs` | Show added wants/avoids and muted stores |
+| `/feedback` | Show your latest 10 👍/👎/🔕 feedback records |
+| `/clear confirm` | Delete all feedback, wants/avoids and mutes and return to learning mode (`/clear` alone only shows a warning) |
 | `/mute <store>` | Never classify or alert deals from this store |
 | `/unmute <store>` | Remove from mute list (case-insensitive) |
 | `/mutes` | List muted stores |
 | `/undo` | Undo your most recent feedback (also unmutes if it was a 🔕 tap) |
-| `/stats` | Pipeline/deal/feedback counters |
+| `/stats` | Pipeline/deal/feedback counters, including `Learning mode: on/off` |
 
 ### Habit learning
 
@@ -193,6 +195,9 @@ Edit `[vars]` in `wrangler.toml` (re-deploy with `npx wrangler deploy` after cha
 | `MAX_PUSHES_PER_DAY` | `15` | Rolling 24 h cap on Telegram pushes (normal personalized mode) |
 | `COLD_START_MAX_PUSHES_PER_DAY` | `3` | Rolling 24 h starter-push cap while learning mode has no signals yet (min 1, max 25) |
 | `DUPLICATE_WINDOW_HOURS` | `6` | Suppress a near-duplicate of an alert sent/queued in this many hours (0 disables, max 168) |
+| `PUBLIC_BASE_URL` | `https://ozb-deals.<subdomain>.workers.dev` | Public Worker origin used for webhook auto-registration; empty disables webhook health checks |
+| `WEBHOOK_CHECK_INTERVAL_SECONDS` | `300` | How often the cron heartbeat checks/re-registers the Telegram webhook (0 disables, max 3600) |
+| `HEALTH_ALERT_COOLDOWN_SECONDS` | `3600` | Minimum gap between repeated admin health alerts for the same problem (60–86400) |
 | `MAX_ALERT_AGE_SECONDS` | `7200` | Deals older than this are marked `stale` and never alerted |
 | `INITIAL_LOOKBACK_SECONDS` | `180` | First-run lookback before a `live_last_ts` cursor exists |
 | `MAX_CLASSIFY_PER_CYCLE` | `6` | Per-minute classification spend guard (min 1, max 20) |
@@ -235,6 +240,22 @@ cycle:
 Every cycle logs one JSON summary (visible with `npx wrangler tail`) such as
 `{"msg":"cycle complete","source":"poller","feed":"ok","new_deals":3,"classified":3,"alerts_queued":1,"duplicates_suppressed":0,...,"notifications_sent":1}`.
 
+### Health monitoring and self-healing
+
+Every cron heartbeat (once a minute) checks:
+
+- **Poller issues:** the poller keeps recent issues for an hour (cycle crash, 2+ AI classification errors in one cycle,
+  permanently failed Telegram alerts, OzBargain feed errors) and exposes them as `recent_issues` on `/admin/poller`.
+  If the poller is unreachable, the cron heartbeat runs a cycle directly and reports that too.
+- **Telegram webhook:** every `WEBHOOK_CHECK_INTERVAL_SECONDS` (default 5 min) it calls `getWebhookInfo`; if the webhook
+  is missing or points somewhere other than `${PUBLIC_BASE_URL}/telegram/webhook`, it re-registers it automatically using
+  `TELEGRAM_WEBHOOK_SECRET`. Recent Telegram delivery errors are also reported.
+
+Problems are sent to the owner chat as `⚠️ ozb-deals: …` messages, at most once per problem kind per
+`HEALTH_ALERT_COOLDOWN_SECONDS` (default 1 h), tracked in D1 `kv` (`health_alert:<kind>`). Health alert failures never
+break the heartbeat. `/clear confirm` wipes learned signals; `/feedback` shows your most recent signals; `/stats` shows
+whether learning mode is on or off.
+
 ### Duplicate suppression
 
 Two layers keep repeats off Telegram:
@@ -264,7 +285,7 @@ re-arms the next alarm so the chain cannot die. `/admin/poller` returns the poll
 cp .dev.vars.example .dev.vars      # fill in test values
 npm run db:migrate:local            # applies migrations to .wrangler/state
 npm run dev                         # http://localhost:8787
-npm test                            # 102 unit/integration tests (vitest + in-memory D1 shim)
+npm test                            # 108 unit/integration tests (vitest + in-memory D1 shim)
 npm run typecheck
 ```
 
@@ -315,11 +336,13 @@ src/ozbargain.ts           Live feed fetch + parsing
 src/classifier.ts          Prompt, JSON schema, Workers AI call, parsing, shouldPush
 src/learning.ts            Learned notes, learning-mode detection + prompt shopper state
 src/dedupe.ts              Near-duplicate alert detection (title fingerprint + store check)
+src/health.ts              Webhook self-healing + rate-limited admin health alerts
 src/repo.ts                D1 data access
 src/telegram.ts            Alert HTML/keyboard, callback parsing, Bot API client
 src/bot.ts                 Webhook update handling: owner check, feedback buttons, commands
 src/config.ts, src/types.ts, src/util.ts
 test/                      Vitest suites with in-memory D1, fake AI/Telegram
+.github/workflows/ci.yml   GitHub Actions: npm ci, typecheck, tests on push/PR
 ```
 
 ## Security notes

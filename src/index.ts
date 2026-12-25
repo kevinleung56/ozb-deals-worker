@@ -1,10 +1,11 @@
 /** Worker entry point: fetch routes + scheduled cron handler. */
+import { checkTelegramWebhook, sendHealthAlerts, type HealthProblem } from "./health";
 import { handleTelegramUpdate } from "./bot";
 import { classifyDeal, type AiRunner } from "./classifier";
 import { loadConfig, type AppConfig } from "./config";
 import { buildShopperState } from "./learning";
 import { fetchLive } from "./ozbargain";
-import { defaultLogger, runCycle } from "./pipeline";
+import { defaultLogger, MAX_CONSECUTIVE_CLASSIFIER_ERRORS, runCycle } from "./pipeline";
 import { DealPoller, POLLER_INSTANCE_NAME } from "./poller";
 import { Repo } from "./repo";
 import { TelegramClient, webhookSecretMatches } from "./telegram";
@@ -52,30 +53,81 @@ function pollerStub(env: Env): DurableObjectStub | null {
  * absent) the cron invocation runs a cycle itself so alerts still flow.
  */
 async function heartbeat(env: Env, now: number): Promise<void> {
+  const config = loadConfig(env);
+  const problems: HealthProblem[] = [];
+  let handled = false;
   const stub = pollerStub(env);
   if (stub) {
     try {
       const res = await stub.fetch("https://poller/ensure", { method: "POST" });
       if (res.ok) {
-        const data = (await res.json()) as { enabled?: boolean; alarm_at?: number | null };
+        const data = (await res.json()) as {
+          enabled?: boolean;
+          alarm_at?: number | null;
+          recent_issues?: Array<{ key: string; message: string }>;
+        };
         if (data.enabled === false) {
           defaultLogger("info", "cron heartbeat: poller disabled by admin");
         } else {
           defaultLogger("info", "cron heartbeat: poller active", { alarm_at: data.alarm_at ?? null });
         }
-        return;
+        for (const issue of data.recent_issues ?? []) {
+          problems.push({ key: issue.key, message: issue.message });
+        }
+        handled = true;
+      } else {
+        defaultLogger("warn", "cron heartbeat: poller returned an error; running cycle directly", {
+          status: res.status,
+        });
+        problems.push({
+          key: "poller_unavailable",
+          message: `poller returned HTTP ${res.status}; cron is running cycles directly`,
+        });
       }
-      defaultLogger("warn", "cron heartbeat: poller returned an error; running cycle directly", {
-        status: res.status,
-      });
     } catch (err) {
       defaultLogger("warn", "cron heartbeat: poller unavailable; running cycle directly", {
         error: errorMessage(err),
       });
+      problems.push({
+        key: "poller_unavailable",
+        message: `poller unreachable (${errorMessage(err)}); cron is running cycles directly`,
+      });
     }
   }
-  const summary = await runCycle(env, now);
-  defaultLogger("info", "cycle complete", { source: "cron", ...summary });
+
+  problems.push(...(await checkTelegramWebhook(env, config, now)));
+  if (handled) {
+    await sendHealthAlerts(env, config, now, problems);
+    return;
+  }
+
+  try {
+    const summary = await runCycle(env, now);
+    defaultLogger("info", "cycle complete", { source: "cron", ...summary });
+    if (summary.classifier_errors >= MAX_CONSECUTIVE_CLASSIFIER_ERRORS) {
+      problems.push({
+        key: "classifier_errors",
+        message: `Workers AI classification failed ${summary.classifier_errors} times in one cycle`,
+      });
+    }
+    if (summary.notifications_failed > 0) {
+      problems.push({
+        key: "notification_failed",
+        message: `${summary.notifications_failed} Telegram alert(s) failed permanently`,
+      });
+    }
+    if (summary.feed.startsWith("error:")) {
+      problems.push({
+        key: "feed_error",
+        message: `OzBargain feed error: ${summary.feed.slice(0, 200)}`,
+      });
+    }
+  } catch (err) {
+    const message = errorMessage(err);
+    defaultLogger("error", "scheduled cycle crashed", { error: message });
+    problems.push({ key: "cron_cycle_crashed", message: `cron fallback cycle crashed: ${message}` });
+  }
+  await sendHealthAlerts(env, config, now, problems);
 }
 
 async function handleWebhook(request: Request, env: Env, config: AppConfig): Promise<Response> {
