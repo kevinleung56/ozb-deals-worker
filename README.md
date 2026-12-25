@@ -1,16 +1,19 @@
 # ozb-deals-worker
 
 Zero-cost OzBargain deal recommender that runs entirely on **Cloudflare Workers + Workers AI + D1 + Telegram**.
-Every minute it polls the OzBargain live feed, classifies each new deal against your profile with a Workers AI LLM, and
-pushes only the good matches to Telegram with 👍 / 👎 / 🔕 buttons that feed back into future classifications.
+A Durable Object alarm polls the OzBargain live feed about every 20 seconds, classifies each new deal against your
+profile with a Workers AI LLM, and pushes only the good matches to Telegram with 👍 / 👎 / 🔕 buttons that feed back
+into future classifications. A 1-minute cron trigger stays as a watchdog that re-arms the alarm and falls back to a
+direct cycle if the poller is ever down.
 
 This is the serverless counterpart to the Python/Docker version in `../ozb-deals/` (that project is untouched).
 
 ```
-cron (1 min) ──► Worker ──► D1 (seen deals, classifier cache, feedback, mutes, prefs)
-                  │  ├──► OzBargain /api/live?last=<ts>
-                  │  ├──► Workers AI (JSON-mode verdict per new deal)
-                  │  └──► Telegram sendMessage (alerts + inline buttons)
+Durable Object alarm (~20 s) ──► runCycle ──► D1 (seen deals, classifier cache, feedback, mutes, prefs)
+                                      ├──► OzBargain /api/live?last=<ts>
+                                      ├──► Workers AI (JSON-mode verdict per new deal)
+                                      └──► Telegram sendMessage (alerts + inline buttons)
+cron (1 min, watchdog) ──► ensures poller alarm is armed; runs a cycle itself only if poller is unreachable
 Telegram webhook ──► Worker ──► D1 (feedback/mutes/prefs) + editMessageText
 ```
 
@@ -20,12 +23,13 @@ Telegram webhook ──► Worker ──► D1 (feedback/mutes/prefs) + editMess
 
 | Resource | Free allowance | This project uses |
 | --- | --- | --- |
-| Workers requests | 100,000/day | ~1,440 cron + a few webhook calls |
+| Workers requests | 100,000/day | ~1,440 cron + a few webhook/admin calls |
 | Workers CPU | 10 ms/invocation | I/O-bound; parsing is tiny |
 | Workers subrequests | 50/invocation (D1 queries count too) | ≤ ~39 on a worst-case cycle (see below) |
 | Workers AI | 10,000 neurons/day (resets 00:00 UTC) | ~25 neurons/deal with `mistral-small-3.1-24b-instruct` (≈400 deals/day); real feed volume is ~75/day |
 | D1 | 500 MB, 100k writes/day | Tiny tables, ≤ ~20 rows/min |
-| Cron Triggers | 5 per account, 1-minute minimum | 1 trigger (`* * * * *`) |
+| Durable Objects | 100,000 requests/day, 13,000 GB-s/day, 100k rows written/day (SQLite-backed, free) | 20 s alarm = 4,320 alarms/day + a few admin calls; each cycle runs ~1–3 s (~600–1,700 GB-s/day) |
+| Cron Triggers | 5 per account, 1-minute minimum | 1 trigger (`* * * * *`) watchdog |
 | Telegram Bot API | Free | Your own bot |
 
 No credit card is needed for the Workers Free plan. If Workers AI runs out for the day, classifications fail and
@@ -38,8 +42,11 @@ and joins notification context into one query, so a worst-case cycle with defaul
 `11 + 2 × classified + 2 × notified` ≈ 39 subrequests (6 classified, 8 pushed). Raising both limits together can push a
 cycle over 50; the unit tests assert the default ceiling stays under budget.
 
-**Latency:** cron granularity is 60 s, so a new deal is typically pushed within ~60–70 s of appearing. A Durable Object
-alarm can later poll every 20–30 s if you want faster alerts (not built yet).
+**Latency:** the Durable Object alarm polls every `POLL_INTERVAL_SECONDS` (default 20 s, min 10, max 60), so a new
+deal is typically classified and pushed within ~20–25 s of appearing. A cycle that starts late or overlaps is skipped by
+the D1 lock (`cycle_lock`), and the 1-minute cron watchdog re-arms the alarm if it ever goes missing. Adjust the cadence
+with the `POLL_INTERVAL_SECONDS` var. Manage polling with `GET /admin/poller` (status) and
+`POST /admin/poller?action=stop|start|ensure`.
 
 ---
 
@@ -101,10 +108,12 @@ curl -sS -H "Authorization: Bearer $KEY" "$BASE/admin/smoke"        # checks liv
 curl -sS -X POST -H "Authorization: Bearer $KEY" "$BASE/admin/test-telegram"   # sends a test message
 curl -sS -X POST -H "Authorization: Bearer $KEY" "$BASE/admin/run"             # runs one full cycle now
 curl -sS -H "Authorization: Bearer $KEY" "$BASE/admin/stats"
+curl -sS -H "Authorization: Bearer $KEY" "$BASE/admin/poller"                  # DO poller status: alarm_at, last_summary, runs
 ```
 
-Then send `/help` to the bot in Telegram; it should reply with the command list. The cron trigger is live as soon as
-the Worker is deployed.
+Then send `/help` to the bot in Telegram; it should reply with the command list. The cron watchdog arms the poller alarm
+within a minute of the first deploy; to arm it immediately run
+`curl -sS -X POST -H "Authorization: Bearer $KEY" "$BASE/admin/poller?action=start"`.
 
 ---
 
@@ -169,6 +178,7 @@ Edit `[vars]` in `wrangler.toml` (re-deploy with `npx wrangler deploy` after cha
 | `MAX_CLASSIFY_PER_CYCLE` | `6` | Per-minute classification spend guard (min 1, max 20) |
 | `MAX_NOTIFY_PER_CYCLE` | `8` | Per-minute Telegram send guard (min 1, max 25) |
 | `MAX_PUSH_ATTEMPTS` | `3` | Failed Telegram sends retry with 60 s → 120 s → … backoff |
+| `POLL_INTERVAL_SECONDS` | `20` | Durable Object alarm cadence (min 10, max 60); each alarm runs a full cycle |
 | `LIVE_URL` | OzBargain `/api/live` | The code appends/overwrites `last=<unix_ts>` |
 | `PROFILE_ABOUT`, `PROFILE_WANT`, `PROFILE_AVOID` | tech bargain shopper profile | Base profile; `WANT`/`AVOID` are `;` or newline separated |
 | `DRY_RUN` | unset | `true` = classify and count alerts but never send/queue pushes (set as a secret or var) |
@@ -178,21 +188,32 @@ If `ADMIN_KEY` is unset, all `/admin/*` routes return 404.
 
 ### How a cycle works
 
-1. Takes a 55 s D1 lock (`cycle_lock`) so overlapping cron runs skip (`feed: "locked"`).
+The `DealPoller` Durable Object (`src/poller.ts`) holds an alarm. When it fires, it runs one cycle and sets the next
+alarm for `start + POLL_INTERVAL_SECONDS`. The cron job runs every minute only as a watchdog: it calls the poller to
+make sure an alarm is armed, and runs a cycle itself only if the poller is unreachable or the binding is absent. Each
+cycle:
+
+1. Takes a 55 s D1 lock (`cycle_lock`) with one atomic conditional upsert, so overlapping cycles (poller, cron fallback,
+   manual `/admin/run`) skip with `feed: "locked"` and cannot double-send. The lock is released at the end; 55 s is the
+   crash-recovery TTL.
 2. Fetches `LIVE_URL?last=<live_last_ts>` (first run uses `now - INITIAL_LOOKBACK_SECONDS`) and upserts `type=Deal`,
    `action=Post` records into `deals` in one D1 batch. Existing rows are left untouched.
 3. For up to `MAX_CLASSIFY_PER_CYCLE` unclassified deals: skips stale deals (`age_filter`) and muted stores
    (`mute_filter`); otherwise calls the LLM and saves the verdict, call log and (for alerts at ≥ threshold) the queue
    entry in one D1 batch. If a deal fails classification it stays unclassified but moves behind fresh deals for the next
    cycle (`classifier_calls` failure count orders the queue), so one bad title cannot block other deals. After 2
-   consecutive AI failures the cycle stops classifying early (likely outage/quota), and retries next minute.
+   consecutive AI failures the cycle stops classifying early (likely outage/quota), and retries next cycle.
 4. Flushes due `notifications` using one joined query for context: enforces the rolling-24 h push cap (over-cap alerts
    are marked `suppressed`), re-checks deal expiry, sends via Telegram, retries failures with backoff, and marks
    permanently failed after `MAX_PUSH_ATTEMPTS`.
 5. Releases the lock.
 
 Every cycle logs one JSON summary (visible with `npx wrangler tail`) such as
-`{"msg":"cycle complete","feed":"ok","new_deals":3,"classified":3,"alerts_queued":1,...,"notifications_sent":1}`.
+`{"msg":"cycle complete","source":"poller","feed":"ok","new_deals":3,"classified":3,"alerts_queued":1,...,"notifications_sent":1}`.
+A poller cycle that throws is caught, recorded in the poller state (`last_error`, `consecutive_errors`) and still
+re-arms the next alarm so the chain cannot die. `/admin/poller` returns the poller snapshot (`enabled`, `interval_seconds`,
+`alarm_at`, `runs`, `last_run_at`, `last_summary`, `last_error`, `consecutive_errors`).
+`POST /admin/poller?action=stop` disables it (cron then does nothing too); `?action=start` re-enables and arms it.
 
 ---
 
@@ -202,13 +223,15 @@ Every cycle logs one JSON summary (visible with `npx wrangler tail`) such as
 cp .dev.vars.example .dev.vars      # fill in test values
 npm run db:migrate:local            # applies migrations to .wrangler/state
 npm run dev                         # http://localhost:8787
-npm test                            # 72 unit/integration tests (vitest + in-memory D1 shim)
+npm test                            # 83 unit/integration tests (vitest + in-memory D1 shim)
 npm run typecheck
 ```
 
 - In `wrangler dev`, the `AI` binding is remote-only and returns "Binding AI needs to be run remotely" unless you run
   `npx wrangler dev --remote` (uses your Cloudflare account/quota) — the `/admin/run` cycle still works for feed + D1.
-- Trigger the cron handler manually: `curl "http://localhost:8787/__scheduled?cron=*+*+*+*+*"` (needs `--test-scheduled`).
+- The Durable Object poller also runs locally: trigger `/__scheduled?cron=*+*+*+*+*` (needs `--test-scheduled`) to arm
+  it, then its alarm runs every `POLL_INTERVAL_SECONDS` (set `POLL_INTERVAL_SECONDS=15` in `.dev.vars` for a quick
+  local test; it is read as a secret there). Check it with `curl -H "Authorization: Bearer <key>" localhost:8787/admin/poller`.
 - `DRY_RUN=true` in `.dev.vars` lets you exercise the whole cycle without sending Telegram messages.
 - Tests use `node:sqlite` (`DatabaseSync`) behind a tiny D1 shim (`test/helpers.ts`), so they need Node ≥ 22.5 and no
   Cloudflare account.
@@ -220,6 +243,7 @@ npm run typecheck
 | Symptom | Check |
 | --- | --- |
 | No alerts at all | `npx wrangler tail`, then `/admin/run` and `/admin/stats`; confirm the live feed and `ai.ok` via `/admin/smoke` |
+| Alerts stopped / slow | `GET /admin/poller`: check `enabled` (must be `true`), `alarm_at` (future ms timestamp), `last_run_at` (recent), `last_error`. `POST /admin/poller?action=start` re-arms |
 | `/admin/smoke` → `HTML instead of JSON` | OzBargain/Cloudflare challenged the Worker egress; retry later; feed error keeps queue flushing working |
 | Workers AI quota | Errors mention neurons/limits; resets 00:00 UTC; switch to `granite-4.0-h-micro` or lower `MAX_CLASSIFY_PER_CYCLE` |
 | Telegram 401/403 | Re-check bot token, chat id, and that you have messaged the bot first |
@@ -242,7 +266,8 @@ curl -sS "https://api.telegram.org/bot<BOT_TOKEN>/getWebhookInfo" | python3 -m j
 
 ```
 migrations/               D1 schema: deals, classifications, notifications, classifier_calls, kv, feedback, mutes, preferences + indexes
-src/index.ts               Worker fetch router (webhook, admin, health) + scheduled handler
+src/index.ts               Worker fetch router (webhook, admin, health) + cron watchdog heartbeat; exports DealPoller
+src/poller.ts              DealPoller Durable Object: alarm every POLL_INTERVAL_SECONDS, status + start/stop/ensure
 src/pipeline.ts            runCycle: lock → poll → classify → flush notifications
 src/ozbargain.ts           Live feed fetch + parsing
 src/classifier.ts          Prompt, JSON schema, Workers AI call, parsing, shouldPush
@@ -265,7 +290,6 @@ test/                      Vitest suites with in-memory D1, fake AI/Telegram
 
 ## Possible next steps
 
-- **Faster polling:** Durable Object alarm every 20–30 s (still on the free plan) to cut alert latency from ~60–70 s.
 - **Verdict cache:** `classifications` already stores every verdict; a future option could reuse near-identical deals.
 - **Persistent activity log:** Telegram `callback_query` + commands are handled per update; a rolling chat log is optional.
 - **More model control:** per-category thresholds or quiet hours if alerts get noisy.

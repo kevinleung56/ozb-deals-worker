@@ -3,6 +3,7 @@
 export interface Env {
   DB: D1Database;
   AI: Ai;
+  POLLER?: DurableObjectNamespace;
 
   // Vars (wrangler.toml [vars])
   LIVE_URL?: string;
@@ -14,6 +15,7 @@ export interface Env {
   MAX_CLASSIFY_PER_CYCLE?: string;
   MAX_NOTIFY_PER_CYCLE?: string;
   MAX_PUSH_ATTEMPTS?: string;
+  POLL_INTERVAL_SECONDS?: string;
   PROFILE_ABOUT?: string;
   PROFILE_WANT?: string;
   PROFILE_AVOID?: string;

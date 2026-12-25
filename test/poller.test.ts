@@ -1,0 +1,224 @@
+import { afterEach, describe, expect, it, vi } from "vitest";
+import { loadConfig } from "../src/config";
+import type { Logger } from "../src/pipeline";
+import { DealPoller } from "../src/poller";
+import { Repo } from "../src/repo";
+import type { Env } from "../src/types";
+import { MemoryD1 } from "./helpers";
+
+const quiet: Logger = () => undefined;
+
+/** Minimal DurableObjectStorage fake: KV values + the alarm slot. */
+class FakeDurableStorage {
+  alarm: number | null = null;
+  alarmWrites: number[] = [];
+  values = new Map<string, unknown>();
+
+  async getAlarm(): Promise<number | null> {
+    return this.alarm;
+  }
+
+  async setAlarm(scheduledTimeMs: number | Date): Promise<void> {
+    this.alarm = typeof scheduledTimeMs === "number" ? scheduledTimeMs : scheduledTimeMs.getTime();
+    this.alarmWrites.push(this.alarm);
+  }
+
+  async deleteAlarm(): Promise<void> {
+    this.alarm = null;
+  }
+
+  async get<T>(key: string): Promise<T | undefined> {
+    return this.values.get(key) as T | undefined;
+  }
+
+  async put<T>(key: string, value: T): Promise<void> {
+    this.values.set(key, structuredClone(value));
+  }
+}
+
+function makePoller(storage: FakeDurableStorage, env: Env): DealPoller {
+  return new DealPoller({ storage } as unknown as DurableObjectState, env, quiet);
+}
+
+function pollerEnv(db: MemoryD1, overrides: Record<string, unknown> = {}): Env {
+  return {
+    DB: db.asD1(),
+    AI: {
+      run: async () => ({
+        response: JSON.stringify({ verdict: "alert", confidence: 0.9, match: 4, category: "electronics" }),
+        usage: { prompt_tokens: 600, completion_tokens: 24 },
+      }),
+    },
+    CLASSIFIER_MODEL: "@cf/test/model",
+    TELEGRAM_BOT_TOKEN: "123:test-token",
+    TELEGRAM_CHAT_ID: "12345",
+    POLL_INTERVAL_SECONDS: "20",
+    ...overrides,
+  } as unknown as Env;
+}
+
+function stubFeedAndTelegram(title = "Samsung 990 Pro 2TB NVMe SSD $149 @ Amazon AU") {
+  const now = Math.floor(Date.now() / 1000);
+  const fetchMock = vi.fn(async (input: RequestInfo | URL) => {
+    const url = String(input);
+    if (url.includes("api.telegram.org")) {
+      return new Response(JSON.stringify({ ok: true, result: { message_id: 321 } }), {
+        status: 200,
+        headers: { "content-type": "application/json" },
+      });
+    }
+    return new Response(
+      JSON.stringify({
+        timestamp: now,
+        records: [
+          {
+            action: "Post",
+            type: "Deal",
+            title,
+            link: "/node/5001",
+            timestamp: now - 5,
+          },
+        ],
+      }),
+      { status: 200, headers: { "content-type": "application/json" } },
+    );
+  });
+  vi.stubGlobal("fetch", fetchMock);
+  return fetchMock;
+}
+
+afterEach(() => {
+  vi.unstubAllGlobals();
+});
+
+describe("poller config", () => {
+  it("defaults POLL_INTERVAL_SECONDS to 20 and accepts overrides within 10-60", () => {
+    expect(loadConfig({} as Env).pollIntervalSeconds).toBe(20);
+    expect(loadConfig({ POLL_INTERVAL_SECONDS: "30" } as Env).pollIntervalSeconds).toBe(30);
+    expect(loadConfig({ POLL_INTERVAL_SECONDS: "1" } as Env).pollIntervalSeconds).toBe(10);
+    expect(loadConfig({ POLL_INTERVAL_SECONDS: "999" } as Env).pollIntervalSeconds).toBe(60);
+  });
+});
+
+describe("DealPoller alarm", () => {
+  it("runs a full cycle and schedules the next alarm one interval after starting", async () => {
+    const db = new MemoryD1();
+    const env = pollerEnv(db);
+    const storage = new FakeDurableStorage();
+    const poller = makePoller(storage, env);
+    stubFeedAndTelegram();
+
+    const before = Date.now();
+    await poller.alarm();
+    const after = Date.now();
+
+    const repo = new Repo(db.asD1());
+    expect((await repo.getDeal(5001))?.title).toContain("Samsung");
+    expect(await repo.getKV("cycle_lock")).toBe("0");
+    const state = (await storage.get<Record<string, unknown>>("state"))!;
+    expect(state.runs).toBe(1);
+    expect(state.lastError).toBeNull();
+    expect(state.lastSummary).toMatchObject({
+      feed: "ok",
+      new_deals: 1,
+      classified: 1,
+      alerts_queued: 1,
+      notifications_sent: 1,
+    });
+    expect(storage.alarm).not.toBeNull();
+    expect(storage.alarm!).toBeGreaterThanOrEqual(before + 20_000 - 5);
+    expect(storage.alarm!).toBeLessThanOrEqual(after + 20_000 + 5);
+  });
+
+  it("keeps the alarm chain alive when the cycle throws", async () => {
+    const broken = {
+      DB: {
+        prepare() {
+          throw new Error("D1 unavailable");
+        },
+      },
+      POLL_INTERVAL_SECONDS: "20",
+    } as unknown as Env;
+    const storage = new FakeDurableStorage();
+    const poller = makePoller(storage, broken);
+
+    await expect(poller.alarm()).resolves.toBeUndefined();
+
+    const state = (await storage.get<Record<string, unknown>>("state"))!;
+    expect(state.runs).toBe(1);
+    expect(state.consecutiveErrors).toBe(1);
+    expect(String(state.lastError)).toContain("D1 unavailable");
+    expect(storage.alarm).not.toBeNull();
+  });
+
+  it("does not run a cycle or re-arm when a stale alarm fires after stop", async () => {
+    const db = new MemoryD1();
+    const storage = new FakeDurableStorage();
+    const poller = makePoller(storage, pollerEnv(db));
+    await poller.fetch(new Request("https://poller/ensure", { method: "POST" }));
+    await poller.fetch(new Request("https://poller/stop", { method: "POST" }));
+    const fetchMock = vi.fn();
+    vi.stubGlobal("fetch", fetchMock);
+
+    await poller.alarm();
+
+    expect(fetchMock).not.toHaveBeenCalled();
+    expect(storage.alarm).toBeNull();
+  });
+});
+
+describe("DealPoller control endpoints", () => {
+  it("ensure arms the alarm once and does not override an existing alarm", async () => {
+    const storage = new FakeDurableStorage();
+    const poller = makePoller(storage, pollerEnv(new MemoryD1()));
+
+    const first = await poller.fetch(new Request("https://poller/ensure", { method: "POST" }));
+    expect(first.status).toBe(200);
+    const firstBody = (await first.json()) as Record<string, unknown>;
+    expect(firstBody.enabled).toBe(true);
+    expect(typeof firstBody.alarm_at).toBe("number");
+    expect(storage.alarmWrites).toHaveLength(1);
+
+    const armedAt = storage.alarm;
+    await poller.fetch(new Request("https://poller/ensure", { method: "POST" }));
+    expect(storage.alarmWrites).toHaveLength(1);
+    expect(storage.alarm).toBe(armedAt);
+  });
+
+  it("stop disables the poller and clears the alarm, start re-enables and re-arms it", async () => {
+    const storage = new FakeDurableStorage();
+    const poller = makePoller(storage, pollerEnv(new MemoryD1()));
+    await poller.fetch(new Request("https://poller/ensure", { method: "POST" }));
+
+    const stopped = await poller.fetch(new Request("https://poller/stop", { method: "POST" }));
+    const stoppedBody = (await stopped.json()) as Record<string, unknown>;
+    expect(stoppedBody.enabled).toBe(false);
+    expect(storage.alarm).toBeNull();
+
+    const started = await poller.fetch(new Request("https://poller/start", { method: "POST" }));
+    const startedBody = (await started.json()) as Record<string, unknown>;
+    expect(startedBody.enabled).toBe(true);
+    expect(typeof startedBody.alarm_at).toBe("number");
+    expect(storage.alarm).not.toBeNull();
+  });
+
+  it("reports status with the configured interval and last run summary", async () => {
+    const db = new MemoryD1();
+    const storage = new FakeDurableStorage();
+    const poller = makePoller(storage, pollerEnv(db));
+    stubFeedAndTelegram();
+    await poller.alarm();
+
+    const res = await poller.fetch(new Request("https://poller/status"));
+    expect(res.status).toBe(200);
+    const body = (await res.json()) as Record<string, unknown>;
+    expect(body).toMatchObject({
+      enabled: true,
+      interval_seconds: 20,
+      runs: 1,
+      consecutive_errors: 0,
+    });
+    expect(body.alarm_at).toBe(storage.alarm);
+    expect(body.last_summary).toMatchObject({ feed: "ok", classified: 1, notifications_sent: 1 });
+  });
+});

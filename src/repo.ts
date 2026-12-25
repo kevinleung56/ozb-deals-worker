@@ -80,12 +80,21 @@ export class Repo {
     return Number.isFinite(n) ? Math.floor(n) : null;
   }
 
-  /** Best-effort single-flight guard for overlapping cron invocations. */
+  /**
+   * Single-flight guard for overlapping cycle invocations (poller alarm,
+   * cron fallback, admin run). Atomic compare-and-set in one SQL statement so
+   * two invocations cannot both read a free lock and proceed.
+   */
   async acquireCycleLock(now: number, ttlSeconds: number): Promise<boolean> {
-    const last = await this.getIntKV("cycle_lock");
-    if (last !== null && last > 0 && now - last < ttlSeconds) return false;
-    await this.setKV("cycle_lock", String(now));
-    return true;
+    const res = await this.db
+      .prepare(
+        `INSERT INTO kv (key, value) VALUES ('cycle_lock', ?)
+         ON CONFLICT(key) DO UPDATE SET value = excluded.value
+         WHERE CAST(kv.value AS INTEGER) <= ?`,
+      )
+      .bind(String(now), now - ttlSeconds)
+      .run();
+    return Number(res.meta?.changes ?? 0) > 0;
   }
 
   async releaseCycleLock(): Promise<void> {

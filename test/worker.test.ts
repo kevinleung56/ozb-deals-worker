@@ -319,3 +319,157 @@ describe("admin routes", () => {
     expect(res.status).toBe(400);
   });
 });
+
+function fakePollerNamespace(calls: string[], respond?: (url: string, init?: RequestInit) => Response) {
+  const stub = {
+    fetch: vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      calls.push(url);
+      if (respond) return respond(url, init);
+      return new Response(
+        JSON.stringify({ enabled: true, interval_seconds: 20, alarm_at: Date.now() + 1000 }),
+        { status: 200, headers: { "content-type": "application/json" } },
+      );
+    }),
+  };
+  const namespace = {
+    idFromName: vi.fn((name: string) => {
+      calls.push(`idFromName:${name}`);
+      return "default-id";
+    }),
+    get: vi.fn(() => stub),
+  } as unknown as DurableObjectNamespace;
+  return { namespace, stub };
+}
+
+function waitUntilContext(): { ctx: ExecutionContext; flush: () => Promise<void> } {
+  const pending: Promise<unknown>[] = [];
+  return {
+    ctx: {
+      waitUntil: (p: Promise<unknown>) => {
+        pending.push(p);
+      },
+    } as unknown as ExecutionContext,
+    flush: async () => {
+      await Promise.all(pending);
+    },
+  };
+}
+
+function scheduledController(ms: number): ScheduledController {
+  return { scheduledTime: ms, cron: "* * * * *", noRetry: () => undefined } as unknown as ScheduledController;
+}
+
+describe("scheduled heartbeat and poller admin", () => {
+  it("cron heartbeat ensures the poller alarm instead of running a cycle itself", async () => {
+    const db = new MemoryD1();
+    const calls: string[] = [];
+    const { namespace, stub } = fakePollerNamespace(calls);
+    const env = makeEnv(db, { POLLER: namespace });
+    const fetchMock = vi.fn(async () => new Response("{}", { status: 200 }));
+    vi.stubGlobal("fetch", fetchMock);
+    const { ctx, flush } = waitUntilContext();
+
+    await worker.scheduled!(scheduledController(Date.now()), env, ctx);
+    await flush();
+
+    expect(stub.fetch).toHaveBeenCalledWith("https://poller/ensure", { method: "POST" });
+    expect(fetchMock).not.toHaveBeenCalled();
+  });
+
+  it("falls back to running a cycle when the poller is unreachable", async () => {
+    const db = new MemoryD1();
+    const { namespace } = fakePollerNamespace([], () => {
+      throw new Error("poller unavailable");
+    });
+    const env = makeEnv(db, { POLLER: namespace });
+    const now = Math.floor(Date.now() / 1000);
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (input: RequestInfo | URL) => {
+        if (String(input).includes("api.telegram.org")) {
+          return new Response(JSON.stringify({ ok: true, result: { message_id: 777 } }), {
+            status: 200,
+            headers: { "content-type": "application/json" },
+          });
+        }
+        return new Response(
+          JSON.stringify({
+            timestamp: now,
+            records: [
+              {
+                action: "Post",
+                type: "Deal",
+                title: "Samsung 990 Pro 2TB SSD $149 @ Amazon AU",
+                link: "/node/7001",
+                timestamp: now - 5,
+              },
+            ],
+          }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        );
+      }),
+    );
+    const { ctx, flush } = waitUntilContext();
+
+    await worker.scheduled!(scheduledController(now * 1000), env, ctx);
+    await flush();
+
+    const deal = await new Repo(db.asD1()).getDeal(7001);
+    expect(deal?.title).toContain("Samsung 990 Pro 2TB SSD");
+  });
+
+  it("does nothing in cron when the poller is disabled by admin", async () => {
+    const db = new MemoryD1();
+    const { namespace } = fakePollerNamespace([], () =>
+      new Response(JSON.stringify({ enabled: false }), { status: 200 }),
+    );
+    const env = makeEnv(db, { POLLER: namespace });
+    const fetchMock = vi.fn(async () => new Response("{}", { status: 200 }));
+    vi.stubGlobal("fetch", fetchMock);
+    const { ctx, flush } = waitUntilContext();
+
+    await worker.scheduled!(scheduledController(Date.now()), env, ctx);
+    await flush();
+
+    expect(fetchMock).not.toHaveBeenCalled();
+    expect(await new Repo(db.asD1()).getKV("live_last_ts")).toBeNull();
+  });
+
+  it("proxies /admin/poller status and start/stop actions to the Durable Object", async () => {
+    const calls: string[] = [];
+    const { namespace, stub } = fakePollerNamespace(calls, (url) => {
+      const stopped = url.endsWith("/stop");
+      return new Response(
+        JSON.stringify({
+          enabled: !stopped,
+          interval_seconds: 20,
+          alarm_at: stopped ? null : 123,
+        }),
+        { status: 200, headers: { "content-type": "application/json" } },
+      );
+    });
+    const env = makeEnv(new MemoryD1(), { POLLER: namespace });
+
+    const unauth = await worker.fetch(adminRequest("/admin/poller", null), env);
+    expect(unauth.status).toBe(401);
+
+    const status = await worker.fetch(adminRequest("/admin/poller", "admin-key"), env);
+    expect(status.status).toBe(200);
+    expect(await status.json()).toMatchObject({ ok: true, poller: { enabled: true } });
+
+    const stop = await worker.fetch(adminRequest("/admin/poller?action=stop", "admin-key", "POST"), env);
+    expect(stop.status).toBe(200);
+    expect(await stop.json()).toMatchObject({ ok: true, poller: { enabled: false, alarm_at: null } });
+
+    expect(calls).toContain("https://poller/status");
+    expect(calls).toContain("https://poller/stop");
+    expect(stub.fetch).toHaveBeenCalledTimes(2);
+
+    const bad = await worker.fetch(adminRequest("/admin/poller?action=boom", "admin-key", "POST"), env);
+    expect(bad.status).toBe(400);
+
+    const missing = await worker.fetch(adminRequest("/admin/poller", "admin-key"), makeEnv(new MemoryD1()));
+    expect(missing.status).toBe(503);
+  });
+});

@@ -17,6 +17,17 @@ migrations_dir = "migrations"
 [ai]
 binding = "AI"
 
+# Fast polling: a Durable Object runs the pipeline on its own alarm every
+# POLL_INTERVAL_SECONDS. The 1-minute cron trigger stays as a watchdog that
+# re-arms the alarm (and falls back to a direct cycle if the poller is down).
+[[durable_objects.bindings]]
+name = "POLLER"
+class_name = "DealPoller"
+
+[[migrations]]
+tag = "v1"
+new_sqlite_classes = ["DealPoller"]
+
 [vars]
 # Classifier model. Free tier: 10,000 Neurons/day (resets 00:00 UTC).
 # mistral-small-3.1-24b-instruct is ~25 neurons/deal (~400 deals/day), fast (~1s)
@@ -32,6 +43,7 @@ INITIAL_LOOKBACK_SECONDS = "180"
 MAX_CLASSIFY_PER_CYCLE = "6"
 MAX_NOTIFY_PER_CYCLE = "8"
 MAX_PUSH_ATTEMPTS = "3"
+POLL_INTERVAL_SECONDS = "20"
 LIVE_URL = "https://www.ozbargain.com.au/api/live?disable=comments%2Cvotes%2Cwiki&types=Forum%2CComp%2CAd"
 
 # Base shopper profile. /want, /avoid, /mute and button feedback in Telegram add to this in D1.

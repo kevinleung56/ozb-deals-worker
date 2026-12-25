@@ -5,6 +5,7 @@ import { loadConfig, type AppConfig } from "./config";
 import { buildShopperState } from "./learning";
 import { fetchLive } from "./ozbargain";
 import { defaultLogger, runCycle } from "./pipeline";
+import { DealPoller, POLLER_INSTANCE_NAME } from "./poller";
 import { Repo } from "./repo";
 import { TelegramClient, webhookSecretMatches } from "./telegram";
 import type { Env, TelegramUpdate } from "./types";
@@ -36,6 +37,45 @@ function adminAuthorized(request: Request, config: AppConfig): boolean {
 function makeAi(env: Env): AiRunner {
   return (model, inputs) =>
     (env.AI as unknown as { run(m: string, i: unknown): Promise<unknown> }).run(model, inputs);
+}
+
+export { DealPoller };
+
+function pollerStub(env: Env): DurableObjectStub | null {
+  if (!env.POLLER) return null;
+  return env.POLLER.get(env.POLLER.idFromName(POLLER_INSTANCE_NAME));
+}
+
+/**
+ * Cron runs every minute as a watchdog: it makes sure the Durable Object's
+ * fast-poll alarm is armed. If the poller is unreachable (or the binding is
+ * absent) the cron invocation runs a cycle itself so alerts still flow.
+ */
+async function heartbeat(env: Env, now: number): Promise<void> {
+  const stub = pollerStub(env);
+  if (stub) {
+    try {
+      const res = await stub.fetch("https://poller/ensure", { method: "POST" });
+      if (res.ok) {
+        const data = (await res.json()) as { enabled?: boolean; alarm_at?: number | null };
+        if (data.enabled === false) {
+          defaultLogger("info", "cron heartbeat: poller disabled by admin");
+        } else {
+          defaultLogger("info", "cron heartbeat: poller active", { alarm_at: data.alarm_at ?? null });
+        }
+        return;
+      }
+      defaultLogger("warn", "cron heartbeat: poller returned an error; running cycle directly", {
+        status: res.status,
+      });
+    } catch (err) {
+      defaultLogger("warn", "cron heartbeat: poller unavailable; running cycle directly", {
+        error: errorMessage(err),
+      });
+    }
+  }
+  const summary = await runCycle(env, now);
+  defaultLogger("info", "cycle complete", { source: "cron", ...summary });
 }
 
 async function handleWebhook(request: Request, env: Env, config: AppConfig): Promise<Response> {
@@ -163,6 +203,29 @@ async function handleAdmin(request: Request, env: Env, config: AppConfig, path: 
       return json({ ok: false, error: errorMessage(err) }, 502);
     }
   }
+  if (path === "/admin/poller") {
+    const stub = pollerStub(env);
+    if (!stub) return json({ ok: false, error: "poller is not configured" }, 503);
+    try {
+      if (request.method === "GET") {
+        const res = await stub.fetch("https://poller/status");
+        const poller = await res.json();
+        return json({ ok: res.ok, poller }, res.ok ? 200 : 502);
+      }
+      if (request.method === "POST") {
+        const action = new URL(request.url).searchParams.get("action") ?? "start";
+        if (action !== "start" && action !== "stop" && action !== "ensure") {
+          return json({ ok: false, error: "action must be start, stop or ensure" }, 400);
+        }
+        const res = await stub.fetch(`https://poller/${action}`, { method: "POST" });
+        const poller = await res.json();
+        return json({ ok: res.ok, poller }, res.ok ? 200 : 502);
+      }
+      return json({ ok: false, error: "method not allowed" }, 405);
+    } catch (err) {
+      return json({ ok: false, error: errorMessage(err) }, 502);
+    }
+  }
   return json({ ok: false, error: "not found" }, 404);
 }
 
@@ -187,9 +250,9 @@ export default {
   async scheduled(controller: ScheduledController, env: Env, ctx: ExecutionContext): Promise<void> {
     const now = Math.floor((controller.scheduledTime || Date.now()) / 1000);
     ctx.waitUntil(
-      runCycle(env, now)
-        .then((summary) => defaultLogger("info", "cycle complete", { ...summary }))
-        .catch((err) => defaultLogger("error", "cycle crashed", { error: errorMessage(err) })),
+      heartbeat(env, now).catch((err) =>
+        defaultLogger("error", "scheduled heartbeat failed", { error: errorMessage(err) }),
+      ),
     );
   },
 } satisfies ExportedHandler<Env>;
