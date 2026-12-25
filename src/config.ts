@@ -1,5 +1,6 @@
 /** Runtime config built from Worker bindings + vars. */
 import type { Env, Profile } from "./types";
+import { DEFAULT_TIMEZONE, isValidTimeZone } from "./schedule";
 
 export const DEFAULT_LIVE_URL =
   "https://www.ozbargain.com.au/api/live?disable=comments%2Cvotes%2Cwiki&types=Forum%2CComp%2CAd";
@@ -22,9 +23,16 @@ export interface AppConfig {
   publicBaseUrl: string;
   webhookCheckIntervalSeconds: number;
   healthAlertCooldownSeconds: number;
+  timeZone: string;
+  quietHoursStart: number | null;
+  quietHoursEnd: number | null;
+  digestHour: number | null;
+  weeklySummaryWeekday: number | null;
+  weeklySummaryHour: number | null;
   maxAlertAgeSeconds: number;
   initialLookbackSeconds: number;
   maxClassifyPerCycle: number;
+  maxClassifyPerDay: number;
   maxNotifyPerCycle: number;
   maxPushAttempts: number;
   pollIntervalSeconds: number;
@@ -55,7 +63,27 @@ export function splitList(raw: string | undefined): string[] {
     .filter(Boolean);
 }
 
+function parseHour(value: string | undefined, fallback: number | null): number | null {
+  if (value === undefined) return fallback;
+  const trimmed = value.trim();
+  if (trimmed === "") return null;
+  const parsed = Number(trimmed);
+  if (!Number.isInteger(parsed) || parsed < 0 || parsed > 23) return fallback;
+  return parsed;
+}
+
+function parseWeekday(value: string | undefined, fallback: number | null): number | null {
+  if (value === undefined) return fallback;
+  const trimmed = value.trim();
+  if (trimmed === "") return null;
+  const parsed = Number(trimmed);
+  if (!Number.isInteger(parsed) || parsed < 0 || parsed > 6) return fallback;
+  return parsed;
+}
+
 export function loadConfig(env: Env): AppConfig {
+  const rawTimeZone = env.TIMEZONE?.trim() ?? "";
+  const timeZone = rawTimeZone && isValidTimeZone(rawTimeZone) ? rawTimeZone : DEFAULT_TIMEZONE;
   return {
     liveUrl: env.LIVE_URL?.trim() || DEFAULT_LIVE_URL,
     feedTimeoutMs: 15_000,
@@ -78,6 +106,14 @@ export function loadConfig(env: Env): AppConfig {
       60,
       86_400,
     ),
+    timeZone,
+    // Quiet hours defer alert pushes until the window ends (start === end disables).
+    quietHoursStart: parseHour(env.QUIET_HOURS_START, 23),
+    quietHoursEnd: parseHour(env.QUIET_HOURS_END, 7),
+    // Daily digest hour (local time; empty disables), weekly summary day/hour (0 = Sunday).
+    digestHour: parseHour(env.DIGEST_HOUR, 8),
+    weeklySummaryWeekday: parseWeekday(env.WEEKLY_SUMMARY_DAY, 1),
+    weeklySummaryHour: parseHour(env.WEEKLY_SUMMARY_HOUR, 9),
     maxAlertAgeSeconds: Math.max(0, Math.floor(num(env.MAX_ALERT_AGE_SECONDS, 7200))),
     initialLookbackSeconds: Math.max(60, Math.floor(num(env.INITIAL_LOOKBACK_SECONDS, 180))),
     // Workers Free allows 50 subrequests per invocation and D1 queries count as
@@ -86,6 +122,9 @@ export function loadConfig(env: Env): AppConfig {
     // even if the AI model needs a schema-fallback retry. Raising these values is
     // possible but check the subrequest budget first.
     maxClassifyPerCycle: clamp(Math.floor(num(env.MAX_CLASSIFY_PER_CYCLE, 6)), 1, 20),
+    // Rolling UTC-day cap on successful AI classifications (~25 neurons/deal;
+    // 300 ≈ 7.5k of the 10k daily free neurons). 0 disables the guard.
+    maxClassifyPerDay: clamp(Math.floor(num(env.MAX_CLASSIFY_PER_DAY, 300)), 0, 10_000),
     maxNotifyPerCycle: clamp(Math.floor(num(env.MAX_NOTIFY_PER_CYCLE, 8)), 1, 25),
     maxPushAttempts: Math.max(1, Math.floor(num(env.MAX_PUSH_ATTEMPTS, 3))),
     // Durable Object alarm cadence. Free plan: 100k DO requests/day (alarms

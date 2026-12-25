@@ -15,6 +15,11 @@ export interface DuplicateMatch {
 /** Jaccard threshold on normalised title tokens. */
 export const DUPLICATE_TITLE_THRESHOLD = 0.85;
 
+/** A repost must be at least this much cheaper (5%) to count as a fresh deal. */
+export const PRICE_IMPROVEMENT_RATIO = 0.05;
+
+const PRICE_PATTERN = /\$\s*(\d[\d,]*(?:\.\d+)?)/g;
+
 // Boilerplate words that don't identify a product or variant.
 const NOISE_WORDS = new Set([
   "a",
@@ -190,16 +195,33 @@ function sameStore(a: string, b: string): boolean {
   return ka.includes(kb) || kb.includes(ka);
 }
 
+/** Lowest dollar amount mentioned in a title (the best proxy for the deal price). */
+export function titlePrice(title: string): number | null {
+  let lowest: number | null = null;
+  for (const match of title.matchAll(PRICE_PATTERN)) {
+    const value = Number(match[1].replace(/,/g, ""));
+    if (Number.isFinite(value) && value > 0 && (lowest === null || value < lowest)) lowest = value;
+  }
+  return lowest;
+}
+
 /** Find the strongest already-sent/in-flight alert that the candidate duplicates. */
 export function findDuplicateAlert(candidate: AlertRef, existing: AlertRef[]): DuplicateMatch | null {
+  const candidatePrice = titlePrice(candidate.title);
   let best: DuplicateMatch | null = null;
   for (const alert of existing) {
     if (alert.nodeId === candidate.nodeId) continue;
     if (!sameStore(candidate.merchant, alert.merchant)) continue;
     const score = titleSimilarity(candidate.title, alert.title);
-    if (score >= DUPLICATE_TITLE_THRESHOLD && (!best || score > best.score)) {
-      best = { nodeId: alert.nodeId, score };
+    if (score < DUPLICATE_TITLE_THRESHOLD) continue;
+    if (candidatePrice !== null) {
+      const alertPrice = titlePrice(alert.title);
+      if (alertPrice !== null && candidatePrice <= alertPrice * (1 - PRICE_IMPROVEMENT_RATIO)) {
+        // Materially cheaper repost of the same product: let it alert as a fresh deal.
+        continue;
+      }
     }
+    if (!best || score > best.score) best = { nodeId: alert.nodeId, score };
   }
   return best;
 }

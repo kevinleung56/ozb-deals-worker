@@ -599,6 +599,76 @@ describe("scheduled heartbeat and poller admin", () => {
     expect(calls.filter((c) => c.url.endsWith("/setWebhook"))).toHaveLength(1);
   });
 
+  it("sends the daily digest from the cron heartbeat", async () => {
+    const db = new MemoryD1();
+    const repo = new Repo(db.asD1());
+    const now = Date.UTC(2026, 11, 25, 8, 0, 0) / 1000; // 08:00 UTC
+    await repo.upsertLiveDeal(
+      {
+        nodeId: 9801,
+        title: "Samsung 990 Pro 2TB SSD $149 @ Amazon AU",
+        permalink: "https://www.ozbargain.com.au/node/9801",
+        dealType: "Deal",
+        action: "Post",
+        postedTs: now - 3600,
+        author: "",
+      },
+      now - 3600,
+    );
+    await repo.saveClassification(
+      9801,
+      {
+        verdict: "alert",
+        confidence: 0.9,
+        matchScore: 4,
+        category: "electronics",
+        model: "test-model",
+        latencyMs: 100,
+        inputTokens: 100,
+        outputTokens: 20,
+        raw: {},
+      },
+      now - 3500,
+    );
+    await repo.enqueueNotification(9801, now - 3400);
+    await repo.markNotificationSent(9801, now - 3000, 501);
+    const poller = fakePollerNamespace([], () =>
+      new Response(JSON.stringify({ enabled: true, interval_seconds: 20, alarm_at: 123 }), {
+        status: 200,
+        headers: { "content-type": "application/json" },
+      }),
+    );
+    const env = makeEnv(db, {
+      POLLER: poller.namespace,
+      TIMEZONE: "UTC",
+      DIGEST_HOUR: "8",
+      WEEKLY_SUMMARY_DAY: "",
+      QUIET_HOURS_START: "",
+      QUIET_HOURS_END: "",
+    });
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async () =>
+        new Response(JSON.stringify({ ok: true, result: { message_id: 1 } }), {
+          status: 200,
+          headers: { "content-type": "application/json" },
+        }),
+      ),
+    );
+    const { ctx, flush } = waitUntilContext();
+
+    await worker.scheduled!(scheduledController(now * 1000), env, ctx);
+    await flush();
+
+    const calls = (globalThis.fetch as unknown as ReturnType<typeof vi.fn>).mock.calls;
+    expect(calls).toHaveLength(1);
+    const body = JSON.parse(String((calls[0] as unknown as [string, RequestInit])[1].body)) as {
+      text: string;
+    };
+    expect(body.text).toContain("daily digest — 2026-12-25");
+    expect(body.text).toContain("New deals: 1 · Alerts sent: 1");
+  });
+
   it("proxies /admin/poller status and start/stop actions to the Durable Object", async () => {
     const calls: string[] = [];
     const { namespace, stub } = fakePollerNamespace(calls, (url) => {

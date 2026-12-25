@@ -15,9 +15,16 @@ export interface Env {
   PUBLIC_BASE_URL?: string;
   WEBHOOK_CHECK_INTERVAL_SECONDS?: string;
   HEALTH_ALERT_COOLDOWN_SECONDS?: string;
+  TIMEZONE?: string;
+  QUIET_HOURS_START?: string;
+  QUIET_HOURS_END?: string;
+  DIGEST_HOUR?: string;
+  WEEKLY_SUMMARY_DAY?: string;
+  WEEKLY_SUMMARY_HOUR?: string;
   MAX_ALERT_AGE_SECONDS?: string;
   INITIAL_LOOKBACK_SECONDS?: string;
   MAX_CLASSIFY_PER_CYCLE?: string;
+  MAX_CLASSIFY_PER_DAY?: string;
   MAX_NOTIFY_PER_CYCLE?: string;
   MAX_PUSH_ATTEMPTS?: string;
   POLL_INTERVAL_SECONDS?: string;
@@ -120,6 +127,7 @@ export interface CycleSummary {
   notifications_failed: number;
   notifications_suppressed: number;
   duplicates_suppressed: number;
+  classify_budget_skipped: number;
 }
 
 export interface TelegramUser {

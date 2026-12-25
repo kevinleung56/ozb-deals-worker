@@ -5,6 +5,7 @@ import { loadConfig, type AppConfig } from "./config";
 import { findDuplicateAlert, type AlertRef } from "./dedupe";
 import { fetchLive, FeedError } from "./ozbargain";
 import { buildShopperState, isLearningMode } from "./learning";
+import { isQuietTime } from "./schedule";
 import { Repo } from "./repo";
 import { TelegramClient } from "./telegram";
 import type { ClassificationResult, CycleSummary, Env } from "./types";
@@ -47,6 +48,7 @@ function emptySummary(feed = "ok"): CycleSummary {
     notifications_failed: 0,
     notifications_suppressed: 0,
     duplicates_suppressed: 0,
+    classify_budget_skipped: 0,
   };
 }
 
@@ -155,6 +157,23 @@ async function classifyPending(
   const rows = await repo.unclassifiedDeals(config.maxClassifyPerCycle);
   if (rows.length === 0) return;
 
+  let rowsToProcess = rows;
+  if (config.maxClassifyPerDay > 0) {
+    const dayStart = now - (now % 86400);
+    const usedToday = await repo.countSuccessfulClassificationsSince(dayStart);
+    const remaining = Math.max(0, config.maxClassifyPerDay - usedToday);
+    if (remaining < rows.length) {
+      summary.classify_budget_skipped = rows.length - remaining;
+      rowsToProcess = rows.slice(0, remaining);
+      log("warn", "daily classification budget reached; deferring deals", {
+        used_today: usedToday,
+        max_per_day: config.maxClassifyPerDay,
+        deferred: summary.classify_budget_skipped,
+      });
+    }
+  }
+  if (rowsToProcess.length === 0) return;
+
   const inputs = await repo.loadClassifierInputs(now);
   const shopperState = buildShopperState({
     profile: config.profile,
@@ -184,7 +203,7 @@ async function classifyPending(
     return alertRefs;
   };
 
-  for (const row of rows) {
+  for (const row of rowsToProcess) {
     const nodeId = Number(row.node_id);
     const postedTs = Number(row.posted_ts ?? row.first_seen_at ?? now);
     if (now - postedTs > config.maxAlertAgeSeconds) {
@@ -292,6 +311,10 @@ async function flushNotifications(
   }
   if (config.dryRun) {
     log("info", "dry run: would send queued notifications", { pending: pending.length });
+    return;
+  }
+  if (isQuietTime(now, config.timeZone, config.quietHoursStart, config.quietHoursEnd)) {
+    log("info", "quiet hours: notifications deferred", { pending: pending.length });
     return;
   }
 

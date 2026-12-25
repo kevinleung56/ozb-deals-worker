@@ -49,9 +49,21 @@ PUBLIC_BASE_URL = "https://ozb-deals.ninjakevslol.workers.dev"
 # missing; admin health alerts for the same problem are rate-limited to 1/hour.
 WEBHOOK_CHECK_INTERVAL_SECONDS = "300"
 HEALTH_ALERT_COOLDOWN_SECONDS = "3600"
+TIMEZONE = "Australia/Sydney"
+# Quiet hours (local) hold alert pushes as pending and send them after the window.
+# Set QUIET_HOURS_START and QUIET_HOURS_END to the same hour (or blank) to disable.
+QUIET_HOURS_START = "23"
+QUIET_HOURS_END = "7"
+# Daily digest at 08:00 local (blank disables); weekly summary Monday 09:00 local.
+DIGEST_HOUR = "8"
+WEEKLY_SUMMARY_DAY = "1"
+WEEKLY_SUMMARY_HOUR = "9"
 MAX_ALERT_AGE_SECONDS = "7200"
 INITIAL_LOOKBACK_SECONDS = "180"
 MAX_CLASSIFY_PER_CYCLE = "6"
+# UTC-day cap on successful AI classifications (~25 neurons/deal; 300 ≈ 7.5k of
+# the 10k free daily neurons). 0 disables the guard.
+MAX_CLASSIFY_PER_DAY = "300"
 MAX_NOTIFY_PER_CYCLE = "8"
 MAX_PUSH_ATTEMPTS = "3"
 POLL_INTERVAL_SECONDS = "20"

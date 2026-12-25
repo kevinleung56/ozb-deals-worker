@@ -86,4 +86,46 @@ describe("findDuplicateAlert", () => {
       ),
     ).toBeNull();
   });
+
+  it("lets a materially cheaper repost through as a fresh alert", () => {
+    const existing = {
+      nodeId: 1,
+      title: "Samsung 990 Pro 2TB SSD $149 @ Amazon AU",
+      merchant: "Amazon AU",
+    };
+    const cheaper = { nodeId: 2, title: "Samsung 990 Pro 2TB SSD $129 @ Amazon AU", merchant: "Amazon AU" };
+    expect(findDuplicateAlert(cheaper, [existing])).toBeNull();
+  });
+
+  it("still suppresses when the price is higher, barely lower, or missing", () => {
+    const existing = {
+      nodeId: 1,
+      title: "Samsung 990 Pro 2TB SSD $149 @ Amazon AU",
+      merchant: "Amazon AU",
+    };
+    const higher = { nodeId: 2, title: "Samsung 990 Pro 2TB SSD $159 @ Amazon AU", merchant: "Amazon AU" };
+    const barelyCheaper = {
+      nodeId: 3,
+      title: "Samsung 990 Pro 2TB SSD $145 @ Amazon AU",
+      merchant: "Amazon AU",
+    };
+    const noPrice = { nodeId: 4, title: "Samsung 990 Pro 2TB SSD @ Amazon AU", merchant: "Amazon AU" };
+    expect(findDuplicateAlert(higher, [existing])?.nodeId).toBe(1);
+    expect(findDuplicateAlert(barelyCheaper, [existing])?.nodeId).toBe(1);
+    expect(findDuplicateAlert(noPrice, [existing])?.nodeId).toBe(1);
+  });
+
+  it("compares the lowest price when a title mentions multiple amounts", () => {
+    const existing = {
+      nodeId: 1,
+      title: "Samsung 990 Pro 2TB SSD $149 (Was $299) @ Amazon AU",
+      merchant: "Amazon AU",
+    };
+    const cheaper = {
+      nodeId: 2,
+      title: "Samsung 990 Pro 2TB SSD $129 (Was $299) @ Amazon AU",
+      merchant: "Amazon AU",
+    };
+    expect(findDuplicateAlert(cheaper, [existing])).toBeNull();
+  });
 });

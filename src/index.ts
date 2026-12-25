@@ -6,6 +6,7 @@ import { loadConfig, type AppConfig } from "./config";
 import { buildShopperState } from "./learning";
 import { fetchLive } from "./ozbargain";
 import { defaultLogger, MAX_CONSECUTIVE_CLASSIFIER_ERRORS, runCycle } from "./pipeline";
+import { maybeSendSummaries } from "./summary";
 import { DealPoller, POLLER_INSTANCE_NAME } from "./poller";
 import { Repo } from "./repo";
 import { TelegramClient, webhookSecretMatches } from "./telegram";
@@ -98,6 +99,7 @@ async function heartbeat(env: Env, now: number): Promise<void> {
   problems.push(...(await checkTelegramWebhook(env, config, now)));
   if (handled) {
     await sendHealthAlerts(env, config, now, problems);
+    await maybeSendSummaries(env, config, now);
     return;
   }
 
@@ -128,6 +130,7 @@ async function heartbeat(env: Env, now: number): Promise<void> {
     problems.push({ key: "cron_cycle_crashed", message: `cron fallback cycle crashed: ${message}` });
   }
   await sendHealthAlerts(env, config, now, problems);
+  await maybeSendSummaries(env, config, now);
 }
 
 async function handleWebhook(request: Request, env: Env, config: AppConfig): Promise<Response> {

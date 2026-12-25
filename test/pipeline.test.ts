@@ -136,6 +136,7 @@ describe("runCycle", () => {
       notifications_failed: 0,
       notifications_suppressed: 0,
       duplicates_suppressed: 0,
+      classify_budget_skipped: 0,
     });
     expect(prompts).toHaveLength(2);
     expect(telegram.sentAlerts).toHaveLength(1);
@@ -379,7 +380,7 @@ describe("runCycle", () => {
       timestamp: now - 10,
       records: [
         rawDeal(9311, "Samsung 990 Pro 2TB SSD $149 @ Amazon AU", now - 40),
-        rawDeal(9312, "Samsung 990 Pro 2TB SSD $139 + Delivery @ Amazon AU", now - 30),
+        rawDeal(9312, "Samsung 990 Pro 2TB SSD $145 + Delivery @ Amazon AU", now - 30),
       ],
     });
     const telegram = new FakeTelegram();
@@ -393,6 +394,31 @@ describe("runCycle", () => {
       notifications_sent: 1,
     });
     expect(telegram.sentAlerts.map((s) => s.ctx.nodeId)).toEqual([9311]);
+  });
+
+  it("allows a materially cheaper near-duplicate through within the dedupe window", async () => {
+    const { env } = setup();
+    const now = 1_800_000_000;
+    const telegram = new FakeTelegram();
+    const feed1 = feedFetch({
+      timestamp: now - 10,
+      records: [rawDeal(9331, "Samsung 990 Pro 2TB SSD $149 @ Amazon AU", now - 30)],
+    });
+    await runCycle(env, now, depsWith(feed1.impl, alwaysAlertAi, telegram));
+
+    const feed2 = feedFetch({
+      timestamp: now + 70,
+      records: [rawDeal(9332, "Samsung 990 Pro 2TB SSD $129 @ Amazon AU", now + 40)],
+    });
+    const s2 = await runCycle(env, now + 60, depsWith(feed2.impl, alwaysAlertAi, telegram));
+    expect(s2).toMatchObject({
+      new_deals: 1,
+      classified: 1,
+      alerts_queued: 1,
+      duplicates_suppressed: 0,
+      notifications_sent: 1,
+    });
+    expect(telegram.sentAlerts.map((s) => s.ctx.nodeId)).toEqual([9331, 9332]);
   });
 
   it("allows a near-duplicate again once the duplicate window has passed", async () => {
@@ -421,6 +447,81 @@ describe("runCycle", () => {
       notifications_sent: 1,
     });
     expect(telegram.sentAlerts.map((s) => s.ctx.nodeId)).toEqual([9321, 9322]);
+  });
+
+  it("stops classifying once the daily classification budget is used", async () => {
+    const { db, repo, env } = setup();
+    const now = 1_800_000_000;
+    // One successful classification already spent of a 2-deal daily budget.
+    await repo.recordClassifierCall(null, now - 100, true, 100, 500, 20, null);
+    const config = makeConfig({ maxClassifyPerDay: 2 });
+    const { impl } = feedFetch({
+      timestamp: now - 5,
+      records: [
+        rawDeal(9701, "Samsung 990 Pro 2TB SSD $149 @ Amazon AU", now - 30),
+        rawDeal(9702, "Dell 27-inch 4K Monitor $399 @ JB Hi-Fi", now - 20),
+        rawDeal(9703, "LG UltraGear 27-inch Monitor $299 @ Mwave", now - 10),
+      ],
+    });
+    const { ai, prompts } = keywordAi();
+    const telegram = new FakeTelegram();
+
+    const s1 = await runCycle(env, now, depsWith(impl, ai, telegram, config));
+    expect(s1).toMatchObject({
+      new_deals: 3,
+      classified: 1,
+      classify_budget_skipped: 2,
+      alerts_queued: 1,
+      notifications_sent: 1,
+    });
+    expect(prompts).toHaveLength(1);
+    const unclassified = await db
+      .prepare(
+        "SELECT COUNT(*) AS n FROM deals d LEFT JOIN classifications c ON c.node_id = d.node_id WHERE c.node_id IS NULL",
+      )
+      .first<{ n: number }>();
+    expect(unclassified).toEqual({ n: 2 });
+
+    const feed2 = feedFetch({ timestamp: now + 20, records: [] });
+    const s2 = await runCycle(env, now + 25, depsWith(feed2.impl, ai, telegram, config));
+    expect(s2).toMatchObject({ classified: 0, classify_budget_skipped: 2 });
+    expect(prompts).toHaveLength(1);
+  });
+
+  it("defers notifications during quiet hours and sends them afterwards", async () => {
+    const { db, env } = setup();
+    const config = makeConfig({
+      quietHoursStart: 23,
+      quietHoursEnd: 7,
+      timeZone: "Australia/Sydney",
+      maxAlertAgeSeconds: 100_000,
+    });
+    const quietNow = Date.UTC(2026, 11, 25, 15, 0, 0) / 1000; // 02:00 AEDT
+    const feed1 = feedFetch({
+      timestamp: quietNow - 10,
+      records: [rawDeal(9401, "Samsung 990 Pro 2TB SSD $149 @ Amazon AU", quietNow - 30)],
+    });
+    const { ai } = keywordAi();
+    const telegram = new FakeTelegram();
+    const s1 = await runCycle(env, quietNow, depsWith(feed1.impl, ai, telegram, config));
+    expect(s1).toMatchObject({
+      classified: 1,
+      alerts_queued: 1,
+      notifications_sent: 0,
+      notifications_suppressed: 0,
+    });
+    expect(telegram.sentAlerts).toHaveLength(0);
+    const pending = await db
+      .prepare("SELECT status FROM notifications WHERE node_id = ?")
+      .bind(9401)
+      .first<{ status: string }>();
+    expect(pending?.status).toBe("pending");
+
+    const morning = Date.UTC(2026, 11, 25, 20, 0, 0) / 1000; // 07:00 AEDT
+    const feed2 = feedFetch({ timestamp: morning, records: [] });
+    const s2 = await runCycle(env, morning, depsWith(feed2.impl, ai, telegram, config));
+    expect(s2).toMatchObject({ notifications_sent: 1 });
+    expect(telegram.sentAlerts.map((s) => s.ctx.nodeId)).toEqual([9401]);
   });
 
   it("retries failed pushes with exponential backoff and succeeds later", async () => {

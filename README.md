@@ -23,7 +23,7 @@ Telegram webhook ──► Worker ──► D1 (feedback/mutes/prefs) + editMess
 | --- | --- | --- |
 | Workers requests | 100,000/day | ~1,440 cron + a few webhook/admin calls |
 | Workers CPU | 10 ms/invocation | I/O-bound; parsing is tiny |
-| Workers subrequests | 50/invocation (D1 queries count too) | ≤ ~41 on a worst-case cycle (see below) |
+| Workers subrequests | 50/invocation (D1 queries count too) | ≤ ~42 on a worst-case cycle (see below) |
 | Workers AI | 10,000 neurons/day (resets 00:00 UTC) | ~25 neurons/deal with `mistral-small-3.1-24b-instruct` (≈400 deals/day); real feed volume is ~75/day |
 | D1 | 500 MB, 100k writes/day | Tiny tables, ≤ ~20 rows/min |
 | Durable Objects | 100,000 requests/day, 13,000 GB-s/day, 100k rows written/day (SQLite-backed, free) | 20 s alarm = 4,320 alarms/day + a few admin calls; each cycle runs ~1–3 s (~600–1,700 GB-s/day) |
@@ -38,8 +38,9 @@ are retried on the next cycle; the feed keeps advancing and nothing breaks. Swap
 Telegram calls each count). The pipeline batches D1 writes (`deals` upserts, learning reads, per-deal outcome writes)
 and joins notification context into one query, so a worst-case cycle with defaults costs about
 `11 + 2 × classified + 2 × notified` ≈ 39 subrequests (6 classified, 8 pushed), plus at most one recent-alert lookup
-when an alert is classified and one signal check when flushing with no base profile. Raising both limits together can
-push a cycle over 50; the unit tests assert the default ceiling stays under budget.
+when an alert is classified, one daily-budget lookup when unclassified deals exist, and one signal check when flushing
+with no base profile. Raising both limits together can push a cycle over 50; the unit tests assert the default ceiling
+stays under budget.
 
 **Latency:** the Durable Object alarm polls every `POLL_INTERVAL_SECONDS` (default 20 s, min 10, max 60), so a new
 deal is typically classified and pushed within ~20–25 s of appearing. A cycle that starts late or overlaps is skipped by
@@ -196,9 +197,15 @@ Edit `[vars]` in `wrangler.toml` (re-deploy with `npx wrangler deploy` after cha
 | `PUBLIC_BASE_URL` | `https://ozb-deals.<subdomain>.workers.dev` | Public Worker origin used for webhook auto-registration; empty disables webhook health checks |
 | `WEBHOOK_CHECK_INTERVAL_SECONDS` | `300` | How often the cron heartbeat checks/re-registers the Telegram webhook (0 disables, max 3600) |
 | `HEALTH_ALERT_COOLDOWN_SECONDS` | `3600` | Minimum gap between repeated admin health alerts for the same problem (60–86400) |
+| `TIMEZONE` | `Australia/Sydney` | IANA timezone for quiet hours and scheduled summaries (invalid values fall back to Sydney) |
+| `QUIET_HOURS_START` / `QUIET_HOURS_END` | `23` / `7` | Local quiet-hours window; alert pushes stay pending and send after it ends. Same hour or blank disables |
+| `DIGEST_HOUR` | `8` | Local hour for the daily digest message (blank disables) |
+| `WEEKLY_SUMMARY_DAY` | `1` | Local weekday for the weekly summary (0 = Sunday … 6 = Saturday; blank disables) |
+| `WEEKLY_SUMMARY_HOUR` | `9` | Local hour for the weekly summary |
 | `MAX_ALERT_AGE_SECONDS` | `7200` | Deals older than this are marked `stale` and never alerted |
 | `INITIAL_LOOKBACK_SECONDS` | `180` | First-run lookback before a `live_last_ts` cursor exists |
 | `MAX_CLASSIFY_PER_CYCLE` | `6` | Per-minute classification spend guard (min 1, max 20) |
+| `MAX_CLASSIFY_PER_DAY` | `300` | UTC-day cap on successful AI classifications (~7.5k of the 10k free neurons; 0 disables, max 10,000) |
 | `MAX_NOTIFY_PER_CYCLE` | `8` | Per-minute Telegram send guard (min 1, max 25) |
 | `MAX_PUSH_ATTEMPTS` | `3` | Failed Telegram sends retry with 60 s → 120 s → … backoff |
 | `POLL_INTERVAL_SECONDS` | `20` | Durable Object alarm cadence (min 10, max 60); each alarm runs a full cycle |
@@ -221,18 +228,20 @@ cycle:
    crash-recovery TTL.
 2. Fetches `LIVE_URL?last=<live_last_ts>` (first run uses `now - INITIAL_LOOKBACK_SECONDS`) and upserts `type=Deal`,
    `action=Post` records into `deals` in one D1 batch. Existing rows are left untouched.
-3. For up to `MAX_CLASSIFY_PER_CYCLE` unclassified deals: skips stale deals (`age_filter`) and muted stores
-   (`mute_filter`); otherwise calls the LLM and saves the verdict, call log and (for alerts at ≥ threshold) the queue
-   entry in one D1 batch. When no base profile, preferences, feedback or mutes exist yet, the prompt runs in learning
-   mode (neutral broad-appeal prompt); the first signal switches to the personalized prompt. If a deal fails
-   classification it stays unclassified but moves behind fresh deals for the next cycle (`classifier_calls` failure
-   count orders the queue), so one bad title cannot block other deals. After 2 consecutive AI failures the cycle stops
-   classifying early (likely outage/quota), and retries next cycle. Alert-worthy deals are checked against near-duplicate
-   suppression (see below) before being queued.
+3. For up to `MAX_CLASSIFY_PER_CYCLE` unclassified deals, after checking the UTC-day budget (`MAX_CLASSIFY_PER_DAY`
+   successful classifications; excess rows stay unclassified and count in `classify_budget_skipped`): skips stale deals
+   (`age_filter`) and muted stores (`mute_filter`); otherwise calls the LLM and saves the verdict, call log and (for
+   alerts at ≥ threshold) the queue entry in one D1 batch. When no base profile, preferences, feedback or mutes exist
+   yet, the prompt runs in learning mode (neutral broad-appeal prompt); the first signal switches to the personalized
+   prompt. If a deal fails classification it stays unclassified but moves behind fresh deals for the next cycle
+   (`classifier_calls` failure count orders the queue), so one bad title cannot block other deals. After 2 consecutive
+   AI failures the cycle stops classifying early (likely outage/quota), and retries next cycle. Alert-worthy deals are
+   checked against near-duplicate suppression (see below) before being queued.
 4. Flushes due `notifications` using one joined query for context: enforces the rolling-24 h push cap (over-cap alerts
    are marked `suppressed`), re-checks deal expiry, sends via Telegram, retries failures with backoff, and marks
    permanently failed after `MAX_PUSH_ATTEMPTS`. While learning mode is on, the effective cap is
-   `min(MAX_PUSHES_PER_DAY, COLD_START_MAX_PUSHES_PER_DAY)` and the alert carries the learning-mode hint.
+   `min(MAX_PUSHES_PER_DAY, COLD_START_MAX_PUSHES_PER_DAY)` and the alert carries the learning-mode hint. During local
+   quiet hours nothing is sent; pending notifications wait and go out when the window ends.
 5. Releases the lock.
 
 Every cycle logs one JSON summary (visible with `npx wrangler tail`) such as
@@ -254,6 +263,24 @@ Problems are sent to the owner chat as `⚠️ ozb-deals: …` messages, at most
 break the heartbeat. `/clear confirm` wipes learned signals; `/feedback` shows your most recent signals; `/stats` shows
 whether learning mode is on or off.
 
+### Quiet hours, daily digest and weekly summary
+
+- **Quiet hours:** between `QUIET_HOURS_START` and `QUIET_HOURS_END` local time (default 23:00–07:00 in
+  `Australia/Sydney`), `flushNotifications` leaves due alerts pending instead of sending them. At `QUIET_HOURS_END` the
+  next cycle sends them normally, with buttons, subject to the usual daily cap. Nothing is discarded.
+- **Daily digest:** at `DIGEST_HOUR` local (default 08:00) the cron heartbeat sends one summary message for the last
+  24 h — new deals, alerts sent, verdict counts, up to 8 alert titles and feedback counts. A quiet period with no
+  activity is skipped silently. Guarded by `kv` key `digest_sent_date` so it sends once per local date.
+- **Weekly summary:** on `WEEKLY_SUMMARY_DAY` at `WEEKLY_SUMMARY_HOUR` local (default Monday 09:00) it sends the same
+  summary over the last 7 days (`weekly_sent_date`). `DIGEST_HOUR` / `WEEKLY_SUMMARY_DAY` blank disables them.
+
+### Daily classification budget
+
+`MAX_CLASSIFY_PER_DAY` (default 300 successful classifications per UTC day) protects the 10,000-neuron free Workers AI
+allowance against bursty feeds (~25 neurons/deal → ~7.5k/day at 300). When the budget is used, remaining unclassified
+deals stay queued (counted in `classify_budget_skipped`) and resume after 00:00 UTC; old ones will normally age out
+instead of being alerted late. Set `MAX_CLASSIFY_PER_DAY=0` to disable the cap.
+
 ### Duplicate suppression
 
 Two layers keep repeats off Telegram:
@@ -270,10 +297,28 @@ Two layers keep repeats off Telegram:
    `notifications` row is saved as `suppressed` with `error = "near-duplicate of #<node> (<n>% similar)"`, and the cycle
    reports `duplicates_suppressed`. Alerts older than the window are eligible again, and pending alerts (queued or
    retrying) are part of the reference set, so a second near-identical post is suppressed while the first is delivered.
+3. **Price-aware exception:** the lowest `$` amount in each title is extracted (ignoring the text used for token
+   similarity). If a near-duplicate repost is at least 5% cheaper than the matching sent/pending alert, it is treated as
+   a fresh deal and allowed through instead of being suppressed. A repost that is more expensive, less than 5% cheaper,
+   or missing a price stays suppressed.
 A poller cycle that throws is caught, recorded in the poller state (`last_error`, `consecutive_errors`) and still
 re-arms the next alarm so the chain cannot die. `/admin/poller` returns the poller snapshot (`enabled`, `interval_seconds`,
-`alarm_at`, `runs`, `last_run_at`, `last_summary`, `last_error`, `consecutive_errors`).
+`alarm_at`, `runs`, `last_run_at`, `last_summary`, `last_error`, `consecutive_errors`, `recent_issues`).
 `POST /admin/poller?action=stop` disables it (cron then does nothing too); `?action=start` re-enables and arms it.
+
+## Backup and restore
+
+D1 Time Travel keeps automatic point-in-time history (7 days on Workers Free, 30 days on Workers Paid):
+
+```sh
+npx wrangler d1 time-travel info ozb-deals --timestamp=2026-12-25T07:00:00Z   # inspect a point in time
+npx wrangler d1 time-travel restore ozb-deals --timestamp=2026-12-25T07:00:00Z # restore in place
+```
+
+For an offline SQL copy, `npm run db:export:remote` writes a timestamped dump into `backups/` (gitignored) using
+`wrangler d1 export ... --remote`. That file includes schema and data for deals, classifications, notifications,
+feedback, mutes, preferences and kv. Keep backups out of the public repo and restore either via Time Travel or by
+importing the SQL into a fresh D1 and pointing `wrangler.toml` at it.
 
 ---
 
@@ -283,7 +328,7 @@ re-arms the next alarm so the chain cannot die. `/admin/poller` returns the poll
 cp .dev.vars.example .dev.vars      # fill in test values
 npm run db:migrate:local            # applies migrations to .wrangler/state
 npm run dev                         # http://localhost:8787
-npm test                            # 108 unit/integration tests (vitest + in-memory D1 shim)
+npm test                            # 122 unit/integration tests (vitest + in-memory D1 shim)
 npm run typecheck
 ```
 
@@ -335,6 +380,8 @@ src/classifier.ts          Prompt, JSON schema, Workers AI call, parsing, should
 src/learning.ts            Learned notes, learning-mode detection + prompt shopper state
 src/dedupe.ts              Near-duplicate alert detection (title fingerprint + store check)
 src/health.ts              Webhook self-healing + rate-limited admin health alerts
+src/schedule.ts            Local-time helpers, quiet hours and digest scheduling primitives
+src/summary.ts             Daily digest and weekly summary messages
 src/repo.ts                D1 data access
 src/telegram.ts            Alert HTML/keyboard, callback parsing, Bot API client
 src/bot.ts                 Webhook update handling: owner check, feedback buttons, commands

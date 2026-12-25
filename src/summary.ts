@@ -1,0 +1,104 @@
+/** Daily digest and weekly summary messages triggered by the cron heartbeat. */
+import type { AppConfig } from "./config";
+import { defaultLogger } from "./pipeline";
+import { Repo, type PeriodSummary } from "./repo";
+import { localParts } from "./schedule";
+import { TelegramClient } from "./telegram";
+import type { Env } from "./types";
+import { truncate } from "./util";
+
+export const DAILY_DIGEST_KEY = "digest_sent_date";
+export const WEEKLY_SUMMARY_KEY = "weekly_sent_date";
+
+function errorMessage(err: unknown): string {
+  return err instanceof Error ? err.message : String(err);
+}
+
+function hasActivity(summary: PeriodSummary): boolean {
+  const feedbackTotal = summary.feedback.like + summary.feedback.nope + summary.feedback.mute;
+  return summary.newDeals > 0 || summary.alertsSent > 0 || feedbackTotal > 0;
+}
+
+function formatSummary(header: string, summary: PeriodSummary): string {
+  const lines = [
+    header,
+    `New deals: ${summary.newDeals} · Alerts sent: ${summary.alertsSent}`,
+    `Verdicts: alert ${summary.verdicts.alert ?? 0} · maybe ${summary.verdicts.maybe ?? 0} · ignore ${summary.verdicts.ignore ?? 0}`,
+  ];
+  if (summary.alertTitles.length > 0) {
+    lines.push("", "Alerts:");
+    for (const title of summary.alertTitles.slice(0, 8)) lines.push(`• ${truncate(title, 100)}`);
+    if (summary.alertsSent > 8) lines.push(`…and ${summary.alertsSent - 8} more`);
+  }
+  lines.push(
+    "",
+    `Feedback: 👍 ${summary.feedback.like} · 👎 ${summary.feedback.nope} · 🔕 ${summary.feedback.mute}`,
+  );
+  return lines.join("\n");
+}
+
+async function sendSummary(env: Env, config: AppConfig, text: string): Promise<void> {
+  const tg = new TelegramClient(config.telegramBotToken);
+  await tg.sendText(config.telegramChatId, truncate(text, 4000));
+}
+
+/**
+ * Send the daily digest / weekly summary if this is the configured local hour
+ * and it has not already been sent for that local date. Never throws.
+ * Returns which summaries ("daily", "weekly") were sent.
+ */
+export async function maybeSendSummaries(
+  env: Env,
+  config: AppConfig,
+  now: number,
+): Promise<string[]> {
+  if (!config.telegramBotToken || !config.telegramChatId) return [];
+  const repo = new Repo(env.DB);
+  const local = localParts(now, config.timeZone);
+  const sent: string[] = [];
+
+  if (config.digestHour !== null && local.hour === config.digestHour) {
+    try {
+      if ((await repo.getKV(DAILY_DIGEST_KEY)) !== local.dateKey) {
+        const summary = await repo.summarySince(now - 86_400, now);
+        if (hasActivity(summary)) {
+          await sendSummary(
+            env,
+            config,
+            formatSummary(`☀️ OzBargain daily digest — ${local.dateKey}`, summary),
+          );
+          sent.push("daily");
+        }
+        await repo.setKV(DAILY_DIGEST_KEY, local.dateKey);
+      }
+    } catch (err) {
+      defaultLogger("warn", "daily digest failed", { error: errorMessage(err) });
+    }
+  }
+
+  if (
+    config.weeklySummaryWeekday !== null &&
+    config.weeklySummaryHour !== null &&
+    local.weekday === config.weeklySummaryWeekday &&
+    local.hour === config.weeklySummaryHour
+  ) {
+    try {
+      if ((await repo.getKV(WEEKLY_SUMMARY_KEY)) !== local.dateKey) {
+        const summary = await repo.summarySince(now - 7 * 86_400, now);
+        if (hasActivity(summary)) {
+          const startKey = localParts(now - 7 * 86_400, config.timeZone).dateKey;
+          await sendSummary(
+            env,
+            config,
+            formatSummary(`📅 OzBargain weekly summary — ${startKey} → ${local.dateKey}`, summary),
+          );
+          sent.push("weekly");
+        }
+        await repo.setKV(WEEKLY_SUMMARY_KEY, local.dateKey);
+      }
+    } catch (err) {
+      defaultLogger("warn", "weekly summary failed", { error: errorMessage(err) });
+    }
+  }
+  return sent;
+}

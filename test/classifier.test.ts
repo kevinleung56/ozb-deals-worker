@@ -255,9 +255,16 @@ describe("config defaults", () => {
     expect(config.maxNotifyPerCycle).toBe(8);
     expect(config.coldStartMaxPushesPerDay).toBe(3);
     expect(config.duplicateWindowHours).toBe(6);
+    expect(config.maxClassifyPerDay).toBe(300);
     expect(config.publicBaseUrl).toBe("");
     expect(config.webhookCheckIntervalSeconds).toBe(300);
     expect(config.healthAlertCooldownSeconds).toBe(3600);
+    expect(config.timeZone).toBe("Australia/Sydney");
+    expect(config.quietHoursStart).toBe(23);
+    expect(config.quietHoursEnd).toBe(7);
+    expect(config.digestHour).toBe(8);
+    expect(config.weeklySummaryWeekday).toBe(1);
+    expect(config.weeklySummaryHour).toBe(9);
     expect(config.profile).toEqual({ about: "", want: [], avoid: [] });
     expect(config.dryRun).toBe(false);
   });
@@ -270,9 +277,16 @@ describe("config defaults", () => {
       MAX_PUSHES_PER_DAY: "0",
       COLD_START_MAX_PUSHES_PER_DAY: "0",
       DUPLICATE_WINDOW_HOURS: "0",
+      MAX_CLASSIFY_PER_DAY: "0",
       PUBLIC_BASE_URL: "https://ozb-deals.example/",
       WEBHOOK_CHECK_INTERVAL_SECONDS: "99999",
       HEALTH_ALERT_COOLDOWN_SECONDS: "0",
+      TIMEZONE: "UTC",
+      QUIET_HOURS_START: "",
+      QUIET_HOURS_END: "8",
+      DIGEST_HOUR: "0",
+      WEEKLY_SUMMARY_DAY: "0",
+      WEEKLY_SUMMARY_HOUR: "10",
       PROFILE_WANT: "Monitors; Cameras\nCoffee gear",
       PROFILE_AVOID: "",
       DRY_RUN: "true",
@@ -283,12 +297,23 @@ describe("config defaults", () => {
     expect(config.maxPushesPerDay).toBe(1);
     expect(config.coldStartMaxPushesPerDay).toBe(1);
     expect(config.duplicateWindowHours).toBe(0);
+    expect(config.maxClassifyPerDay).toBe(0);
     expect(config.publicBaseUrl).toBe("https://ozb-deals.example");
     expect(config.webhookCheckIntervalSeconds).toBe(3600);
     expect(config.healthAlertCooldownSeconds).toBe(60);
+    expect(config.timeZone).toBe("UTC");
+    expect(config.quietHoursStart).toBeNull();
+    expect(config.quietHoursEnd).toBe(8);
+    expect(config.digestHour).toBe(0);
+    expect(config.weeklySummaryWeekday).toBe(0);
+    expect(config.weeklySummaryHour).toBe(10);
     expect(config.profile.about).toBe("");
     expect(config.profile.want).toEqual(["Monitors", "Cameras", "Coffee gear"]);
     expect(config.profile.avoid).toEqual([]);
     expect(config.dryRun).toBe(true);
+  });
+
+  it("falls back to Sydney for an invalid timezone", () => {
+    expect(loadConfig({ TIMEZONE: "Not/AZone" } as Env).timeZone).toBe("Australia/Sydney");
   });
 });

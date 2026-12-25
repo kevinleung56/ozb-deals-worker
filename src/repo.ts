@@ -32,6 +32,14 @@ export interface RecentFeedbackRow {
   title: string;
 }
 
+export interface PeriodSummary {
+  newDeals: number;
+  alertsSent: number;
+  alertTitles: string[];
+  verdicts: Record<string, number>;
+  feedback: { like: number; nope: number; mute: number };
+}
+
 export interface FeedbackWithDeal extends FeedbackRow {
   title: string;
   merchant: string;
@@ -265,6 +273,15 @@ export class Repo {
       )
       .bind(nodeId, now)
       .run();
+  }
+
+  /** Successful AI classifications since a timestamp (UTC-day budget guard). */
+  async countSuccessfulClassificationsSince(sinceTs: number): Promise<number> {
+    const row = await this.db
+      .prepare("SELECT COUNT(*) AS n FROM classifier_calls WHERE ok = 1 AND called_at >= ?")
+      .bind(sinceTs)
+      .first<{ n: number }>();
+    return Number(row?.n ?? 0);
   }
 
   async recordClassifierCall(
@@ -725,6 +742,56 @@ export class Repo {
   }
 
   // ------------------------------------------------------------------ stats
+  /** Activity counts for digests/summaries over [sinceTs, untilTs]. */
+  async summarySince(sinceTs: number, untilTs: number): Promise<PeriodSummary> {
+    const [dealsRes, sentRes, alertListRes, verdictsRes, feedbackRes] = await this.db.batch([
+      this.db
+        .prepare("SELECT COUNT(*) AS n FROM deals WHERE first_seen_at >= ? AND first_seen_at <= ?")
+        .bind(sinceTs, untilTs),
+      this.db
+        .prepare("SELECT COUNT(*) AS n FROM notifications WHERE status = 'sent' AND sent_at >= ? AND sent_at <= ?")
+        .bind(sinceTs, untilTs),
+      this.db
+        .prepare(
+          `SELECT d.title AS title FROM notifications n
+           JOIN deals d ON d.node_id = n.node_id
+           WHERE n.status = 'sent' AND n.sent_at >= ? AND n.sent_at <= ?
+           ORDER BY n.sent_at DESC LIMIT 20`,
+        )
+        .bind(sinceTs, untilTs),
+      this.db
+        .prepare(
+          `SELECT verdict, COUNT(*) AS n FROM classifications
+           WHERE classified_at >= ? AND classified_at <= ? AND verdict IN ('alert', 'maybe', 'ignore')
+           GROUP BY verdict`,
+        )
+        .bind(sinceTs, untilTs),
+      this.db
+        .prepare(
+          "SELECT signal, COUNT(*) AS n FROM feedback WHERE created_at >= ? AND created_at <= ? GROUP BY signal",
+        )
+        .bind(sinceTs, untilTs),
+    ]);
+    const first = <T>(res: D1Result<T> | undefined): T | undefined => rowsOf(res)[0];
+    const verdicts: Record<string, number> = {};
+    for (const row of rowsOf(verdictsRes as D1Result<{ verdict: string; n: number }>)) {
+      verdicts[row.verdict] = Number(row.n ?? 0);
+    }
+    const feedback = { like: 0, nope: 0, mute: 0 };
+    for (const row of rowsOf(feedbackRes as D1Result<{ signal: string; n: number }>)) {
+      if (row.signal === "like" || row.signal === "nope" || row.signal === "mute") {
+        feedback[row.signal] = Number(row.n ?? 0);
+      }
+    }
+    return {
+      newDeals: Number(first(dealsRes as D1Result<{ n: number }>)?.n ?? 0),
+      alertsSent: Number(first(sentRes as D1Result<{ n: number }>)?.n ?? 0),
+      alertTitles: rowsOf(alertListRes as D1Result<{ title: string }>).map((row) => row.title ?? ""),
+      verdicts,
+      feedback,
+    };
+  }
+
   async stats(now: number): Promise<Record<string, unknown>> {
     const scalar = async (sql: string, params: unknown[] = []): Promise<number> => {
       const row = await this.db.prepare(sql).bind(...params).first<{ n: number }>();
