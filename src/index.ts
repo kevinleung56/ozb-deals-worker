@@ -203,6 +203,25 @@ async function handleAdmin(request: Request, env: Env, config: AppConfig, path: 
       return json({ ok: false, error: errorMessage(err) }, 502);
     }
   }
+  if (path === "/admin/telegram-webhook") {
+    if (!config.telegramBotToken) {
+      return json({ ok: false, error: "Telegram is not configured" }, 400);
+    }
+    try {
+      const tg = new TelegramClient(config.telegramBotToken);
+      if (request.method === "GET") {
+        return json({ ok: true, webhook: await tg.getWebhookInfo() });
+      }
+      if (request.method === "POST") {
+        const url = `${new URL(request.url).origin}/telegram/webhook`;
+        await tg.setWebhook(url, config.telegramWebhookSecret);
+        return json({ ok: true, webhook: await tg.getWebhookInfo() });
+      }
+      return json({ ok: false, error: "method not allowed" }, 405);
+    } catch (err) {
+      return json({ ok: false, error: errorMessage(err) }, 502);
+    }
+  }
   if (path === "/admin/poller") {
     const stub = pollerStub(env);
     if (!stub) return json({ ok: false, error: "poller is not configured" }, 503);

@@ -313,6 +313,54 @@ describe("admin routes", () => {
     expect(JSON.parse(String(init.body))).toMatchObject({ chat_id: "12345" });
   });
 
+  it("reads and registers the Telegram webhook via /admin/telegram-webhook", async () => {
+    const env = makeEnv(new MemoryD1());
+    const calls: Array<{ url: string; body: Record<string, unknown> }> = [];
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+        const url = String(input);
+        const body = init?.body ? (JSON.parse(String(init.body)) as Record<string, unknown>) : {};
+        calls.push({ url, body });
+        if (url.endsWith("/getWebhookInfo")) {
+          return new Response(
+            JSON.stringify({
+              ok: true,
+              result: { url: "https://ozb-deals.example/telegram/webhook", pending_update_count: 0 },
+            }),
+            { status: 200, headers: { "content-type": "application/json" } },
+          );
+        }
+        return new Response(JSON.stringify({ ok: true, result: true }), {
+          status: 200,
+          headers: { "content-type": "application/json" },
+        });
+      }),
+    );
+
+    const unauth = await worker.fetch(new Request("https://ozb-deals.example/admin/telegram-webhook"), env);
+    expect(unauth.status).toBe(401);
+
+    const get = await worker.fetch(adminRequest("/admin/telegram-webhook", "admin-key"), env);
+    expect(get.status).toBe(200);
+    expect(await get.json()).toMatchObject({
+      ok: true,
+      webhook: { url: "https://ozb-deals.example/telegram/webhook" },
+    });
+    expect(calls[0].url).toBe("https://api.telegram.org/bot123:test-token/getWebhookInfo");
+
+    calls.length = 0;
+    const post = await worker.fetch(adminRequest("/admin/telegram-webhook", "admin-key", "POST"), env);
+    expect(post.status).toBe(200);
+    expect(calls[0].url).toBe("https://api.telegram.org/bot123:test-token/setWebhook");
+    expect(calls[0].body).toMatchObject({
+      url: "https://ozb-deals.example/telegram/webhook",
+      secret_token: "webhook-secret",
+      allowed_updates: ["message", "callback_query"],
+    });
+    expect(calls[1].url).toContain("/getWebhookInfo");
+  });
+
   it("returns 400 for test-telegram when Telegram is not configured", async () => {
     const env = makeEnv(new MemoryD1(), { TELEGRAM_BOT_TOKEN: "" });
     const res = await worker.fetch(adminRequest("/admin/test-telegram", "admin-key", "POST"), env);

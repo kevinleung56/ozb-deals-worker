@@ -149,6 +149,20 @@ export class TelegramClient {
     return typeof messageId === "number" ? messageId : 0;
   }
 
+  async getWebhookInfo(): Promise<Record<string, unknown>> {
+    const result = await this.call("getWebhookInfo", {});
+    return (result as Record<string, unknown>) ?? {};
+  }
+
+  async setWebhook(url: string, secretToken: string): Promise<void> {
+    if (!secretToken) throw new TelegramError("TELEGRAM_WEBHOOK_SECRET is not configured");
+    await this.call("setWebhook", {
+      url,
+      secret_token: secretToken,
+      allowed_updates: ["message", "callback_query"],
+    });
+  }
+
   async sendText(chatId: string, text: string): Promise<void> {
     await this.call("sendMessage", {
       chat_id: chatId,

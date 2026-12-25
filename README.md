@@ -110,11 +110,15 @@ curl -sS -X POST -H "Authorization: Bearer $KEY" "$BASE/admin/test-telegram"   #
 curl -sS -X POST -H "Authorization: Bearer $KEY" "$BASE/admin/run"             # runs one full cycle now
 curl -sS -H "Authorization: Bearer $KEY" "$BASE/admin/stats"
 curl -sS -H "Authorization: Bearer $KEY" "$BASE/admin/poller"                  # DO poller status: alarm_at, last_summary, runs
+curl -sS -H "Authorization: Bearer $KEY" "$BASE/admin/telegram-webhook"        # Telegram webhook info (url, pending, last_error)
 ```
 
 Then send `/help` to the bot in Telegram; it should reply with the command list. The cron watchdog arms the poller alarm
 within a minute of the first deploy; to arm it immediately run
 `curl -sS -X POST -H "Authorization: Bearer $KEY" "$BASE/admin/poller?action=start"`.
+If commands stop after rotating the bot token, re-register the webhook with
+`curl -sS -X POST -H "Authorization: Bearer $KEY" "$BASE/admin/telegram-webhook"` (uses the Worker's bot token and
+`TELEGRAM_WEBHOOK_SECRET`).
 
 ---
 
@@ -241,7 +245,7 @@ re-arms the next alarm so the chain cannot die. `/admin/poller` returns the poll
 cp .dev.vars.example .dev.vars      # fill in test values
 npm run db:migrate:local            # applies migrations to .wrangler/state
 npm run dev                         # http://localhost:8787
-npm test                            # 90 unit/integration tests (vitest + in-memory D1 shim)
+npm test                            # 91 unit/integration tests (vitest + in-memory D1 shim)
 npm run typecheck
 ```
 
@@ -265,7 +269,8 @@ npm run typecheck
 | `/admin/smoke` → `HTML instead of JSON` | OzBargain/Cloudflare challenged the Worker egress; retry later; feed error keeps queue flushing working |
 | Workers AI quota | Errors mention neurons/limits; resets 00:00 UTC; switch to `granite-4.0-h-micro` or lower `MAX_CLASSIFY_PER_CYCLE` |
 | Telegram 401/403 | Re-check bot token, chat id, and that you have messaged the bot first |
-| Webhook 403 | `TELEGRAM_WEBHOOK_SECRET` differs from the `secret_token` given to `setWebhook` |
+| Webhook 403 | `TELEGRAM_WEBHOOK_SECRET` differs from the `secret_token` given to `setWebhook`; `GET /admin/telegram-webhook` shows delivery errors, `POST /admin/telegram-webhook` re-registers with the current secrets |
+| Bot commands do nothing | `GET /admin/telegram-webhook`: if `url` is empty or `pending_update_count` keeps growing, the webhook is not registered (Telegram drops it when a bot token is revoked). Fix with `POST /admin/telegram-webhook` |
 | Buttons do nothing | Webhook not set (`getWebhookInfo`), or the tap came from a chat other than `TELEGRAM_CHAT_ID` (ignored by design) |
 | No pushes but classifications exist | Daily cap (`MAX_PUSHES_PER_DAY`), confidence threshold (`ALERT_MIN_CONFIDENCE`), or `DRY_RUN` |
 | Duplicate alerts | Not expected: `notifications` are keyed by `node_id`, and sent rows are never re-sent |
