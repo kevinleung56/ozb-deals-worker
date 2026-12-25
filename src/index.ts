@@ -54,9 +54,38 @@ function pollerStub(env: Env): DurableObjectStub | null {
   return env.POLLER.get(env.POLLER.idFromName(POLLER_INSTANCE_NAME));
 }
 
-async function maybeRunRetention(env: Env, config: AppConfig, now: number): Promise<void> {
+async function storedHealthProblems(env: Env, now: number): Promise<HealthProblem[]> {
+  const problems: HealthProblem[] = [];
   try {
     const repo = new Repo(env.DB);
+    const metaFails = (await repo.getIntKV("meta_failure_count")) ?? 0;
+    if (metaFails >= 3) {
+      problems.push({
+        key: "meta_fetch_failed",
+        message: `RSS metadata refresh failed ${metaFails} times in a row`,
+      });
+    }
+    const checks: Array<[string, string, string]> = [
+      ["digest_failed", "digest_last_failure_at", "Daily/weekly digest send failed recently"],
+      [
+        "retention_failed",
+        "retention_last_failure_at",
+        "Daily D1 retention cleanup failed recently",
+      ],
+    ];
+    for (const [key, kvKey, message] of checks) {
+      const ts = await repo.getIntKV(kvKey);
+      if (ts !== null && ts > 0 && now - ts < 7200) problems.push({ key, message });
+    }
+  } catch {
+    // never let health checks break the heartbeat
+  }
+  return problems;
+}
+
+async function maybeRunRetention(env: Env, config: AppConfig, now: number): Promise<void> {
+  const repo = new Repo(env.DB);
+  try {
     const local = localParts(now, config.timeZone);
     if ((await repo.getKV("retention_date")) === local.dateKey) return;
     const result = await repo.runRetention(now, {
@@ -66,8 +95,14 @@ async function maybeRunRetention(env: Env, config: AppConfig, now: number): Prom
       priceDays: config.priceHistoryDays,
     });
     await repo.setKV("retention_date", local.dateKey);
+    await repo.setKV("retention_last_failure_at", "0");
     defaultLogger("info", "retention complete", result);
   } catch (err) {
+    try {
+      await repo.setKV("retention_last_failure_at", String(now));
+    } catch {
+      // ignore
+    }
     defaultLogger("warn", "retention failed", { error: errorMessage(err) });
   }
 }
@@ -123,6 +158,7 @@ async function heartbeat(env: Env, now: number): Promise<void> {
   }
 
   problems.push(...(await checkTelegramWebhook(env, config, now)));
+  problems.push(...(await storedHealthProblems(env, now)));
   if (handled) {
     await sendHealthAlerts(env, config, now, problems);
     await maybeSendSummaries(env, config, now);

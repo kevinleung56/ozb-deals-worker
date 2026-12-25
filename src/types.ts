@@ -30,6 +30,7 @@ export interface Env {
   RETENTION_NOTIFICATIONS_DAYS?: string;
   RETENTION_META_DAYS?: string;
   PRICE_HISTORY_DAYS?: string;
+  MAYBE_RECHECK_SECONDS?: string;
   MAX_ALERT_AGE_SECONDS?: string;
   INITIAL_LOOKBACK_SECONDS?: string;
   MAX_CLASSIFY_PER_CYCLE?: string;
@@ -116,6 +117,16 @@ export interface AlertContext {
   category: string;
   matchScore: number;
   postedTs: number | null;
+  community?: {
+    votesUp: number;
+    votesDown: number;
+    commentCount: number;
+    expiresAt: number | null;
+    fetchedAt: number;
+  } | null;
+  priceCents?: number | null;
+  previousBestPriceCents?: number | null;
+  previousBestNodeId?: number | null;
 }
 
 export interface LearnedContext {
@@ -147,6 +158,7 @@ export interface CycleSummary {
   duplicates_suppressed: number;
   classify_budget_skipped: number;
   price_gated_suppressed: number;
+  maybe_promoted: number;
 }
 
 export interface TelegramUser {

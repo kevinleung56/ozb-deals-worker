@@ -25,6 +25,30 @@ export interface AlertRenderOptions {
 export function formatAlertHtml(ctx: AlertContext, opts: AlertRenderOptions = {}): string {
   const lines = [`<b>${htmlEscape(ctx.title)}</b>`, "", htmlEscape(alertSummaryLine(ctx))];
   if (ctx.category) lines.push(htmlEscape(`Category: ${ctx.category}`));
+  if (ctx.community) {
+    const c = ctx.community;
+    const expiry =
+      c.expiresAt === null
+        ? ""
+        : ` · expires ${new Date(c.expiresAt * 1000).toISOString().slice(0, 16).replace("T", " ")} UTC`;
+    lines.push(
+      htmlEscape(
+        `Community: +${c.votesUp}/-${c.votesDown} votes · ${c.commentCount} comments${expiry}`,
+      ),
+    );
+  }
+  if (
+    ctx.previousBestPriceCents !== null &&
+    ctx.previousBestPriceCents !== undefined &&
+    ctx.priceCents !== null &&
+    ctx.priceCents !== undefined
+  ) {
+    lines.push(
+      htmlEscape(
+        `New low: $${(ctx.priceCents / 100).toFixed(2)} vs $${(ctx.previousBestPriceCents / 100).toFixed(2)}${ctx.previousBestNodeId ? ` (#${ctx.previousBestNodeId})` : ""}`,
+      ),
+    );
+  }
   if (opts.learningMode) {
     lines.push("", "<i>Learning mode — tap 👍 or 👎 to teach me.</i>");
   }
@@ -42,7 +66,10 @@ export function buildAlertKeyboard(ctx: AlertContext): {
   inline_keyboard: InlineKeyboardButton[][];
 } {
   const rows: InlineKeyboardButton[][] = [
-    [{ text: "Open deal ↗", url: permalinkFor(ctx) }],
+    [
+      { text: "Open deal ↗", url: permalinkFor(ctx) },
+      { text: "❓ Why?", callback_data: `why:${ctx.nodeId}` },
+    ],
     [
       { text: "👍 More like this", callback_data: `fb:like:${ctx.nodeId}` },
       { text: "👎 Not for me", callback_data: `fb:nope:${ctx.nodeId}` },

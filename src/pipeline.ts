@@ -53,6 +53,7 @@ function emptySummary(feed = "ok"): CycleSummary {
     duplicates_suppressed: 0,
     classify_budget_skipped: 0,
     price_gated_suppressed: 0,
+    maybe_promoted: 0,
   };
 }
 
@@ -100,6 +101,7 @@ export async function runCycle(
     await pollLive(env, repo, config, deps, now, summary, log);
     await refreshDealMetadata(repo, config, deps, now, summary, log);
     await classifyPending(env, repo, config, deps, now, summary, log);
+    await processMaybeRechecks(repo, config, now, summary, log);
     await flushNotifications(repo, config, deps, now, summary, log);
     return summary;
   } finally {
@@ -201,12 +203,91 @@ async function refreshDealMetadata(
     );
     if (res.notModified || res.metas.length === 0) return;
     const result = await repo.upsertDealMetadata(res.metas, now);
+    await repo.setKV("meta_failure_count", "0");
     log("info", "deal metadata refreshed", {
       items: result.updated,
       expired: result.expired,
     });
   } catch (err) {
-    log("warn", "deal metadata refresh failed", { error: errorMessage(err) });
+    const failures = (await repo.getIntKV("meta_failure_count")) ?? 0;
+    await repo.setKV("meta_failure_count", String(failures + 1));
+    await repo.setKV("meta_last_failure_at", String(now));
+    log("warn", "deal metadata refresh failed", {
+      error: errorMessage(err),
+      consecutive_failures: failures + 1,
+    });
+  }
+}
+
+async function processMaybeRechecks(
+  repo: Repo,
+  config: AppConfig,
+  now: number,
+  summary: CycleSummary,
+  log: Logger,
+): Promise<void> {
+  if (config.maybeRecheckSeconds <= 0) return;
+  const due = await repo.dueMaybeRechecks(now, 5);
+  if (due.length === 0) return;
+  let refs: AlertRef[] | null = null;
+  for (const item of due) {
+    if (item.expired || (item.expiresAt !== null && item.expiresAt <= now)) {
+      await repo.markMaybeRecheck(item.nodeId, "expired");
+      continue;
+    }
+    if (item.postedTs !== null && now - item.postedTs > config.maxAlertAgeSeconds) {
+      await repo.markMaybeRecheck(item.nodeId, "stale");
+      continue;
+    }
+    const fresh = item.fetchedAt !== null && now - item.fetchedAt <= config.metaMaxAgeSeconds;
+    if (!fresh) {
+      await repo.markMaybeRecheck(item.nodeId, "no_meta");
+      continue;
+    }
+    const score = item.votesUp - item.votesDown;
+    if (!(item.votesUp >= 5 && score >= 5 && item.votesUp > item.votesDown)) {
+      await repo.markMaybeRecheck(item.nodeId, "not_promoted");
+      continue;
+    }
+    if (refs === null) {
+      refs =
+        config.duplicateWindowHours > 0
+          ? await repo.loadRecentAlerts(now - config.duplicateWindowHours * 3600)
+          : [];
+    }
+    const duplicate = findDuplicateAlert(
+      { nodeId: item.nodeId, title: item.title, merchant: item.merchant },
+      refs,
+    );
+    if (duplicate) {
+      await repo.markMaybeRecheck(item.nodeId, "duplicate");
+      continue;
+    }
+    await repo.promoteClassificationToAlert(item.nodeId);
+    refs.push({ nodeId: item.nodeId, title: item.title, merchant: item.merchant });
+    await repo.enqueueNotification(
+      item.nodeId,
+      now,
+      JSON.stringify({
+        community: {
+          votesUp: item.votesUp,
+          votesDown: item.votesDown,
+          commentCount: item.commentCount,
+          expiresAt: item.expiresAt,
+          fetchedAt: item.fetchedAt,
+        },
+        priceCents: null,
+        previousBestPriceCents: null,
+        previousBestNodeId: null,
+      }),
+    );
+    await repo.markMaybeRecheck(item.nodeId, "promoted");
+    summary.maybe_promoted += 1;
+    log("info", "maybe promoted by community", {
+      node_id: item.nodeId,
+      votes_up: item.votesUp,
+      votes_down: item.votesDown,
+    });
   }
 }
 
@@ -298,7 +379,16 @@ async function classifyPending(
     result: ClassificationResult,
     usedFallback: boolean,
     primaryError: string | null,
+    community: CommunityContext | null,
   ): Promise<void> => {
+    const info = rowInfo.get(nodeId);
+    const existingPrice = info?.key ? priceState.get(info.key) : undefined;
+    const alertContext = JSON.stringify({
+      community,
+      priceCents: info?.price ?? null,
+      previousBestPriceCents: existingPrice?.bestSeenPriceCents ?? null,
+      previousBestNodeId: existingPrice?.bestSeenNodeId ?? null,
+    });
     const push = shouldPush(result, config.alertMinConfidence);
     let suppressedReason: string | null = null;
     let priceGated = false;
@@ -309,7 +399,6 @@ async function classifyPending(
         suppressedReason = `near-duplicate of #${duplicate.nodeId} (${Math.round(duplicate.score * 100)}% similar)`;
       } else {
         refs.push({ nodeId, title: row.title, merchant });
-        const info = rowInfo.get(nodeId);
         if (historyEnabled && info?.key && info.price !== null) {
           const current = priceState.get(info.key);
           if (current && info.price > current.bestSeenPriceCents * 0.95) {
@@ -319,6 +408,7 @@ async function classifyPending(
         }
       }
     }
+    const queued = push && !config.dryRun && !suppressedReason;
     await repo.saveClassificationOutcome(
       nodeId,
       result,
@@ -328,9 +418,13 @@ async function classifyPending(
         inputTokens: result.inputTokens,
         outputTokens: result.outputTokens,
       },
-      push && !config.dryRun && !suppressedReason,
+      queued,
       suppressedReason,
+      queued ? alertContext : null,
     );
+    if (result.verdict === "maybe" && !config.dryRun && config.maybeRecheckSeconds > 0) {
+      await repo.scheduleMaybeRecheck(nodeId, now, now + config.maybeRecheckSeconds);
+    }
     summary.classified += 1;
     if (suppressedReason) {
       if (priceGated) {
@@ -352,7 +446,6 @@ async function classifyPending(
       summary.alerts_queued += 1;
     }
     if (historyEnabled) {
-      const info = rowInfo.get(nodeId);
       if (info?.key && info.price !== null) {
         const existing = priceState.get(info.key);
         const updateBest = !(push && suppressedReason);
@@ -507,6 +600,7 @@ async function classifyPending(
           outcome.result,
           outcome.usedFallback,
           outcome.primaryError,
+          item.community,
         );
       }
       if (consecutiveErrors >= MAX_CONSECUTIVE_CLASSIFIER_ERRORS) break;

@@ -166,6 +166,7 @@ describe("runCycle", () => {
       duplicates_suppressed: 0,
       classify_budget_skipped: 0,
       price_gated_suppressed: 0,
+      maybe_promoted: 0,
     });
     expect(prompts).toHaveLength(2);
     expect(telegram.sentAlerts).toHaveLength(1);
@@ -712,6 +713,11 @@ describe("runCycle", () => {
     expect(prompts[0]).toContain(
       "Community: +12/-1 votes, 4 comments, expires 2027-01-31 13:00 UTC",
     );
+    expect(telegram.sentAlerts[0]?.ctx.community).toMatchObject({
+      votesUp: 12,
+      votesDown: 1,
+      commentCount: 4,
+    });
     const meta = await db
       .prepare(
         "SELECT votes_up, votes_down, comment_count, expires_at FROM deal_meta WHERE node_id = 9901",
@@ -1239,6 +1245,77 @@ describe("runCycle", () => {
       .prepare("SELECT DISTINCT model FROM classifications ORDER BY model")
       .all<{ model: string }>();
     expect(rows.results).toEqual([{ model: "@cf/ibm-granite/granite-4.0-h-micro" }]);
+  });
+
+  it("promotes a maybe deal to alert after the delayed community second-pass", async () => {
+    const { db, env } = setup();
+    const now = 1_800_000_000;
+    const rssUrl = "https://www.ozbargain.com.au/deals/feed";
+    let votes = 1;
+    let comments = 0;
+    let liveTs = now;
+    let liveRecords: Array<Record<string, unknown>> = [
+      rawDeal(9970, "Samsung 990 Pro 2TB SSD $149 @ Amazon AU", now - 30),
+    ];
+    const fetchImpl = (async (input: RequestInfo | URL) => {
+      if (String(input) === rssUrl) {
+        const xml = `<rss><channel><item><link>https://www.ozbargain.com.au/node/9970</link><ozb:meta votes-pos="${votes}" votes-neg="0" comment-count="${comments}" expiry="2027-02-01T00:00:00+11:00"/></item></channel></rss>`;
+        return new Response(xml, {
+          status: 200,
+          headers: { "content-type": "application/rss+xml" },
+        });
+      }
+      return new Response(JSON.stringify({ timestamp: liveTs, records: liveRecords }), {
+        status: 200,
+        headers: { "content-type": "application/json" },
+      });
+    }) as typeof fetch;
+    const ai: AiRunner = async () => ({
+      response: JSON.stringify({
+        verdict: "maybe",
+        confidence: 0.8,
+        match: 3,
+        category: "electronics",
+        reason: "Decent value, not standout yet",
+      }),
+    });
+    const telegram = new FakeTelegram();
+    const config = makeConfig({ rssUrl, maybeRecheckSeconds: 1800, maxAlertAgeSeconds: 100_000 });
+
+    const s1 = await runCycle(env, now, depsWith(fetchImpl, ai, telegram, config));
+    expect(s1).toMatchObject({ classified: 1, alerts_queued: 0, notifications_sent: 0 });
+    const pending = await db
+      .prepare("SELECT status, recheck_at FROM maybe_rechecks WHERE node_id = 9970")
+      .first<{ status: string; recheck_at: number }>();
+    expect(pending).toEqual({ status: "pending", recheck_at: now + 1800 });
+    expect(telegram.sentAlerts).toHaveLength(0);
+
+    const later = now + 1801;
+    votes = 8;
+    comments = 3;
+    liveTs = later;
+    liveRecords = [];
+    const s2 = await runCycle(env, later, depsWith(fetchImpl, ai, telegram, config));
+    expect(s2).toMatchObject({
+      maybe_promoted: 1,
+      notifications_sent: 1,
+      feed: "ok",
+    });
+    expect(telegram.sentAlerts.map((s) => s.ctx.nodeId)).toEqual([9970]);
+    expect(telegram.sentAlerts[0].ctx).toMatchObject({
+      verdict: "alert",
+      community: { votesUp: 8, votesDown: 0, commentCount: 3 },
+    });
+    const cls = await db
+      .prepare("SELECT verdict, verdict_confidence, raw FROM classifications WHERE node_id = 9970")
+      .first<{ verdict: string; verdict_confidence: number; raw: string }>();
+    expect(cls?.verdict).toBe("alert");
+    expect(cls?.verdict_confidence).toBeGreaterThanOrEqual(0.7);
+    expect(cls?.raw).toContain('"promoted_by_community":1');
+    const recheck = await db
+      .prepare("SELECT status FROM maybe_rechecks WHERE node_id = 9970")
+      .first<{ status: string }>();
+    expect(recheck?.status).toBe("promoted");
   });
 
   it("keeps a worst-case cycle within the Workers Free 50-subrequest budget", async () => {

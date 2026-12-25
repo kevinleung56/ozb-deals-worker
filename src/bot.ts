@@ -5,6 +5,7 @@ import { feedbackFooter, parseCallbackData, TelegramError, type TelegramClient }
 import type { Repo } from "./repo";
 import type { FeedbackSignal, TelegramUpdate } from "./types";
 import type { Logger } from "./pipeline";
+import { productKey } from "./pricing";
 import { extractMerchant, nodeIdFromLink, truncate } from "./util";
 
 export interface BotContext {
@@ -56,6 +57,7 @@ export const BOT_COMMANDS: Array<{ command: string; description: string }> = [
   { command: "undo", description: "Undo your most recent feedback" },
   { command: "clear", description: "Reset learned data (requires /clear confirm)" },
   { command: "why", description: "Show verdict and reason for a deal by node id" },
+  { command: "forgetprice", description: "Clear a product's price-history baseline by node id" },
   { command: "stats", description: "Show pipeline statistics" },
 ];
 
@@ -115,6 +117,7 @@ export const HELP_TEXT = [
   "/mutes — list muted stores",
   "/undo — undo your most recent button feedback",
   "/why <nodeId> — show verdict, scores and reason for a deal",
+  "/forgetprice <nodeId> — clear the product price-history baseline",
   "/stats — show pipeline statistics",
   "",
   "On each alert tap 👍 More like this, 👎 Not for me, or 🔕 Mute <store>.",
@@ -142,6 +145,7 @@ function formatStats(s: Record<string, unknown>, config?: AppConfig): string {
     `Sent last 24h: ${s.sent_last_24h ?? 0}`,
     `Classifier calls 24h: ${s.classifier_calls_24h ?? 0} (failures: ${s.classifier_failures_24h ?? 0})`,
     `Feedback: ${s.feedback_total ?? 0} · Mutes: ${s.mutes_total ?? 0} · Preferences: ${s.preferences_total ?? 0}`,
+    `Metadata: ${s.meta_total ?? 0} (fresh ${s.meta_fresh ?? 0}) · Prices: ${s.prices_total ?? 0} · Maybe pending: ${s.maybe_pending ?? 0}`,
   ];
   if (config) {
     const signals =
@@ -154,6 +158,16 @@ function formatStats(s: Record<string, unknown>, config?: AppConfig): string {
 
 async function handleCallback(update: TelegramUpdate, ctx: BotContext): Promise<string> {
   const cq = update.callback_query!;
+  const whyMatch = /^why:(\d+)$/.exec((cq.data ?? "").trim());
+  if (whyMatch) {
+    const nodeId = Number(whyMatch[1]);
+    const detail = await ctx.repo.getClassificationDetail(nodeId);
+    const text = detail
+      ? `#${nodeId} ${detail.verdict} ${Math.round(detail.confidence * 100)}% · match ${detail.matchScore.toFixed(1)}/4 · ${truncate(detail.reason || "no reason recorded", 120)}`
+      : `No classification found for #${nodeId}.`;
+    await safeAnswer(ctx, cq.id, truncate(text, 200));
+    return `why:${nodeId}`;
+  }
   const parsed = parseCallbackData(cq.data);
   if (!parsed) {
     await safeAnswer(ctx, cq.id, "Unsupported action");
@@ -363,12 +377,45 @@ async function handleCommand(update: TelegramUpdate, ctx: BotContext): Promise<s
         reply = `No classification found for #${nodeId}.`;
         break;
       }
+      const key = productKey(detail.title);
+      let priceLine = "Price history: none";
+      if (key && ctx.config.priceHistoryDays > 0) {
+        const price = (await ctx.repo.loadProductPrices([key])).get(key);
+        if (price) {
+          priceLine = `Price history: best seen $${(price.bestSeenPriceCents / 100).toFixed(2)} (#${price.bestSeenNodeId}) · ${price.observations} observation(s)`;
+        }
+      }
+      const alertLine = `Alert: ${detail.notificationStatus ?? "not queued"}${detail.notificationError ? ` (${detail.notificationError})` : ""}`;
       reply = [
         `#${detail.nodeId} — ${truncate(detail.title || "(unknown title)", 140)}`,
         `Verdict: ${detail.verdict} · ${Math.round(detail.confidence * 100)}% confident · match ${detail.matchScore.toFixed(1)}/4 · ${detail.category || "unknown"}`,
         `Model: ${detail.model || "unknown"}`,
         `Why: ${detail.reason || "(no reason recorded)"}`,
+        priceLine,
+        alertLine,
       ].join("\n");
+      break;
+    }
+    case "forgetprice": {
+      const nodeId = parseNodeIdArg(args);
+      if (!nodeId) {
+        reply = "Usage: /forgetprice <nodeId>  (clears the product's price-history baseline)";
+        break;
+      }
+      const deal = await ctx.repo.getDeal(nodeId);
+      if (!deal) {
+        reply = `Deal #${nodeId} not found.`;
+        break;
+      }
+      const key = productKey(deal.title);
+      if (!key) {
+        reply = `Could not derive a product key for #${nodeId}.`;
+        break;
+      }
+      const removed = await ctx.repo.deleteProductPrice(key);
+      reply = removed
+        ? `Cleared price history for the product of #${nodeId}.`
+        : `No price history found for the product of #${nodeId}.`;
       break;
     }
     case "clear": {

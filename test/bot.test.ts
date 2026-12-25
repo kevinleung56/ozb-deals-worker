@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { handleTelegramUpdate, HELP_TEXT, isOwnerUpdate, type BotContext } from "../src/bot";
+import { productKey } from "../src/pricing";
 import { Repo } from "../src/repo";
 import type { TelegramClient } from "../src/telegram";
 import {
@@ -256,6 +257,8 @@ describe("Telegram commands", () => {
     expect(why).toContain("Verdict: alert · 90% confident · match 3.0/4 · electronics");
     expect(why).toContain("Model: test-model");
     expect(why).toContain("Why: Excellent 512GB microSD price");
+    expect(why).toContain("Price history: none");
+    expect(why).toContain("Alert: not queued");
 
     await handleTelegramUpdate(
       commandUpdate("/why https://www.ozbargain.com.au/node/990411"),
@@ -267,6 +270,34 @@ describe("Telegram commands", () => {
     expect(telegram.texts[2].text).toContain("Usage: /why <nodeId>");
     await handleTelegramUpdate(commandUpdate("/why 12345"), ctxFor());
     expect(telegram.texts[3].text).toBe("No classification found for #12345.");
+
+    await repo.savePriceUpdates([
+      {
+        productKey: productKey(
+          "SanDisk Extreme PRO microSDXC U3 512GB $99 + Delivery via PLE Computers",
+        )!,
+        productLabel: "512GB microSDXC",
+        firstSeenAt: NOW,
+        lastSeenAt: NOW,
+        lastPriceCents: 9900,
+        lastNodeId: 990411,
+        observations: 2,
+        bestSeenPriceCents: 9900,
+        bestSeenNodeId: 990411,
+        bestSeenAt: NOW,
+      },
+    ]);
+    await handleTelegramUpdate(commandUpdate("/why 990411"), ctxFor(NOW + 1));
+    expect(telegram.texts[4].text).toContain(
+      "Price history: best seen $99.00 (#990411) · 2 observation(s)",
+    );
+    await handleTelegramUpdate(commandUpdate("/forgetprice 990411"), ctxFor(NOW + 2));
+    expect(telegram.texts[5].text).toBe("Cleared price history for the product of #990411.");
+    expect(
+      await repo.loadProductPrices([
+        productKey("SanDisk Extreme PRO microSDXC U3 512GB $99 + Delivery via PLE Computers")!,
+      ]),
+    ).toEqual(new Map());
   });
 
   it("clears learned data only after /clear confirm", async () => {

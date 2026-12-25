@@ -161,7 +161,8 @@ mode using feedback and preferences.
 | `/unmute <store>` | Remove from mute list (case-insensitive) |
 | `/mutes` | List active muted stores (temporary ones show their expiry) |
 | `/undo` | Undo your most recent feedback (also unmutes if it was a 🔕 tap) |
-| `/why <nodeId>` | Show verdict, confidence, match/category, model and the stored reason for a deal (node id or OzBargain URL) |
+| `/why <nodeId>` | Show verdict, confidence, match/category, model, reason, price history and alert status/suppression reason (node id or OzBargain URL) |
+| `/forgetprice <nodeId>` | Clear the product price-history baseline for that deal's product |
 | `/stats` | Pipeline/deal/feedback counters, including `Learning mode: on/off` |
 
 ### Habit learning
@@ -204,6 +205,7 @@ Edit `[vars]` in `wrangler.toml` (re-deploy with `npx wrangler deploy` after cha
 | `COLD_START_MAX_PUSHES_PER_DAY` | `3` | Rolling 24 h starter-push cap while learning mode has no signals yet (min 1, max 25) |
 | `DUPLICATE_WINDOW_HOURS` | `6` | Suppress a near-duplicate of an alert sent/queued in this many hours (0 disables, max 168) |
 | `PRICE_HISTORY_DAYS` | `90` | Days a product's lowest-seen price gates repeat alerts (0 disables price history/gate) |
+| `MAYBE_RECHECK_SECONDS` | `1800` | Delay before a `maybe` verdict gets one community second-pass (0 disables; promotes when votes-up ≥5 and net score ≥5 with fresh metadata) |
 | `CLASSIFY_CONCURRENCY` | `3` | Concurrent AI classification calls per chunk (1–3; results still applied in row order) |
 | `FALLBACK_CLASSIFIER_MODEL` | `@cf/ibm-granite/granite-4.0-h-micro` | Tried once if the primary model errors; after 2 primary failures in a cycle, remaining chunks skip primary; blank disables |
 | `RSS_URL` | `https://www.ozbargain.com.au/deals/feed` | OzBargain RSS feed for votes/comments/expiry; blank disables metadata |
@@ -288,6 +290,20 @@ cycle:
   for already-classified deals (30 d), terminal notifications (90 d), `deal_meta` (30 d, pending alerts exempt), and
   `product_prices` (90 d). Pending notifications, unclassified deals' calls, and all feedback/preferences/mutes are
   never pruned.
+
+- **Delayed `maybe` second-pass:** a `maybe` verdict gets one recheck after `MAYBE_RECHECK_SECONDS` (default 30 min). If
+  metadata is fresh and not expired/stale, and community signal is strong (`votesUp >= 5`, net `votesUp - votesDown >= 5`,
+  `votesUp > votesDown`), the classification is promoted to `alert`, a notification is queued (duplicate-checked) and
+  `maybe_promoted` increments. Clear `alert` matches still go out immediately.
+- **Alert visibility:** alert messages include fresh community votes/comments/expiry and a `New low: $X vs $Y (#node)`
+  line when applicable; each alert has a `❓ Why?` button (shows verdict/confidence/reason toast) and `/why <nodeId>`
+  shows price history plus alert status/suppression reason.
+- **Health/stats:** `/admin/stats` includes `deal_meta` total/fresh/expired, `product_prices` total, price-gated
+  suppressions and pending maybe-rechecks. Health alerts also fire on repeated RSS metadata failures, digest failures
+  and retention failures (stored in KV, checked by the cron heartbeat).
+- **Deploy workflow:** `.github/workflows/deploy.yml` is a manual `workflow_dispatch` that runs lint/format/typecheck/
+  tests, applies remote D1 migrations and deploys using repository secrets `CLOUDFLARE_API_TOKEN` and
+  `CLOUDFLARE_ACCOUNT_ID`. Add those secrets in GitHub before dispatching; manual `npx wrangler deploy` still works.
 
 Every cycle logs one JSON summary (visible with `npx wrangler tail`) such as
 `{"msg":"cycle complete","source":"poller","feed":"ok","new_deals":3,"classified":3,"alerts_queued":1,"duplicates_suppressed":0,...,"notifications_sent":1}`.
@@ -374,7 +390,7 @@ importing the SQL into a fresh D1 and pointing `wrangler.toml` at it.
 cp .dev.vars.example .dev.vars      # fill in test values
 npm run db:migrate:local            # applies migrations to .wrangler/state
 npm run dev                         # http://localhost:8787
-npm test                            # 144 unit/integration tests (vitest + in-memory D1 shim)
+npm test                            # 145 unit/integration tests (vitest + in-memory D1 shim)
 npm run lint                        # ESLint (flat config, typescript-eslint)
 npm run format:check                # Prettier check (npm run format to fix)
 npm run typecheck

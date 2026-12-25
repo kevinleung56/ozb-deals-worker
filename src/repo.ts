@@ -70,6 +70,8 @@ export interface ClassificationDetail {
   model: string;
   classifiedAt: number;
   reason: string;
+  notificationStatus?: string | null;
+  notificationError?: string | null;
 }
 
 export interface FeedbackWithDeal extends FeedbackRow {
@@ -314,9 +316,14 @@ export class Repo {
            LEFT JOIN deal_meta m ON m.node_id = n.node_id
            WHERE n.status = 'pending' AND n.next_attempt_ts <= ?
              AND (m.node_id IS NULL OR m.fetched_at < ?)
+           UNION ALL
+           SELECT 1 FROM maybe_rechecks r
+           LEFT JOIN deal_meta m ON m.node_id = r.node_id
+           WHERE r.status = 'pending' AND r.recheck_at <= ?
+             AND (m.node_id IS NULL OR m.fetched_at < ?)
          ) LIMIT 1`,
       )
-      .bind(staleBefore, now, staleBefore)
+      .bind(staleBefore, now, staleBefore, now, staleBefore)
       .first<{ x: number }>();
     return row !== null;
   }
@@ -522,14 +529,18 @@ export class Repo {
     ).run();
   }
 
-  private enqueueNotificationStatement(nodeId: number, now: number): D1PreparedStatement {
+  private enqueueNotificationStatement(
+    nodeId: number,
+    now: number,
+    contextJson: string | null = null,
+  ): D1PreparedStatement {
     return this.db
       .prepare(
-        `INSERT INTO notifications (node_id, status, attempts, created_at, next_attempt_ts)
-         VALUES (?, 'pending', 0, ?, ?)
+        `INSERT INTO notifications (node_id, status, attempts, created_at, next_attempt_ts, alert_context)
+         VALUES (?, 'pending', 0, ?, ?, ?)
          ON CONFLICT(node_id) DO NOTHING`,
       )
-      .bind(nodeId, now, now);
+      .bind(nodeId, now, now, contextJson);
   }
 
   private suppressedNotificationStatement(
@@ -557,6 +568,7 @@ export class Repo {
     call: { latencyMs: number | null; inputTokens: number | null; outputTokens: number | null },
     queueNotification: boolean,
     suppressedReason?: string | null,
+    contextJson: string | null = null,
   ): Promise<void> {
     const statements = [
       this.classifierCallStatement(
@@ -570,15 +582,109 @@ export class Repo {
       ),
       this.classificationStatement(nodeId, result, now),
     ];
-    if (queueNotification) statements.push(this.enqueueNotificationStatement(nodeId, now));
+    if (queueNotification)
+      statements.push(this.enqueueNotificationStatement(nodeId, now, contextJson));
     else if (suppressedReason)
       statements.push(this.suppressedNotificationStatement(nodeId, now, suppressedReason));
     await this.db.batch(statements);
   }
 
   // ---------------------------------------------------------- notifications
-  async enqueueNotification(nodeId: number, now: number): Promise<void> {
-    await this.enqueueNotificationStatement(nodeId, now).run();
+  async enqueueNotification(
+    nodeId: number,
+    now: number,
+    contextJson: string | null = null,
+  ): Promise<void> {
+    await this.enqueueNotificationStatement(nodeId, now, contextJson).run();
+  }
+
+  async scheduleMaybeRecheck(nodeId: number, now: number, recheckAt: number): Promise<void> {
+    await this.db
+      .prepare(
+        `INSERT INTO maybe_rechecks (node_id, created_at, recheck_at, status)
+         VALUES (?, ?, ?, 'pending') ON CONFLICT(node_id) DO NOTHING`,
+      )
+      .bind(nodeId, now, recheckAt)
+      .run();
+  }
+
+  async dueMaybeRechecks(
+    now: number,
+    limit: number,
+  ): Promise<
+    Array<{
+      nodeId: number;
+      title: string;
+      permalink: string;
+      merchant: string;
+      postedTs: number | null;
+      expired: boolean;
+      votesUp: number;
+      votesDown: number;
+      commentCount: number;
+      expiresAt: number | null;
+      fetchedAt: number | null;
+    }>
+  > {
+    const res = await this.db
+      .prepare(
+        `SELECT r.node_id AS node_id, d.title AS title, d.permalink AS permalink, d.merchant AS merchant,
+                d.posted_ts AS posted_ts, COALESCE(d.expired, 0) AS expired,
+                m.votes_up AS votes_up, m.votes_down AS votes_down, m.comment_count AS comment_count,
+                m.expires_at AS expires_at, m.fetched_at AS fetched_at
+         FROM maybe_rechecks r
+         JOIN deals d ON d.node_id = r.node_id
+         LEFT JOIN deal_meta m ON m.node_id = r.node_id
+         WHERE r.status = 'pending' AND r.recheck_at <= ?
+         ORDER BY r.recheck_at ASC, r.node_id ASC LIMIT ?`,
+      )
+      .bind(now, limit)
+      .all<{
+        node_id: number;
+        title: string;
+        permalink: string;
+        merchant: string;
+        posted_ts: number | null;
+        expired: number;
+        votes_up: number | null;
+        votes_down: number | null;
+        comment_count: number | null;
+        expires_at: number | null;
+        fetched_at: number | null;
+      }>();
+    return rowsOf(res).map((row) => ({
+      nodeId: Number(row.node_id),
+      title: row.title ?? "",
+      permalink: row.permalink ?? "",
+      merchant: row.merchant ?? "",
+      postedTs: row.posted_ts ?? null,
+      expired: Number(row.expired) === 1,
+      votesUp: Number(row.votes_up ?? 0),
+      votesDown: Number(row.votes_down ?? 0),
+      commentCount: Number(row.comment_count ?? 0),
+      expiresAt: row.expires_at ?? null,
+      fetchedAt: row.fetched_at ?? null,
+    }));
+  }
+
+  async markMaybeRecheck(nodeId: number, status: string): Promise<void> {
+    await this.db
+      .prepare("UPDATE maybe_rechecks SET status = ? WHERE node_id = ?")
+      .bind(status, nodeId)
+      .run();
+  }
+
+  async promoteClassificationToAlert(nodeId: number): Promise<void> {
+    await this.db
+      .prepare(
+        `UPDATE classifications
+         SET verdict = 'alert',
+             verdict_confidence = CASE WHEN verdict_confidence < 0.7 THEN 0.7 ELSE verdict_confidence END,
+             raw = json_set(CASE WHEN json_valid(raw) THEN raw ELSE '{}' END, '$.promoted_by_community', 1)
+         WHERE node_id = ?`,
+      )
+      .bind(nodeId)
+      .run();
   }
 
   /**
@@ -611,7 +717,7 @@ export class Repo {
   async dueNotificationsWithContext(now: number, limit: number): Promise<DueNotification[]> {
     const res = await this.db
       .prepare(
-        `SELECT n.node_id AS node_id, n.attempts AS attempts,
+        `SELECT n.node_id AS node_id, n.attempts AS attempts, n.alert_context AS alert_context,
                 COALESCE(d.expired, 0) AS expired, m.expires_at AS expires_at,
                 d.title AS title, d.permalink AS permalink, d.merchant AS merchant, d.posted_ts AS posted_ts,
                 c.verdict AS verdict, c.verdict_confidence AS verdict_confidence,
@@ -628,6 +734,7 @@ export class Repo {
       .all<{
         node_id: number;
         attempts: number;
+        alert_context: string | null;
         expired: number;
         expires_at: number | null;
         title: string | null;
@@ -640,6 +747,20 @@ export class Repo {
         match_score: number | null;
       }>();
     return rowsOf(res).map((row) => {
+      let extra: Partial<AlertContext> = {};
+      if (row.alert_context) {
+        try {
+          const parsed = JSON.parse(row.alert_context) as Partial<AlertContext>;
+          extra = {
+            community: parsed.community ?? null,
+            priceCents: parsed.priceCents ?? null,
+            previousBestPriceCents: parsed.previousBestPriceCents ?? null,
+            previousBestNodeId: parsed.previousBestNodeId ?? null,
+          };
+        } catch {
+          extra = {};
+        }
+      }
       const ctx: AlertContext | null =
         row.verdict && row.title !== null
           ? {
@@ -652,6 +773,7 @@ export class Repo {
               category: row.category ?? "",
               matchScore: Number(row.match_score ?? 0),
               postedTs: row.posted_ts ?? null,
+              ...extra,
             }
           : null;
       return {
@@ -806,9 +928,11 @@ export class Repo {
       .prepare(
         `SELECT c.node_id AS node_id, COALESCE(d.title, '') AS title, c.verdict AS verdict,
                 c.verdict_confidence AS verdict_confidence, c.match_score AS match_score,
-                c.category AS category, c.model AS model, c.classified_at AS classified_at, c.raw AS raw
+                c.category AS category, c.model AS model, c.classified_at AS classified_at, c.raw AS raw,
+                n.status AS notification_status, n.error AS notification_error
          FROM classifications c
          LEFT JOIN deals d ON d.node_id = c.node_id
+         LEFT JOIN notifications n ON n.node_id = c.node_id
          WHERE c.node_id = ?`,
       )
       .bind(nodeId)
@@ -822,6 +946,8 @@ export class Repo {
         model: string;
         classified_at: number;
         raw: string;
+        notification_status: string | null;
+        notification_error: string | null;
       }>();
     if (!row) return null;
     let reason = "";
@@ -841,6 +967,8 @@ export class Repo {
       model: String(row.model ?? ""),
       classifiedAt: Number(row.classified_at ?? 0),
       reason,
+      notificationStatus: row.notification_status ?? null,
+      notificationError: row.notification_error ?? null,
     };
   }
 
@@ -1012,6 +1140,14 @@ export class Repo {
       });
     }
     return out;
+  }
+
+  async deleteProductPrice(productKey: string): Promise<boolean> {
+    const res = await this.db
+      .prepare("DELETE FROM product_prices WHERE product_key = ?")
+      .bind(productKey)
+      .run();
+    return Number(res.meta?.changes ?? 0) > 0;
   }
 
   async savePriceUpdates(prices: ProductPrice[]): Promise<void> {
@@ -1249,6 +1385,21 @@ export class Repo {
       feedback_total: await scalar("SELECT COUNT(*) AS n FROM feedback"),
       mutes_total: await scalar("SELECT COUNT(*) AS n FROM mutes"),
       preferences_total: await scalar("SELECT COUNT(*) AS n FROM preferences"),
+      meta_total: await scalar("SELECT COUNT(*) AS n FROM deal_meta"),
+      meta_fresh: await scalar("SELECT COUNT(*) AS n FROM deal_meta WHERE fetched_at >= ?", [
+        now - 900,
+      ]),
+      meta_expired: await scalar(
+        "SELECT COUNT(*) AS n FROM deal_meta WHERE expired_flag = 1 OR (expires_at IS NOT NULL AND expires_at <= ?)",
+        [now],
+      ),
+      prices_total: await scalar("SELECT COUNT(*) AS n FROM product_prices"),
+      price_gated_total: await scalar(
+        "SELECT COUNT(*) AS n FROM notifications WHERE error LIKE 'not a new low%'",
+      ),
+      maybe_pending: await scalar(
+        "SELECT COUNT(*) AS n FROM maybe_rechecks WHERE status = 'pending'",
+      ),
       live_last_ts: await this.getIntKV("live_last_ts"),
     };
   }

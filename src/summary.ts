@@ -73,8 +73,14 @@ export async function maybeSendSummaries(
           sent.push("daily");
         }
         await repo.setKV(DAILY_DIGEST_KEY, local.dateKey);
+        await repo.setKV("digest_last_failure_at", "0");
       }
     } catch (err) {
+      try {
+        await repo.setKV("digest_last_failure_at", String(now));
+      } catch {
+        // ignore
+      }
       defaultLogger("warn", "daily digest failed", { error: errorMessage(err) });
     }
   }
@@ -98,8 +104,14 @@ export async function maybeSendSummaries(
           sent.push("weekly");
         }
         await repo.setKV(WEEKLY_SUMMARY_KEY, local.dateKey);
+        await repo.setKV("digest_last_failure_at", "0");
       }
     } catch (err) {
+      try {
+        await repo.setKV("digest_last_failure_at", String(now));
+      } catch {
+        // ignore
+      }
       defaultLogger("warn", "weekly summary failed", { error: errorMessage(err) });
     }
   }
