@@ -3,6 +3,7 @@ import {
   buildShopperState,
   formatCategoryNotes,
   formatMerchantNotes,
+  isLearningMode,
 } from "../src/learning";
 
 describe("learned notes", () => {
@@ -31,6 +32,39 @@ describe("learned notes", () => {
     ]);
     // A single like in four is not a positive note and not a negative note (likes > 0).
     expect(formatCategoryNotes([stats[3]])).toEqual([]);
+  });
+});
+
+describe("isLearningMode", () => {
+  const emptyProfile = { about: "", want: [], avoid: [] };
+  const noSignals = {
+    extraWant: [],
+    extraAvoid: [],
+    learned: { likedExamples: [], dislikedExamples: [], notes: [] },
+    mutedCount: 0,
+  };
+
+  it("stays on until any taste signal exists", () => {
+    expect(isLearningMode(emptyProfile, noSignals)).toBe(true);
+    expect(isLearningMode({ about: "   ", want: [], avoid: [] }, noSignals)).toBe(true);
+    expect(isLearningMode(emptyProfile, { ...noSignals, extraWant: ["Monitors"] })).toBe(false);
+    expect(isLearningMode(emptyProfile, { ...noSignals, extraAvoid: ["Groceries"] })).toBe(false);
+    expect(
+      isLearningMode(emptyProfile, { ...noSignals, learned: { ...noSignals.learned, likedExamples: ["SSD"] } }),
+    ).toBe(false);
+    expect(
+      isLearningMode(emptyProfile, { ...noSignals, learned: { ...noSignals.learned, dislikedExamples: ["Ramen"] } }),
+    ).toBe(false);
+    expect(
+      isLearningMode(emptyProfile, { ...noSignals, learned: { ...noSignals.learned, notes: ["Rejected 2 deals"] } }),
+    ).toBe(false);
+    expect(isLearningMode(emptyProfile, { ...noSignals, mutedCount: 1 })).toBe(false);
+  });
+
+  it("turns off for any non-empty base profile", () => {
+    expect(isLearningMode({ about: "I like gadgets", want: [], avoid: [] }, noSignals)).toBe(false);
+    expect(isLearningMode({ about: "", want: ["Monitors"], avoid: [] }, noSignals)).toBe(false);
+    expect(isLearningMode({ about: "", want: [], avoid: ["Groceries"] }, noSignals)).toBe(false);
   });
 });
 

@@ -3,7 +3,7 @@ import type { AiRunner } from "./classifier";
 import { classifyDeal, shouldPush } from "./classifier";
 import { loadConfig, type AppConfig } from "./config";
 import { fetchLive, FeedError } from "./ozbargain";
-import { buildShopperState } from "./learning";
+import { buildShopperState, isLearningMode } from "./learning";
 import { Repo } from "./repo";
 import { TelegramClient } from "./telegram";
 import type { ClassificationResult, CycleSummary, Env } from "./types";
@@ -160,6 +160,12 @@ async function classifyPending(
     extraAvoid: inputs.avoid,
     learned: inputs.learned,
   });
+  const learningMode = isLearningMode(config.profile, {
+    extraWant: inputs.want,
+    extraAvoid: inputs.avoid,
+    learned: inputs.learned,
+    mutedCount: inputs.mutedKeys.size,
+  });
   const ai = resolveAi(env, deps);
   let consecutiveErrors = 0;
 
@@ -187,6 +193,7 @@ async function classifyPending(
         shopperState,
         deal: { title: row.title, merchant, postedTs },
         now,
+        learningMode,
       });
     } catch (err) {
       const message = errorMessage(err);
@@ -222,6 +229,7 @@ async function classifyPending(
       category: result.category,
       match: result.matchScore,
       push,
+      learning_mode: learningMode,
       latency_ms: result.latencyMs,
       title: row.title.slice(0, 120),
     });
@@ -251,17 +259,29 @@ async function flushNotifications(
     return;
   }
 
+  // Learning mode is detected from base profile + stored signals. While on, only
+  // a small daily trickle of starter deals is sent so there is something to rate.
+  const learningMode =
+    !config.profile.about.trim() &&
+    config.profile.want.length === 0 &&
+    config.profile.avoid.length === 0 &&
+    !(await repo.hasShopperSignals());
+  const pushCap = learningMode
+    ? Math.min(config.maxPushesPerDay, config.coldStartMaxPushesPerDay)
+    : config.maxPushesPerDay;
+
   let sentLast24h = await repo.countSentSince(now - 86400);
   for (const note of pending) {
     const nodeId = note.nodeId;
     const attemptsSoFar = note.attempts;
 
-    if (sentLast24h >= config.maxPushesPerDay) {
+    if (sentLast24h >= pushCap) {
       await repo.markNotificationSuppressed(nodeId, "daily push cap reached");
       summary.notifications_suppressed += 1;
       log("warn", "notification suppressed: daily cap reached", {
         node_id: nodeId,
-        cap: config.maxPushesPerDay,
+        cap: pushCap,
+        learning_mode: learningMode,
       });
       continue;
     }
@@ -280,11 +300,15 @@ async function flushNotifications(
     }
 
     try {
-      const messageId = await telegram.sendAlert(ctx, config.telegramChatId);
+      const messageId = await telegram.sendAlert(ctx, config.telegramChatId, { learningMode });
       await repo.markNotificationSent(nodeId, now, messageId || null);
       sentLast24h += 1;
       summary.notifications_sent += 1;
-      log("info", "alert pushed", { node_id: nodeId, title: ctx.title.slice(0, 120) });
+      log("info", "alert pushed", {
+        node_id: nodeId,
+        title: ctx.title.slice(0, 120),
+        learning_mode: learningMode,
+      });
     } catch (err) {
       const attempts = attemptsSoFar + 1;
       const message = errorMessage(err);

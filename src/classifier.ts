@@ -65,7 +65,16 @@ export interface DealPromptInput {
   now?: number;
 }
 
-export function buildClassifierMessages(shopperState: string, deal: DealPromptInput): ChatMessage[] {
+export interface PromptOptions {
+  /** No profile/preferences/feedback yet: judge broad appeal and teach via feedback. */
+  learningMode?: boolean;
+}
+
+export function buildClassifierMessages(
+  shopperState: string,
+  deal: DealPromptInput,
+  options: PromptOptions = {},
+): ChatMessage[] {
   const title = truncate(deal.title.replace(/\s+/g, " ").trim(), 400);
   const state = truncate(shopperState.trim(), MAX_SHOPPER_STATE_CHARS);
   const lines: string[] = ["SHOPPER PROFILE", state || "(no profile provided)", "", "DEAL TO EVALUATE", `Title: ${title}`];
@@ -77,15 +86,28 @@ export function buildClassifierMessages(shopperState: string, deal: DealPromptIn
   }
 
   const categories = CATEGORIES.map((c) => `${c.name} (${c.description})`).join("; ");
-  const instructions = [
-    "Decide:",
-    '- verdict: "alert" only when the deal clearly fits what the shopper wants AND looks like a genuinely good deal worth acting on quickly. "maybe" when it is plausible or decent value but not a clear alert. "ignore" when it is something they avoid, a non-deal, a gift-card/finance/insurance/credit-card promotion, a competition, an ad, groceries, or otherwise irrelevant. Judge mainly from the product, price, store and title; feedback history is evidence of taste, and current profile wants/avoids take priority.',
-    "- confidence: 0 to 1, how confident you are in that verdict.",
-    "- match: 0 to 4, how well the deal matches what the shopper wants, ignoring how good the price is (0 = no fit, 1 = weak, 2 = partial, 3 = good, 4 = excellent).",
-    `- category: one of ${categories}.`,
-    "",
-    'Return only a single JSON object: {"verdict":"alert"|"maybe"|"ignore","confidence":0.0,"match":0,"category":"electronics"}',
-  ];
+  const antiSpam =
+    "a non-deal, a gift-card/finance/insurance/credit-card promotion, a competition, an ad, or otherwise irrelevant";
+  const instructions = options.learningMode
+    ? [
+        "Learning mode: there is no shopper profile or feedback yet, so judge broad appeal.",
+        "Decide:",
+        `- verdict: "alert" only for a genuinely standout, broadly appealing bargain that most Australian shoppers would consider worth acting on quickly (a clear, meaningful discount on a useful product many people would want); "maybe" for decent value that is not standout; "ignore" when it is ${antiSpam}.`,
+        "- confidence: 0 to 1, how confident you are in that verdict.",
+        "- match: 0 to 4, how broadly appealing and notable the product is for a general Australian bargain hunter, ignoring how good the price is (0 = niche or unwanted, 1 = weak, 2 = partial, 3 = good, 4 = very broadly appealing).",
+        `- category: one of ${categories}.`,
+        "",
+        'Return only a single JSON object: {"verdict":"alert"|"maybe"|"ignore","confidence":0.0,"match":0,"category":"electronics"}',
+      ]
+    : [
+        "Decide:",
+        `- verdict: "alert" only when the deal clearly fits what the shopper wants AND looks like a genuinely good deal worth acting on quickly. "maybe" when it is plausible or decent value but not a clear alert. "ignore" when it is something they avoid, ${antiSpam}. Judge mainly from the product, price, store and title; feedback history is evidence of taste, and current profile wants/avoids take priority.`,
+        "- confidence: 0 to 1, how confident you are in that verdict.",
+        "- match: 0 to 4, how well the deal matches what the shopper wants, ignoring how good the price is (0 = no fit, 1 = weak, 2 = partial, 3 = good, 4 = excellent).",
+        `- category: one of ${categories}.`,
+        "",
+        'Return only a single JSON object: {"verdict":"alert"|"maybe"|"ignore","confidence":0.0,"match":0,"category":"electronics"}',
+      ];
   lines.push("", ...instructions);
 
   return [
@@ -225,10 +247,15 @@ export interface ClassifyOptions {
   shopperState: string;
   deal: DealPromptInput;
   now: number;
+  learningMode?: boolean;
 }
 
 export async function classifyDeal(opts: ClassifyOptions): Promise<ClassificationResult> {
-  const messages = buildClassifierMessages(opts.shopperState, { ...opts.deal, now: opts.now });
+  const messages = buildClassifierMessages(
+    opts.shopperState,
+    { ...opts.deal, now: opts.now },
+    { learningMode: opts.learningMode },
+  );
   const started = Date.now();
   const baseInputs: Record<string, unknown> = {
     messages,

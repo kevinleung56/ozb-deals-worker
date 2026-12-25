@@ -6,27 +6,9 @@ export const DEFAULT_LIVE_URL =
 
 export const DEFAULT_CLASSIFIER_MODEL = "@cf/mistralai/mistral-small-3.1-24b-instruct";
 
-export const DEFAULT_PROFILE: Profile = {
-  about:
-    "I am in Australia and I like genuine bargains on tech, gadgets, home tech, tools and things I will actually use. I care about real discounts and good value, not marketing.",
-  want: [
-    "Computers, monitors, components, storage, networking and accessories",
-    "Phones, tablets, smart watches, audio, headphones, speakers and TVs",
-    "Cameras, lenses, drones and photography gear",
-    "Smart home, home automation, home improvement and kitchen appliances",
-    "Coffee gear and kitchen gadgets",
-    "Power tools, hand tools, 3D printing, electronics and maker gear",
-    "PC and console gaming deals and PC/console free games (not mobile app freebies)",
-  ],
-  avoid: [
-    "Groceries, food and drinks (unless a very notable household staple deal)",
-    "Fashion, clothing, shoes, bags and jewellery",
-    "Beauty, health supplements and fitness memberships",
-    "Credit cards, insurance, banking, investments and gift-card-only promos",
-    "Competitions, ads, surveys, spend-to-get promotions and referral spam",
-    "Mobile app freebies and generic app-store rewards",
-  ],
-};
+// No baked-in taste: the profile starts blank and is learned from 👍/👎 taps,
+// /want, /avoid and mutes. Optional PROFILE_* env vars can seed a base profile.
+export const DEFAULT_PROFILE: Profile = { about: "", want: [], avoid: [] };
 
 export interface AppConfig {
   liveUrl: string;
@@ -35,6 +17,7 @@ export interface AppConfig {
   aiTimeoutMs: number;
   alertMinConfidence: number;
   maxPushesPerDay: number;
+  coldStartMaxPushesPerDay: number;
   maxAlertAgeSeconds: number;
   initialLookbackSeconds: number;
   maxClassifyPerCycle: number;
@@ -76,6 +59,9 @@ export function loadConfig(env: Env): AppConfig {
     aiTimeoutMs: 25_000,
     alertMinConfidence: clamp(num(env.ALERT_MIN_CONFIDENCE, 0.6), 0, 1),
     maxPushesPerDay: Math.max(1, Math.floor(num(env.MAX_PUSHES_PER_DAY, 15))),
+    // Learning mode (no profile/prefs/feedback yet) only trickles starter deals
+    // so the shopper gets a few alerts to rate without being flooded.
+    coldStartMaxPushesPerDay: clamp(Math.floor(num(env.COLD_START_MAX_PUSHES_PER_DAY, 3)), 1, 25),
     maxAlertAgeSeconds: Math.max(0, Math.floor(num(env.MAX_ALERT_AGE_SECONDS, 7200))),
     initialLookbackSeconds: Math.max(60, Math.floor(num(env.INITIAL_LOOKBACK_SECONDS, 180))),
     // Workers Free allows 50 subrequests per invocation and D1 queries count as

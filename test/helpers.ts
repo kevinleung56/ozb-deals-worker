@@ -4,7 +4,7 @@ import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { fileURLToPath } from "node:url";
 import { loadConfig, type AppConfig } from "../src/config";
-import type { AlertContext, Env, FeedbackSignal, TelegramUpdate } from "../src/types";
+import type { AlertContext, Env, FeedbackSignal, Profile, TelegramUpdate } from "../src/types";
 
 const MIGRATIONS_DIR = fileURLToPath(new URL("../migrations/", import.meta.url));
 const SCHEMA = readdirSync(MIGRATIONS_DIR)
@@ -129,6 +129,15 @@ export class MemoryD1 {
   }
 }
 
+export const EMPTY_PROFILE: Profile = { about: "", want: [], avoid: [] };
+
+/** Non-empty profile so pipeline tests exercise personalized-mode behaviour. */
+export const TEST_PROFILE: Profile = {
+  about: "I like tech bargains.",
+  want: ["Computers", "Monitors", "SSDs"],
+  avoid: ["Groceries"],
+};
+
 export function makeConfig(overrides: Partial<AppConfig> = {}): AppConfig {
   const base = loadConfig({} as Env);
   return {
@@ -137,6 +146,7 @@ export function makeConfig(overrides: Partial<AppConfig> = {}): AppConfig {
     telegramChatId: "12345",
     telegramWebhookSecret: "webhook-secret",
     adminKey: "admin-key",
+    profile: TEST_PROFILE,
     ...overrides,
   };
 }
@@ -144,6 +154,7 @@ export function makeConfig(overrides: Partial<AppConfig> = {}): AppConfig {
 export interface SentAlert {
   ctx: AlertContext;
   chatId: string;
+  learningMode: boolean;
 }
 
 /** Records Telegram API interactions instead of calling the network. */
@@ -156,10 +167,10 @@ export class FakeTelegram {
   sendAttempts = 0;
   nextMessageId = 500;
 
-  async sendAlert(ctx: AlertContext, chatId: string): Promise<number> {
+  async sendAlert(ctx: AlertContext, chatId: string, opts: { learningMode?: boolean } = {}): Promise<number> {
     this.sendAttempts += 1;
     if (this.failSendAlert) throw this.failSendAlert;
-    this.sentAlerts.push({ ctx, chatId });
+    this.sentAlerts.push({ ctx, chatId, learningMode: opts.learningMode === true });
     return this.nextMessageId++;
   }
 

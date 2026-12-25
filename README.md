@@ -25,7 +25,7 @@ Telegram webhook ──► Worker ──► D1 (feedback/mutes/prefs) + editMess
 | --- | --- | --- |
 | Workers requests | 100,000/day | ~1,440 cron + a few webhook/admin calls |
 | Workers CPU | 10 ms/invocation | I/O-bound; parsing is tiny |
-| Workers subrequests | 50/invocation (D1 queries count too) | ≤ ~39 on a worst-case cycle (see below) |
+| Workers subrequests | 50/invocation (D1 queries count too) | ≤ ~40 on a worst-case cycle (see below) |
 | Workers AI | 10,000 neurons/day (resets 00:00 UTC) | ~25 neurons/deal with `mistral-small-3.1-24b-instruct` (≈400 deals/day); real feed volume is ~75/day |
 | D1 | 500 MB, 100k writes/day | Tiny tables, ≤ ~20 rows/min |
 | Durable Objects | 100,000 requests/day, 13,000 GB-s/day, 100k rows written/day (SQLite-backed, free) | 20 s alarm = 4,320 alarms/day + a few admin calls; each cycle runs ~1–3 s (~600–1,700 GB-s/day) |
@@ -39,8 +39,9 @@ are retried on the next cycle; the feed keeps advancing and nothing breaks. Swap
 **Subrequest budget:** Workers Free allows 50 subrequests per invocation (D1 queries, `fetch`, Workers AI and
 Telegram calls each count). The pipeline batches D1 writes (`deals` upserts, learning reads, per-deal outcome writes)
 and joins notification context into one query, so a worst-case cycle with defaults costs about
-`11 + 2 × classified + 2 × notified` ≈ 39 subrequests (6 classified, 8 pushed). Raising both limits together can push a
-cycle over 50; the unit tests assert the default ceiling stays under budget.
+`11 + 2 × classified + 2 × notified` ≈ 39 subrequests (6 classified, 8 pushed), plus at most one signal check when
+flushing while no base profile is set. Raising both limits together can push a cycle over 50; the unit tests assert
+the default ceiling stays under budget.
 
 **Latency:** the Durable Object alarm polls every `POLL_INTERVAL_SECONDS` (default 20 s, min 10, max 60), so a new
 deal is typically classified and pushed within ~20–25 s of appearing. A cycle that starts late or overlaps is skipped by
@@ -135,6 +136,12 @@ Tapping a button records the feedback, toasts a confirmation, removes the keyboa
 `👍 Recorded: more deals like this`. Only the owner chat (both `from.id` and `chat.id` equal `TELEGRAM_CHAT_ID`) can use
 buttons or commands; other updates are acknowledged with 200 and ignored.
 
+**Learning mode:** the taste profile starts completely blank. Until the first signal exists (any 👍/👎/🔕 tap, or a
+`/want`, `/avoid`, `/mute` command), the classifier is told there is no profile yet and judges broad,
+standout bargains instead; starter alerts are capped at `COLD_START_MAX_PUSHES_PER_DAY` (default 3) per rolling 24 h
+and include the line `Learning mode — tap 👍 or 👎 to teach me.` The first signal switches it to normal personalized
+mode using feedback and preferences.
+
 ### Commands
 
 | Command | Effect |
@@ -152,15 +159,22 @@ buttons or commands; other updates are acknowledged with 200 and ignored.
 
 ### Habit learning
 
+There is no baked-in taste profile: the base `PROFILE_*` vars are blank by default (the placeholder profile is gone),
+and `learning.ts` switches to **learning mode** whenever the base profile, added preferences, feedback and mutes are all
+empty. The neutral prompt keeps only anti-spam rules (non-deals, gift-card/finance/insurance/credit-card promotions,
+competitions, ads) instead of guessing categories like groceries. A single signal — 👍/👎/🔕, `/want`, `/avoid` or
+`/mute` — ends learning mode for good.
+
 Feedback is stored in D1 (`feedback`, `mutes`, `preferences`) and injected into every classification prompt:
 
-- **Last 5 liked** and **last 5 rejected** deal titles (e.g. to learn "4K monitors yes, groceries no").
+- **Liked** and **rejected** deal titles (up to 4 each, most recent first).
 - **Learned notes** from the last 30 days: stores you repeatedly rejected (≥2 rejections, 0 likes) and categories with a
   strong negative or positive pattern.
-- **Added wants/avoids** merged with the base profile from `wrangler.toml`.
+- **Added wants/avoids** merged with the (optional) base profile from `wrangler.toml`.
 - **Mute filter:** muted stores are skipped entirely (`verdict=ignore`, model `mute_filter`) — no AI call spent.
 
-Muting a store also skips classification for that store, so new deals from it never reach the AI.
+Muting a store also skips classification for that store, so new deals from it never reach the AI. To re-seed a base
+profile later (e.g. after tuning), set `PROFILE_ABOUT`, `PROFILE_WANT`, `PROFILE_AVOID` in `wrangler.toml` and redeploy.
 
 ---
 
@@ -172,7 +186,8 @@ Edit `[vars]` in `wrangler.toml` (re-deploy with `npx wrangler deploy` after cha
 | --- | --- | --- |
 | `CLASSIFIER_MODEL` | `@cf/mistralai/mistral-small-3.1-24b-instruct` | Any Workers AI chat model; falls back to retry without `response_format` if the model rejects JSON schema. `GET /admin/smoke?model=...&title=...` tests a model/title without writing to D1 |
 | `ALERT_MIN_CONFIDENCE` | `0.6` | Push only `verdict=alert` at or above this confidence |
-| `MAX_PUSHES_PER_DAY` | `15` | Rolling 24 h cap on Telegram pushes |
+| `MAX_PUSHES_PER_DAY` | `15` | Rolling 24 h cap on Telegram pushes (normal personalized mode) |
+| `COLD_START_MAX_PUSHES_PER_DAY` | `3` | Rolling 24 h starter-push cap while learning mode has no signals yet (min 1, max 25) |
 | `MAX_ALERT_AGE_SECONDS` | `7200` | Deals older than this are marked `stale` and never alerted |
 | `INITIAL_LOOKBACK_SECONDS` | `180` | First-run lookback before a `live_last_ts` cursor exists |
 | `MAX_CLASSIFY_PER_CYCLE` | `6` | Per-minute classification spend guard (min 1, max 20) |
@@ -180,7 +195,7 @@ Edit `[vars]` in `wrangler.toml` (re-deploy with `npx wrangler deploy` after cha
 | `MAX_PUSH_ATTEMPTS` | `3` | Failed Telegram sends retry with 60 s → 120 s → … backoff |
 | `POLL_INTERVAL_SECONDS` | `20` | Durable Object alarm cadence (min 10, max 60); each alarm runs a full cycle |
 | `LIVE_URL` | OzBargain `/api/live` | The code appends/overwrites `last=<unix_ts>` |
-| `PROFILE_ABOUT`, `PROFILE_WANT`, `PROFILE_AVOID` | tech bargain shopper profile | Base profile; `WANT`/`AVOID` are `;` or newline separated |
+| `PROFILE_ABOUT`, `PROFILE_WANT`, `PROFILE_AVOID` | unset (blank) | Optional base profile seed; `WANT`/`AVOID` are `;` or newline separated. Leave unset to learn only from Telegram signals |
 | `DRY_RUN` | unset | `true` = classify and count alerts but never send/queue pushes (set as a secret or var) |
 
 Secrets (`wrangler secret put ...`): `TELEGRAM_BOT_TOKEN`, `TELEGRAM_CHAT_ID`, `TELEGRAM_WEBHOOK_SECRET`, `ADMIN_KEY`.
@@ -200,12 +215,15 @@ cycle:
    `action=Post` records into `deals` in one D1 batch. Existing rows are left untouched.
 3. For up to `MAX_CLASSIFY_PER_CYCLE` unclassified deals: skips stale deals (`age_filter`) and muted stores
    (`mute_filter`); otherwise calls the LLM and saves the verdict, call log and (for alerts at ≥ threshold) the queue
-   entry in one D1 batch. If a deal fails classification it stays unclassified but moves behind fresh deals for the next
-   cycle (`classifier_calls` failure count orders the queue), so one bad title cannot block other deals. After 2
-   consecutive AI failures the cycle stops classifying early (likely outage/quota), and retries next cycle.
+   entry in one D1 batch. When no base profile, preferences, feedback or mutes exist yet, the prompt runs in learning
+   mode (neutral broad-appeal prompt); the first signal switches to the personalized prompt. If a deal fails
+   classification it stays unclassified but moves behind fresh deals for the next cycle (`classifier_calls` failure
+   count orders the queue), so one bad title cannot block other deals. After 2 consecutive AI failures the cycle stops
+   classifying early (likely outage/quota), and retries next cycle.
 4. Flushes due `notifications` using one joined query for context: enforces the rolling-24 h push cap (over-cap alerts
    are marked `suppressed`), re-checks deal expiry, sends via Telegram, retries failures with backoff, and marks
-   permanently failed after `MAX_PUSH_ATTEMPTS`.
+   permanently failed after `MAX_PUSH_ATTEMPTS`. While learning mode is on, the effective cap is
+   `min(MAX_PUSHES_PER_DAY, COLD_START_MAX_PUSHES_PER_DAY)` and the alert carries the learning-mode hint.
 5. Releases the lock.
 
 Every cycle logs one JSON summary (visible with `npx wrangler tail`) such as
@@ -223,7 +241,7 @@ re-arms the next alarm so the chain cannot die. `/admin/poller` returns the poll
 cp .dev.vars.example .dev.vars      # fill in test values
 npm run db:migrate:local            # applies migrations to .wrangler/state
 npm run dev                         # http://localhost:8787
-npm test                            # 83 unit/integration tests (vitest + in-memory D1 shim)
+npm test                            # 90 unit/integration tests (vitest + in-memory D1 shim)
 npm run typecheck
 ```
 
@@ -271,7 +289,7 @@ src/poller.ts              DealPoller Durable Object: alarm every POLL_INTERVAL_
 src/pipeline.ts            runCycle: lock → poll → classify → flush notifications
 src/ozbargain.ts           Live feed fetch + parsing
 src/classifier.ts          Prompt, JSON schema, Workers AI call, parsing, shouldPush
-src/learning.ts            Learned notes + prompt shopper state
+src/learning.ts            Learned notes, learning-mode detection + prompt shopper state
 src/repo.ts                D1 data access
 src/telegram.ts            Alert HTML/keyboard, callback parsing, Bot API client
 src/bot.ts                 Webhook update handling: owner check, feedback buttons, commands

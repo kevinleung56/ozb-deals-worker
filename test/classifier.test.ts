@@ -9,7 +9,7 @@ import {
   type AiRunner,
 } from "../src/classifier";
 import type { Env } from "../src/types";
-import { DEFAULT_PROFILE, loadConfig } from "../src/config";
+import { loadConfig } from "../src/config";
 
 const SHOOTER_STATE = [
   "About: I like tech bargains.",
@@ -47,6 +47,29 @@ describe("classifier prompt", () => {
     expect(user).not.toContain("x".repeat(4001));
     expect(user).not.toContain("Posted:");
     expect(user.split("Title: ")[1].split("\n")[0].length).toBeLessThanOrEqual(400);
+  });
+
+  it("uses neutral instructions without baking in taste assumptions", () => {
+    const msgs = buildClassifierMessages("", { title: "Arnott's Biscuits $1.70 @ Woolworths" });
+    const user = msgs[1].content;
+    expect(user).not.toContain("ad, groceries");
+    expect(user).not.toContain("Avoids:");
+    expect(user).not.toContain("Learning mode");
+    expect(user).toContain("gift-card/finance/insurance/credit-card promotion");
+  });
+
+  it("switches to learning-mode instructions when there is no profile yet", () => {
+    const msgs = buildClassifierMessages(
+      "",
+      { title: "Samsung 990 Pro 2TB SSD $149 @ Amazon AU", merchant: "Amazon AU" },
+      { learningMode: true },
+    );
+    const user = msgs[1].content;
+    expect(user).toContain("(no profile provided)");
+    expect(user).toContain("Learning mode");
+    expect(user).toContain("broadly appealing");
+    expect(user).not.toContain("ad, groceries");
+    expect(user).not.toContain("Wants:");
   });
 
   it("exposes a JSON schema matching the required fields", () => {
@@ -230,7 +253,8 @@ describe("config defaults", () => {
     expect(config.maxPushesPerDay).toBe(15);
     expect(config.maxClassifyPerCycle).toBe(6);
     expect(config.maxNotifyPerCycle).toBe(8);
-    expect(config.profile.want).toEqual(DEFAULT_PROFILE.want);
+    expect(config.coldStartMaxPushesPerDay).toBe(3);
+    expect(config.profile).toEqual({ about: "", want: [], avoid: [] });
     expect(config.dryRun).toBe(false);
   });
 
@@ -240,6 +264,7 @@ describe("config defaults", () => {
       ALERT_MIN_CONFIDENCE: "2",
       MAX_CLASSIFY_PER_CYCLE: "999",
       MAX_PUSHES_PER_DAY: "0",
+      COLD_START_MAX_PUSHES_PER_DAY: "0",
       PROFILE_WANT: "Monitors; Cameras\nCoffee gear",
       PROFILE_AVOID: "",
       DRY_RUN: "true",
@@ -248,6 +273,8 @@ describe("config defaults", () => {
     expect(config.alertMinConfidence).toBe(1);
     expect(config.maxClassifyPerCycle).toBe(20);
     expect(config.maxPushesPerDay).toBe(1);
+    expect(config.coldStartMaxPushesPerDay).toBe(1);
+    expect(config.profile.about).toBe("");
     expect(config.profile.want).toEqual(["Monitors", "Cameras", "Coffee gear"]);
     expect(config.profile.avoid).toEqual([]);
     expect(config.dryRun).toBe(true);

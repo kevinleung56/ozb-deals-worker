@@ -4,7 +4,7 @@ import { runCycle, type PipelineDeps } from "../src/pipeline";
 import { Repo } from "../src/repo";
 import type { TelegramClient } from "../src/telegram";
 import type { Env, LiveRecord } from "../src/types";
-import { FakeTelegram, makeConfig, MemoryD1 } from "./helpers";
+import { EMPTY_PROFILE, FakeTelegram, makeConfig, MemoryD1 } from "./helpers";
 
 function rawDeal(nodeId: number, title: string, ts: number, extra: Record<string, unknown> = {}) {
   return { action: "Post", type: "Deal", link: `/node/${nodeId}`, title, timestamp: ts, ...extra };
@@ -248,6 +248,64 @@ describe("runCycle", () => {
       { node_id: 301, status: "sent", error: null },
       { node_id: 302, status: "suppressed", error: "daily push cap reached" },
     ]);
+  });
+
+  it("starts in learning mode, caps starter pushes, then personalizes after feedback", async () => {
+    const { repo, env } = setup();
+    const now = 1_800_000_000;
+    const titles = [1, 2, 3, 4].map((n) => `Samsung 990 Pro SSD 2TB #${n} $149 @ Amazon AU`);
+    const records = titles.map((title, i) => rawDeal(9101 + i, title, now - 60 + i));
+    const { impl } = feedFetch({ timestamp: now - 10, records });
+    const { ai, prompts } = keywordAi();
+    const telegram = new FakeTelegram();
+    const config = makeConfig({ profile: EMPTY_PROFILE, coldStartMaxPushesPerDay: 2 });
+
+    const s1 = await runCycle(env, now, depsWith(impl, ai, telegram, config));
+    expect(s1).toMatchObject({
+      new_deals: 4,
+      classified: 4,
+      alerts_queued: 4,
+      notifications_sent: 2,
+      notifications_suppressed: 2,
+    });
+    expect(prompts[0]).toContain("Learning mode");
+    expect(prompts[0]).toContain("(no profile provided)");
+    expect(prompts[0]).not.toContain("Wants:");
+    expect(telegram.sentAlerts).toHaveLength(2);
+    expect(telegram.sentAlerts.every((s) => s.learningMode)).toBe(true);
+
+    // One 👍 tap is enough to leave learning mode for good.
+    await repo.upsertFeedback(9101, "like", now + 10);
+    const feed2 = feedFetch({
+      timestamp: now + 70,
+      records: [rawDeal(9105, "Samsung 990 Pro SSD 2TB #5 $149 @ Amazon AU", now + 40)],
+    });
+    const s2 = await runCycle(env, now + 60, depsWith(feed2.impl, ai, telegram, config));
+    expect(s2).toMatchObject({ new_deals: 1, classified: 1, alerts_queued: 1, notifications_sent: 1 });
+    const latestPrompt = prompts[prompts.length - 1];
+    expect(latestPrompt).not.toContain("Learning mode");
+    expect(latestPrompt).toContain("Liked deals");
+    expect(latestPrompt).toContain("Samsung 990 Pro SSD 2TB #1");
+    expect(telegram.sentAlerts).toHaveLength(3);
+    expect(telegram.sentAlerts[2].learningMode).toBe(false);
+  });
+
+  it("treats an added /want preference as a taste signal", async () => {
+    const { repo, env } = setup();
+    const now = 1_800_000_000;
+    await repo.addPreference("want", "Espresso machines", now - 100);
+    const { impl } = feedFetch({
+      timestamp: now - 10,
+      records: [rawDeal(9201, "Samsung 990 Pro SSD 2TB $149 @ Amazon AU", now - 30)],
+    });
+    const { ai, prompts } = keywordAi();
+    const telegram = new FakeTelegram();
+    const config = makeConfig({ profile: EMPTY_PROFILE });
+
+    await runCycle(env, now, depsWith(impl, ai, telegram, config));
+    expect(prompts[0]).not.toContain("Learning mode");
+    expect(prompts[0]).toContain("Wants: Espresso machines");
+    expect(telegram.sentAlerts[0]?.learningMode).toBe(false);
   });
 
   it("retries failed pushes with exponential backoff and succeeds later", async () => {

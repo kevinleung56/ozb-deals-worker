@@ -54,6 +54,30 @@ function cleanList(values: string[] | undefined, itemMax = 160): string[] {
   return out;
 }
 
+/** True while the shopper has no profile, preferences, feedback, notes or mutes yet. */
+export function isLearningMode(
+  profile: Profile,
+  signals: {
+    extraWant?: string[];
+    extraAvoid?: string[];
+    learned?: LearnedContext;
+    mutedCount?: number;
+  } = {},
+): boolean {
+  const hasBase =
+    Boolean(profile.about.trim()) || profile.want.length > 0 || profile.avoid.length > 0;
+  if (hasBase) return false;
+  const learned = signals.learned;
+  return (
+    (signals.extraWant?.length ?? 0) === 0 &&
+    (signals.extraAvoid?.length ?? 0) === 0 &&
+    (learned?.likedExamples.length ?? 0) === 0 &&
+    (learned?.dislikedExamples.length ?? 0) === 0 &&
+    (learned?.notes.length ?? 0) === 0 &&
+    (signals.mutedCount ?? 0) === 0
+  );
+}
+
 export interface ShopperStateInput {
   profile: Profile;
   extraWant?: string[];

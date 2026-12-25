@@ -101,6 +101,16 @@ export class Repo {
     await this.setKV("cycle_lock", "0");
   }
 
+  /** True once the shopper has given any explicit signal (pref, feedback or mute). */
+  async hasShopperSignals(): Promise<boolean> {
+    const row = await this.db
+      .prepare(
+        "SELECT (SELECT COUNT(*) FROM preferences) + (SELECT COUNT(*) FROM feedback) + (SELECT COUNT(*) FROM mutes) AS n",
+      )
+      .first<{ n: number }>();
+    return Number(row?.n ?? 0) > 0;
+  }
+
   // ----------------------------------------------------------------- deals
   async getDeal(nodeId: number): Promise<DealRow | null> {
     return this.db.prepare("SELECT * FROM deals WHERE node_id = ?").bind(nodeId).first<DealRow>();

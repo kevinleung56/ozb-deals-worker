@@ -38,6 +38,9 @@ CLASSIFIER_MODEL = "@cf/mistralai/mistral-small-3.1-24b-instruct"
 
 ALERT_MIN_CONFIDENCE = "0.6"
 MAX_PUSHES_PER_DAY = "15"
+# Learning mode (no profile/preferences/feedback yet) sends at most this many
+# starter alerts per rolling 24 h so there is something to rate.
+COLD_START_MAX_PUSHES_PER_DAY = "3"
 MAX_ALERT_AGE_SECONDS = "7200"
 INITIAL_LOOKBACK_SECONDS = "180"
 MAX_CLASSIFY_PER_CYCLE = "6"
@@ -46,7 +49,7 @@ MAX_PUSH_ATTEMPTS = "3"
 POLL_INTERVAL_SECONDS = "20"
 LIVE_URL = "https://www.ozbargain.com.au/api/live?disable=comments%2Cvotes%2Cwiki&types=Forum%2CComp%2CAd"
 
-# Base shopper profile. /want, /avoid, /mute and button feedback in Telegram add to this in D1.
-PROFILE_ABOUT = "I am in Australia and I like genuine bargains on tech, gadgets, home tech, tools and things I will actually use. I care about real discounts and good value, not marketing."
-PROFILE_WANT = "Computers, monitors, components, storage, networking and accessories; Phones, tablets, smart watches, audio, headphones, speakers and TVs; Cameras, lenses, drones and photography gear; Smart home, home automation, home improvement and kitchen appliances; Coffee gear and kitchen gadgets; Power tools, hand tools, 3D printing, electronics and maker gear; PC and console gaming deals and PC/console free games (not mobile app freebies)"
-PROFILE_AVOID = "Groceries, food and drinks (unless a very notable household staple deal); Fashion, clothing, shoes, bags and jewellery; Beauty, health supplements and fitness memberships; Credit cards, insurance, banking, investments and gift-card-only promos; Competitions, ads, surveys, spend-to-get promotions and referral spam; Mobile app freebies and generic app-store rewards"
+# Taste profile starts blank on purpose; it is learned from Telegram feedback
+# (👍/👎/🔕), /want, /avoid and /mute. To seed a base profile later, set
+# PROFILE_ABOUT, PROFILE_WANT / PROFILE_AVOID (semicolon separated) here.
+

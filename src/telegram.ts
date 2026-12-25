@@ -17,9 +17,17 @@ export function alertSummaryLine(ctx: AlertContext): string {
   )}% confident`;
 }
 
-export function formatAlertHtml(ctx: AlertContext): string {
+export interface AlertRenderOptions {
+  /** First alerts before any taste signal: add a hint explaining the buttons. */
+  learningMode?: boolean;
+}
+
+export function formatAlertHtml(ctx: AlertContext, opts: AlertRenderOptions = {}): string {
   const lines = [`<b>${htmlEscape(ctx.title)}</b>`, "", htmlEscape(alertSummaryLine(ctx))];
   if (ctx.category) lines.push(htmlEscape(`Category: ${ctx.category}`));
+  if (opts.learningMode) {
+    lines.push("", "<i>Learning mode — tap 👍 or 👎 to teach me.</i>");
+  }
   lines.push(`<a href="${htmlEscape(permalinkFor(ctx))}">View on OzBargain</a>`);
   return lines.join("\n");
 }
@@ -50,10 +58,14 @@ export function buildAlertKeyboard(ctx: AlertContext): { inline_keyboard: Inline
   return { inline_keyboard: rows };
 }
 
-export function buildAlertPayload(ctx: AlertContext, chatId: string): Record<string, unknown> {
+export function buildAlertPayload(
+  ctx: AlertContext,
+  chatId: string,
+  opts: AlertRenderOptions = {},
+): Record<string, unknown> {
   return {
     chat_id: chatId,
-    text: formatAlertHtml(ctx),
+    text: formatAlertHtml(ctx, opts),
     parse_mode: "HTML",
     disable_web_page_preview: true,
     reply_markup: buildAlertKeyboard(ctx),
@@ -131,8 +143,8 @@ export class TelegramClient {
     return data.result;
   }
 
-  async sendAlert(ctx: AlertContext, chatId: string): Promise<number> {
-    const result = await this.call("sendMessage", buildAlertPayload(ctx, chatId));
+  async sendAlert(ctx: AlertContext, chatId: string, opts: AlertRenderOptions = {}): Promise<number> {
+    const result = await this.call("sendMessage", buildAlertPayload(ctx, chatId, opts));
     const messageId = (result as { message_id?: unknown } | null)?.message_id;
     return typeof messageId === "number" ? messageId : 0;
   }

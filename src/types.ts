@@ -10,6 +10,7 @@ export interface Env {
   CLASSIFIER_MODEL?: string;
   ALERT_MIN_CONFIDENCE?: string;
   MAX_PUSHES_PER_DAY?: string;
+  COLD_START_MAX_PUSHES_PER_DAY?: string;
   MAX_ALERT_AGE_SECONDS?: string;
   INITIAL_LOOKBACK_SECONDS?: string;
   MAX_CLASSIFY_PER_CYCLE?: string;
