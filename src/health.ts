@@ -1,4 +1,5 @@
 /** Health checks + rate-limited admin Telegram alerts. */
+import { BOT_COMMANDS } from "./bot";
 import type { AppConfig } from "./config";
 import { defaultLogger } from "./pipeline";
 import { Repo } from "./repo";
@@ -48,6 +49,34 @@ export async function sendHealthAlerts(
   return sent;
 }
 
+/** Register the Telegram "/" command menu; throttled to once per day unless forced. */
+export async function syncTelegramCommands(
+  env: Env,
+  config: AppConfig,
+  now: number,
+  force = false,
+): Promise<boolean> {
+  if (!config.telegramBotToken) return false;
+  const repo = new Repo(env.DB);
+  try {
+    if (!force) {
+      const last = await repo.getIntKV("telegram_commands_synced_at");
+      if (last !== null && now - last < 86_400) return false;
+    }
+    const tg = new TelegramClient(config.telegramBotToken);
+    await tg.setMyCommands(BOT_COMMANDS);
+    try {
+      await repo.setKV("telegram_commands_synced_at", String(now));
+    } catch (err) {
+      defaultLogger("warn", "could not record command menu sync time", { error: errorMessage(err) });
+    }
+    return true;
+  } catch (err) {
+    defaultLogger("warn", "telegram command menu sync failed", { error: errorMessage(err) });
+    return false;
+  }
+}
+
 /**
  * Throttled check of Telegram's webhook registration. Re-registers automatically
  * when the webhook is missing or points elsewhere (e.g. after a bot token
@@ -82,6 +111,7 @@ export async function checkTelegramWebhook(
     const url = typeof info.url === "string" ? info.url : "";
     if (url !== expected) {
       await tg.setWebhook(expected, config.telegramWebhookSecret);
+      await syncTelegramCommands(env, config, now, true);
       defaultLogger("warn", "telegram webhook re-registered", {
         was: url || "(missing)",
         expected,

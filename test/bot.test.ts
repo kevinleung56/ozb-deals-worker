@@ -177,6 +177,62 @@ describe("Telegram commands", () => {
     expect(reply).toContain("Recent feedback");
     expect(reply).toContain("👍 more like this — Samsung 990 Pro 2TB SSD $149 @ Amazon AU");
     expect(reply).toContain("🔕 mute store — Dyson V15 Vacuum $899 @ Harvey Norman");
+    expect(reply).toContain("Totals: 👍 1 · 👎 0 · 🔕 1");
+  });
+
+  it("explains a classification with /why", async () => {
+    const { repo, telegram, ctxFor } = await setup();
+    await repo.upsertLiveDeal(
+      {
+        nodeId: 990411,
+        title: "SanDisk Extreme PRO microSDXC U3 512GB $99 + Delivery via PLE Computers",
+        permalink: "https://www.ozbargain.com.au/node/990411",
+        dealType: "Deal",
+        action: "Post",
+        postedTs: NOW - 60,
+        author: "",
+      },
+      NOW - 60,
+    );
+    await repo.saveClassification(
+      990411,
+      {
+        verdict: "alert",
+        confidence: 0.9,
+        matchScore: 3,
+        category: "electronics",
+        model: "test-model",
+        latencyMs: 100,
+        inputTokens: 10,
+        outputTokens: 5,
+        raw: {
+          verdict: "alert",
+          confidence: 0.9,
+          match: 3,
+          category: "electronics",
+          reason: "Excellent 512GB microSD price",
+        },
+      },
+      NOW - 50,
+    );
+
+    await handleTelegramUpdate(commandUpdate("/why 990411"), ctxFor());
+    const why = telegram.texts[0].text;
+    expect(why).toContain("#990411 — SanDisk Extreme PRO microSDXC");
+    expect(why).toContain("Verdict: alert · 90% confident · match 3.0/4 · electronics");
+    expect(why).toContain("Model: test-model");
+    expect(why).toContain("Why: Excellent 512GB microSD price");
+
+    await handleTelegramUpdate(
+      commandUpdate("/why https://www.ozbargain.com.au/node/990411"),
+      ctxFor(),
+    );
+    expect(telegram.texts[1].text).toContain("Why: Excellent 512GB microSD price");
+
+    await handleTelegramUpdate(commandUpdate("/why"), ctxFor());
+    expect(telegram.texts[2].text).toContain("Usage: /why <nodeId>");
+    await handleTelegramUpdate(commandUpdate("/why 12345"), ctxFor());
+    expect(telegram.texts[3].text).toBe("No classification found for #12345.");
   });
 
   it("clears learned data only after /clear confirm", async () => {
@@ -256,6 +312,24 @@ describe("Telegram commands", () => {
     expect(replies[3]).toBe("Not in the mute list: Kogan");
     expect(replies[4]).toContain("Usage: /mute <store name>");
     expect(replies[5]).toBe("No muted stores.");
+  });
+
+  it("supports temporary mutes with expiry", async () => {
+    const { repo, telegram, ctxFor } = await setup();
+    const now = 1_800_000_000;
+    await handleTelegramUpdate(commandUpdate("/mute PLE Computers 7d"), ctxFor(now));
+    expect(telegram.texts[0].text).toBe(
+      "Muted store: PLE Computers for 7 days (until 2027-01-22 08:00 UTC). Future deals from it will not be classified or alerted.",
+    );
+    expect(await repo.isMuted("PLE Computers", now + 3600)).toBe(true);
+    await handleTelegramUpdate(commandUpdate("/mutes"), ctxFor(now + 3600));
+    expect(telegram.texts[1].text).toBe(
+      "Muted stores:\n• PLE Computers (until 2027-01-22 08:00 UTC)",
+    );
+    expect(await repo.isMuted("PLE Computers", now + 7 * 86_400 + 1)).toBe(false);
+    expect((await repo.loadClassifierInputs(now + 7 * 86_400 + 1)).mutedKeys.size).toBe(0);
+    await handleTelegramUpdate(commandUpdate("/mutes"), ctxFor(now + 7 * 86_400 + 1));
+    expect(telegram.texts[2].text).toBe("No muted stores.");
   });
 
   it("undoes the most recent feedback and un-mutes stores muted by button", async () => {

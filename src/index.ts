@@ -1,5 +1,5 @@
 /** Worker entry point: fetch routes + scheduled cron handler. */
-import { checkTelegramWebhook, sendHealthAlerts, type HealthProblem } from "./health";
+import { checkTelegramWebhook, sendHealthAlerts, syncTelegramCommands, type HealthProblem } from "./health";
 import { handleTelegramUpdate } from "./bot";
 import { classifyDeal, type AiRunner } from "./classifier";
 import { loadConfig, type AppConfig } from "./config";
@@ -257,6 +257,15 @@ async function handleAdmin(request: Request, env: Env, config: AppConfig, path: 
     } catch (err) {
       return json({ ok: false, error: errorMessage(err) }, 502);
     }
+  }
+  if (path === "/admin/telegram-commands" && request.method === "POST") {
+    if (!config.telegramBotToken) {
+      return json({ ok: false, error: "Telegram is not configured" }, 400);
+    }
+    const synced = await syncTelegramCommands(env, config, nowSeconds(), true);
+    return synced
+      ? json({ ok: true })
+      : json({ ok: false, error: "failed to register Telegram commands" }, 502);
   }
   if (path === "/admin/telegram-webhook") {
     if (!config.telegramBotToken) {

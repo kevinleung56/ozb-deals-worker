@@ -488,6 +488,24 @@ describe("runCycle", () => {
     expect(prompts).toHaveLength(1);
   });
 
+  it("lets an expired temporary mute stop filtering but keeps personalized mode", async () => {
+    const { repo, env } = setup();
+    const now = 1_800_000_000;
+    await repo.addMute("Harvey Norman", now - 10 * 86_400, now - 86_400);
+    const { impl } = feedFetch({
+      timestamp: now - 10,
+      records: [rawDeal(9551, "Dell 27-inch 4K Monitor $399 @ Harvey Norman", now - 30)],
+    });
+    const { ai, prompts } = keywordAi();
+    const telegram = new FakeTelegram();
+    const config = makeConfig({ profile: EMPTY_PROFILE });
+    const summary = await runCycle(env, now, depsWith(impl, ai, telegram, config));
+    expect(summary).toMatchObject({ classified: 1, skipped_muted: 0, alerts_queued: 1 });
+    expect(prompts).toHaveLength(1);
+    expect(prompts[0]).not.toContain("Learning mode");
+    expect(telegram.sentAlerts[0]?.learningMode).toBe(false);
+  });
+
   it("defers notifications during quiet hours and sends them afterwards", async () => {
     const { db, env } = setup();
     const config = makeConfig({

@@ -185,7 +185,7 @@ async function classifyPending(
     extraWant: inputs.want,
     extraAvoid: inputs.avoid,
     learned: inputs.learned,
-    mutedCount: inputs.mutedKeys.size,
+    mutedCount: inputs.hasMuteSignal ? Math.max(1, inputs.mutedKeys.size) : 0,
   });
   const ai = resolveAi(env, deps);
   let consecutiveErrors = 0;

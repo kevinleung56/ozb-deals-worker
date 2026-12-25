@@ -32,12 +32,30 @@ export interface RecentFeedbackRow {
   title: string;
 }
 
+export interface SummaryAlert {
+  nodeId: number;
+  title: string;
+  permalink: string;
+}
+
 export interface PeriodSummary {
   newDeals: number;
   alertsSent: number;
-  alertTitles: string[];
+  alerts: SummaryAlert[];
   verdicts: Record<string, number>;
   feedback: { like: number; nope: number; mute: number };
+}
+
+export interface ClassificationDetail {
+  nodeId: number;
+  title: string;
+  verdict: string;
+  confidence: number;
+  matchScore: number;
+  category: string;
+  model: string;
+  classifiedAt: number;
+  reason: string;
 }
 
 export interface FeedbackWithDeal extends FeedbackRow {
@@ -49,6 +67,7 @@ export interface MuteRow {
   merchant_key: string;
   merchant: string;
   created_at: number;
+  expires_at: number | null;
 }
 
 export const MAX_PREFERENCES_PER_KIND = 30;
@@ -61,6 +80,8 @@ export interface ClassifierInputs {
   avoid: string[];
   learned: LearnedContext;
   mutedKeys: Set<string>;
+  /** True if the shopper ever muted a store (even if that mute has expired). */
+  hasMuteSignal: boolean;
 }
 
 function rowsOf<T>(result: D1Result<T> | undefined): T[] {
@@ -544,6 +565,64 @@ export class Repo {
     await this.db.prepare("DELETE FROM feedback WHERE id = ?").bind(id).run();
   }
 
+  /** Signal counts across all stored feedback. */
+  async feedbackCounts(): Promise<{ like: number; nope: number; mute: number }> {
+    const res = await this.db
+      .prepare("SELECT signal, COUNT(*) AS n FROM feedback GROUP BY signal")
+      .all<{ signal: string; n: number }>();
+    const counts = { like: 0, nope: 0, mute: 0 };
+    for (const row of res.results ?? []) {
+      if (row.signal === "like" || row.signal === "nope" || row.signal === "mute") {
+        counts[row.signal] = Number(row.n ?? 0);
+      }
+    }
+    return counts;
+  }
+
+  /** One classification plus its deal title and stored model reason (for /why). */
+  async getClassificationDetail(nodeId: number): Promise<ClassificationDetail | null> {
+    const row = await this.db
+      .prepare(
+        `SELECT c.node_id AS node_id, COALESCE(d.title, '') AS title, c.verdict AS verdict,
+                c.verdict_confidence AS verdict_confidence, c.match_score AS match_score,
+                c.category AS category, c.model AS model, c.classified_at AS classified_at, c.raw AS raw
+         FROM classifications c
+         LEFT JOIN deals d ON d.node_id = c.node_id
+         WHERE c.node_id = ?`,
+      )
+      .bind(nodeId)
+      .first<{
+        node_id: number;
+        title: string;
+        verdict: string;
+        verdict_confidence: number;
+        match_score: number;
+        category: string;
+        model: string;
+        classified_at: number;
+        raw: string;
+      }>();
+    if (!row) return null;
+    let reason = "";
+    try {
+      const raw = JSON.parse(row.raw || "{}") as Record<string, unknown>;
+      if (typeof raw.reason === "string") reason = raw.reason.trim();
+    } catch {
+      // ignore malformed raw payloads; verdict fields are still useful
+    }
+    return {
+      nodeId: Number(row.node_id),
+      title: row.title ?? "",
+      verdict: String(row.verdict ?? ""),
+      confidence: Number(row.verdict_confidence ?? 0),
+      matchScore: Number(row.match_score ?? 0),
+      category: String(row.category ?? ""),
+      model: String(row.model ?? ""),
+      classifiedAt: Number(row.classified_at ?? 0),
+      reason,
+    };
+  }
+
   async listRecentFeedback(limit = 10): Promise<RecentFeedbackRow[]> {
     const res = await this.db
       .prepare(
@@ -628,7 +707,7 @@ export class Repo {
            LIMIT 10`,
         )
         .bind(since),
-      this.db.prepare("SELECT merchant_key FROM mutes"),
+      this.db.prepare("SELECT merchant_key, expires_at FROM mutes"),
     ]);
 
     const want: string[] = [];
@@ -643,6 +722,9 @@ export class Repo {
       ...formatCategoryNotes(rowsOf(categoriesRes as D1Result<CategoryStat>), notesLimit),
     ].slice(0, notesLimit + 2);
 
+    const muteRows = rowsOf(
+      mutesRes as D1Result<{ merchant_key: string; expires_at: number | null }>,
+    );
     return {
       want,
       avoid,
@@ -652,8 +734,11 @@ export class Repo {
         notes,
       },
       mutedKeys: new Set(
-        rowsOf(mutesRes as D1Result<{ merchant_key: string }>).map((r) => r.merchant_key),
+        muteRows
+          .filter((r) => r.expires_at === null || Number(r.expires_at) > now)
+          .map((r) => r.merchant_key),
       ),
+      hasMuteSignal: muteRows.length > 0,
     };
   }
 
@@ -662,15 +747,18 @@ export class Repo {
   }
 
   // ------------------------------------------------------------------ mutes
-  async addMute(merchant: string, now: number): Promise<void> {
+  async addMute(merchant: string, now: number, expiresAt: number | null = null): Promise<void> {
     const key = merchantKey(merchant);
     if (!key) return;
     await this.db
       .prepare(
-        `INSERT INTO mutes (merchant_key, merchant, created_at) VALUES (?, ?, ?)
-         ON CONFLICT(merchant_key) DO UPDATE SET merchant = excluded.merchant, created_at = excluded.created_at`,
+        `INSERT INTO mutes (merchant_key, merchant, created_at, expires_at) VALUES (?, ?, ?, ?)
+         ON CONFLICT(merchant_key) DO UPDATE SET
+           merchant = excluded.merchant,
+           created_at = excluded.created_at,
+           expires_at = excluded.expires_at`,
       )
-      .bind(key, merchant.trim().slice(0, 80), now)
+      .bind(key, merchant.trim().slice(0, 80), now, expiresAt)
       .run();
   }
 
@@ -681,19 +769,24 @@ export class Repo {
     return Number(res.meta?.changes ?? 0) > 0;
   }
 
-  async listMutes(): Promise<MuteRow[]> {
+  async listMutes(now: number = Math.floor(Date.now() / 1000)): Promise<MuteRow[]> {
     const res = await this.db
-      .prepare("SELECT merchant_key, merchant, created_at FROM mutes ORDER BY created_at DESC LIMIT 50")
+      .prepare(
+        `SELECT merchant_key, merchant, created_at, expires_at FROM mutes
+         WHERE expires_at IS NULL OR expires_at > ?
+         ORDER BY created_at DESC LIMIT 50`,
+      )
+      .bind(now)
       .all<MuteRow>();
     return res.results ?? [];
   }
 
-  async isMuted(merchant: string): Promise<boolean> {
+  async isMuted(merchant: string, now: number = Math.floor(Date.now() / 1000)): Promise<boolean> {
     const key = merchantKey(merchant);
     if (!key) return false;
     const row = await this.db
-      .prepare("SELECT 1 AS x FROM mutes WHERE merchant_key = ?")
-      .bind(key)
+      .prepare("SELECT 1 AS x FROM mutes WHERE merchant_key = ? AND (expires_at IS NULL OR expires_at > ?)")
+      .bind(key, now)
       .first<{ x: number }>();
     return row !== null;
   }
@@ -753,7 +846,8 @@ export class Repo {
         .bind(sinceTs, untilTs),
       this.db
         .prepare(
-          `SELECT d.title AS title FROM notifications n
+          `SELECT n.node_id AS node_id, d.title AS title, d.permalink AS permalink
+           FROM notifications n
            JOIN deals d ON d.node_id = n.node_id
            WHERE n.status = 'sent' AND n.sent_at >= ? AND n.sent_at <= ?
            ORDER BY n.sent_at DESC LIMIT 20`,
@@ -786,7 +880,13 @@ export class Repo {
     return {
       newDeals: Number(first(dealsRes as D1Result<{ n: number }>)?.n ?? 0),
       alertsSent: Number(first(sentRes as D1Result<{ n: number }>)?.n ?? 0),
-      alertTitles: rowsOf(alertListRes as D1Result<{ title: string }>).map((row) => row.title ?? ""),
+      alerts: rowsOf(
+        alertListRes as D1Result<{ node_id: number; title: string; permalink: string }>,
+      ).map((row) => ({
+        nodeId: Number(row.node_id),
+        title: row.title ?? "",
+        permalink: row.permalink ?? "",
+      })),
       verdicts,
       feedback,
     };

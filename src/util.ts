@@ -8,12 +8,25 @@ export function nodeIdFromLink(link: string | null | undefined): number | null {
   return Number.isSafeInteger(id) && id > 0 ? id : null;
 }
 
-/** Best-effort store name from an OzBargain title (the part after the last '@'). */
-export function extractMerchant(title: string): string {
-  if (!title.includes("@")) return "";
-  const tail = title.slice(title.lastIndexOf("@") + 1).trim();
+// Best-effort: first check "@ Store" and delivery "… via Store";
+// otherwise accept a trailing "via Store Name" with 2+ capitalised words.
+// Single capitalised words (e.g. "via USB-C") are too ambiguous to treat as a store.
+function cleanMerchantTail(tail: string): string {
   const cut = tail.split("|", 1)[0].trim().replace(/^[-–—\s]+|[-–—\s]+$/g, "");
   return cut.slice(0, 80);
+}
+
+export function extractMerchant(title: string): string {
+  const trimmed = title.trim();
+  const at = trimmed.lastIndexOf("@");
+  if (at >= 0) return cleanMerchantTail(trimmed.slice(at + 1));
+  const deliveryVia = /\b(?:delivery|delivered|shipping|shipped)\s+via\s+([^|]+?)(?:\s*\|.*)?$/i.exec(
+    trimmed,
+  );
+  if (deliveryVia) return cleanMerchantTail(deliveryVia[1]);
+  const namedVia = /\s+via\s+([A-Z][A-Za-z0-9&'.-]*(?:\s+[A-Z][A-Za-z0-9&'.-]*)+)\s*$/.exec(trimmed);
+  if (namedVia) return cleanMerchantTail(namedVia[1]);
+  return "";
 }
 
 /** Normalised lookup key for a store name ("Harvey  Norman" -> "harvey norman"). */

@@ -361,6 +361,42 @@ describe("admin routes", () => {
     expect(calls[1].url).toContain("/getWebhookInfo");
   });
 
+  it("registers the Telegram command menu via /admin/telegram-commands", async () => {
+    const env = makeEnv(new MemoryD1());
+    const calls: Array<{ url: string; body: Record<string, unknown> }> = [];
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+        calls.push({
+          url: String(input),
+          body: JSON.parse(String(init?.body ?? "{}")) as Record<string, unknown>,
+        });
+        return new Response(JSON.stringify({ ok: true, result: true }), {
+          status: 200,
+          headers: { "content-type": "application/json" },
+        });
+      }),
+    );
+
+    const unauth = await worker.fetch(
+      new Request("https://x.test/admin/telegram-commands", { method: "POST" }),
+      env,
+    );
+    expect(unauth.status).toBe(401);
+
+    const res = await worker.fetch(adminRequest("/admin/telegram-commands", "admin-key", "POST"), env);
+    expect(res.status).toBe(200);
+    expect(await res.json()).toEqual({ ok: true });
+    expect(calls).toHaveLength(1);
+    expect(calls[0].url).toBe("https://api.telegram.org/bot123:test-token/setMyCommands");
+    const commands = calls[0].body.commands as Array<{ command: string; description: string }>;
+    expect(commands.map((c) => c.command)).toEqual(
+      expect.arrayContaining(["help", "want", "avoid", "mute", "feedback", "clear", "why", "stats"]),
+    );
+    expect(commands.length).toBeLessThanOrEqual(100);
+    expect(commands.every((c) => c.description.length > 0 && c.description.length <= 256)).toBe(true);
+  });
+
   it("returns 400 for test-telegram when Telegram is not configured", async () => {
     const env = makeEnv(new MemoryD1(), { TELEGRAM_BOT_TOKEN: "" });
     const res = await worker.fetch(adminRequest("/admin/test-telegram", "admin-key", "POST"), env);
@@ -582,6 +618,7 @@ describe("scheduled heartbeat and poller admin", () => {
       secret_token: "webhook-secret",
       allowed_updates: ["message", "callback_query"],
     });
+    expect(calls.some((c) => c.url.endsWith("/setMyCommands"))).toBe(true);
     const alert = calls.find((c) => c.url.endsWith("/sendMessage"));
     expect(String(alert?.body.text)).toContain(
       "Telegram webhook was missing; automatically re-registered it.",

@@ -5,7 +5,7 @@ import { feedbackFooter, parseCallbackData, TelegramError, type TelegramClient }
 import type { Repo } from "./repo";
 import type { FeedbackSignal, TelegramUpdate } from "./types";
 import type { Logger } from "./pipeline";
-import { extractMerchant, truncate } from "./util";
+import { extractMerchant, nodeIdFromLink, truncate } from "./util";
 
 export interface BotContext {
   repo: Repo;
@@ -41,6 +41,67 @@ const SIGNAL_LABEL: Record<FeedbackSignal, string> = {
   mute: "🔕 mute store",
 };
 
+/** Telegram command menu entries (also registered via setMyCommands). */
+export const BOT_COMMANDS: Array<{ command: string; description: string }> = [
+  { command: "help", description: "Show available commands" },
+  { command: "want", description: "Add something you want" },
+  { command: "avoid", description: "Add something to avoid" },
+  { command: "unwant", description: "Remove an added want" },
+  { command: "unavoid", description: "Remove an added avoid" },
+  { command: "prefs", description: "Show added preferences and muted stores" },
+  { command: "feedback", description: "Show your latest thumbs up/down/mute feedback" },
+  { command: "mute", description: "Mute a store forever, or temporarily e.g. /mute Store 7d" },
+  { command: "unmute", description: "Allow a muted store again" },
+  { command: "mutes", description: "List active muted stores" },
+  { command: "undo", description: "Undo your most recent feedback" },
+  { command: "clear", description: "Reset learned data (requires /clear confirm)" },
+  { command: "why", description: "Show verdict and reason for a deal by node id" },
+  { command: "stats", description: "Show pipeline statistics" },
+];
+
+const MUTE_UNIT_SECONDS: Record<string, number> = {
+  m: 60,
+  h: 3600,
+  d: 86_400,
+  w: 604_800,
+};
+
+function parseMuteCommand(
+  args: string,
+): { merchant: string; durationSeconds: number | null; durationLabel: string | null } | null {
+  const trimmed = args.trim();
+  if (!trimmed) return null;
+  const match = /^(.*\S)\s+(\d+)\s*([mhdw])$/i.exec(trimmed);
+  if (!match) return { merchant: trimmed, durationSeconds: null, durationLabel: null };
+  const amount = Number(match[2]);
+  if (!Number.isFinite(amount) || amount <= 0) {
+    return { merchant: trimmed, durationSeconds: null, durationLabel: null };
+  }
+  const unit = match[3].toLowerCase();
+  const unitName: Record<string, string> = { m: "minute", h: "hour", d: "day", w: "week" };
+  const label = `${amount} ${unitName[unit]}${amount === 1 ? "" : "s"}`;
+  return {
+    merchant: match[1].trim(),
+    durationSeconds: amount * MUTE_UNIT_SECONDS[unit],
+    durationLabel: label,
+  };
+}
+
+function parseNodeIdArg(args: string): number | null {
+  const trimmed = args.trim();
+  if (!trimmed) return null;
+  const fromLink = nodeIdFromLink(trimmed);
+  if (fromLink) return fromLink;
+  const match = /\d{1,12}/.exec(trimmed);
+  if (!match) return null;
+  const nodeId = Number(match[0]);
+  return Number.isSafeInteger(nodeId) && nodeId > 0 ? nodeId : null;
+}
+
+function formatUtc(ts: number): string {
+  return `${new Date(ts * 1000).toISOString().slice(0, 16).replace("T", " ")} UTC`;
+}
+
 export const HELP_TEXT = [
   "OzBargain deal alerts — commands",
   "/want <text> — add something you want",
@@ -49,10 +110,11 @@ export const HELP_TEXT = [
   "/prefs — show added preferences and muted stores",
   "/feedback — show your latest 👍 / 👎 / 🔕 feedback",
   "/clear — reset learned data (send /clear confirm)",
-  "/mute <store> — never alert deals from this store",
+  "/mute <store> [7d] — never alert deals from this store (optional duration: m/h/d/w)",
   "/unmute <store> — allow this store again",
   "/mutes — list muted stores",
   "/undo — undo your most recent button feedback",
+  "/why <nodeId> — show verdict, scores and reason for a deal",
   "/stats — show pipeline statistics",
   "",
   "On each alert tap 👍 More like this, 👎 Not for me, or 🔕 Mute <store>.",
@@ -199,7 +261,7 @@ async function handleCommand(update: TelegramUpdate, ctx: BotContext): Promise<s
     }
     case "prefs": {
       const prefs = await ctx.repo.listPreferences();
-      const mutes = await ctx.repo.listMutes();
+      const mutes = await ctx.repo.listMutes(ctx.now);
       reply = [
         "Added wants: " + (prefs.want.length ? prefs.want.join("; ") : "(none)"),
         "Added avoids: " + (prefs.avoid.length ? prefs.avoid.join("; ") : "(none)"),
@@ -210,12 +272,20 @@ async function handleCommand(update: TelegramUpdate, ctx: BotContext): Promise<s
       break;
     }
     case "mute": {
-      if (!args) {
-        reply = "Usage: /mute <store name>  (e.g. /mute Harvey Norman)";
+      const parsed = parseMuteCommand(args);
+      if (!parsed) {
+        reply =
+          "Usage: /mute <store name> [duration]  (e.g. /mute Harvey Norman or /mute Amazon AU 7d)";
         break;
       }
-      await ctx.repo.addMute(args, ctx.now);
-      reply = `Muted store: ${truncate(args, 80)}. Future deals from it will not be classified or alerted.`;
+      const expiresAt =
+        parsed.durationSeconds !== null ? ctx.now + parsed.durationSeconds : null;
+      await ctx.repo.addMute(parsed.merchant, ctx.now, expiresAt);
+      const store = truncate(parsed.merchant, 80);
+      reply =
+        parsed.durationLabel && expiresAt !== null
+          ? `Muted store: ${store} for ${parsed.durationLabel} (until ${formatUtc(expiresAt)}). Future deals from it will not be classified or alerted.`
+          : `Muted store: ${store}. Future deals from it will not be classified or alerted.`;
       break;
     }
     case "unmute": {
@@ -228,9 +298,15 @@ async function handleCommand(update: TelegramUpdate, ctx: BotContext): Promise<s
       break;
     }
     case "mutes": {
-      const mutes = await ctx.repo.listMutes();
+      const mutes = await ctx.repo.listMutes(ctx.now);
       reply = mutes.length
-        ? "Muted stores:\n" + mutes.slice(0, 40).map((m) => `• ${m.merchant}`).join("\n")
+        ? "Muted stores:\n" +
+          mutes
+            .slice(0, 40)
+            .map((m) =>
+              m.expires_at ? `• ${m.merchant} (until ${formatUtc(m.expires_at)})` : `• ${m.merchant}`,
+            )
+            .join("\n")
         : "No muted stores.";
       break;
     }
@@ -254,13 +330,37 @@ async function handleCommand(update: TelegramUpdate, ctx: BotContext): Promise<s
       if (recent.length === 0) {
         reply = "No feedback yet. Tap 👍 or 👎 on an alert to teach me.";
       } else {
+        const counts = await ctx.repo.feedbackCounts();
         const lines = recent.map(
           (row) => `${SIGNAL_LABEL[row.signal]} — ${truncate(row.title || `#${row.nodeId}`, 90)}`,
         );
-        reply = ["Recent feedback (newest first):", ...lines, "", "Send /undo to remove the latest."].join(
-          "\n",
-        );
+        reply = [
+          "Recent feedback (newest first):",
+          ...lines,
+          "",
+          `Totals: 👍 ${counts.like} · 👎 ${counts.nope} · 🔕 ${counts.mute}`,
+          "Send /undo to remove the latest.",
+        ].join("\n");
       }
+      break;
+    }
+    case "why": {
+      const nodeId = parseNodeIdArg(args);
+      if (!nodeId) {
+        reply = "Usage: /why <nodeId>  (e.g. /why 990411 or paste the OzBargain deal URL)";
+        break;
+      }
+      const detail = await ctx.repo.getClassificationDetail(nodeId);
+      if (!detail) {
+        reply = `No classification found for #${nodeId}.`;
+        break;
+      }
+      reply = [
+        `#${detail.nodeId} — ${truncate(detail.title || "(unknown title)", 140)}`,
+        `Verdict: ${detail.verdict} · ${Math.round(detail.confidence * 100)}% confident · match ${detail.matchScore.toFixed(1)}/4 · ${detail.category || "unknown"}`,
+        `Model: ${detail.model || "unknown"}`,
+        `Why: ${detail.reason || "(no reason recorded)"}`,
+      ].join("\n");
       break;
     }
     case "clear": {

@@ -110,6 +110,7 @@ curl -sS -X POST -H "Authorization: Bearer $KEY" "$BASE/admin/run"             #
 curl -sS -H "Authorization: Bearer $KEY" "$BASE/admin/stats"
 curl -sS -H "Authorization: Bearer $KEY" "$BASE/admin/poller"                  # DO poller status: alarm_at, last_summary, runs
 curl -sS -H "Authorization: Bearer $KEY" "$BASE/admin/telegram-webhook"        # Telegram webhook info (url, pending, last_error)
+curl -sS -X POST -H "Authorization: Bearer $KEY" "$BASE/admin/telegram-commands" # register/refresh the "/" command menu
 ```
 
 Then send `/help` to the bot in Telegram; it should reply with the command list. The cron watchdog arms the poller alarm
@@ -156,10 +157,11 @@ mode using feedback and preferences.
 | `/prefs` | Show added wants/avoids and muted stores |
 | `/feedback` | Show your latest 10 👍/👎/🔕 feedback records |
 | `/clear confirm` | Delete all feedback, wants/avoids and mutes and return to learning mode (`/clear` alone only shows a warning) |
-| `/mute <store>` | Never classify or alert deals from this store |
+| `/mute <store> [duration]` | Never classify or alert deals from this store; optional duration like `7d`/`12h`/`30m`/`2w` makes it temporary (default permanent) |
 | `/unmute <store>` | Remove from mute list (case-insensitive) |
-| `/mutes` | List muted stores |
+| `/mutes` | List active muted stores (temporary ones show their expiry) |
 | `/undo` | Undo your most recent feedback (also unmutes if it was a 🔕 tap) |
+| `/why <nodeId>` | Show verdict, confidence, match/category, model and the stored reason for a deal (node id or OzBargain URL) |
 | `/stats` | Pipeline/deal/feedback counters, including `Learning mode: on/off` |
 
 ### Habit learning
@@ -178,8 +180,15 @@ Feedback is stored in D1 (`feedback`, `mutes`, `preferences`) and injected into 
 - **Added wants/avoids** merged with the (optional) base profile from `wrangler.toml`.
 - **Mute filter:** muted stores are skipped entirely (`verdict=ignore`, model `mute_filter`) — no AI call spent.
 
-Muting a store also skips classification for that store, so new deals from it never reach the AI. To re-seed a base
-profile later (e.g. after tuning), set `PROFILE_ABOUT`, `PROFILE_WANT`, `PROFILE_AVOID` in `wrangler.toml` and redeploy.
+Muting a store also skips classification for that store, so new deals from it never reach the AI. Stores are parsed from
+the trailing `@ Store`, a delivery `… via Store`, or a trailing capitalised `via Store Name` (an ambiguous `via USB-C`
+is not treated as a store). Temporary mutes expire automatically and stop filtering, but still count as your first taste
+signal so learning mode does not come back on its own. To re-seed a base profile later (e.g. after tuning), set
+`PROFILE_ABOUT`, `PROFILE_WANT`, `PROFILE_AVOID` in `wrangler.toml` and redeploy.
+
+The Telegram `/` command menu is registered with `setMyCommands` (via `POST /admin/telegram-commands`, and automatically
+whenever the webhook is repaired or re-registered). `/why` reads the short `reason` field the classifier now returns and
+stores in `classifications.raw`; older classifications show `(no reason recorded)`.
 
 ---
 
@@ -268,11 +277,12 @@ whether learning mode is on or off.
 - **Quiet hours:** between `QUIET_HOURS_START` and `QUIET_HOURS_END` local time (default 23:00–07:00 in
   `Australia/Sydney`), `flushNotifications` leaves due alerts pending instead of sending them. At `QUIET_HOURS_END` the
   next cycle sends them normally, with buttons, subject to the usual daily cap. Nothing is discarded.
-- **Daily digest:** at `DIGEST_HOUR` local (default 08:00) the cron heartbeat sends one summary message for the last
-  24 h — new deals, alerts sent, verdict counts, up to 8 alert titles and feedback counts. A quiet period with no
-  activity is skipped silently. Guarded by `kv` key `digest_sent_date` so it sends once per local date.
+- **Daily digest:** at `DIGEST_HOUR` local (default 08:00) the cron heartbeat sends one HTML summary message for the
+  last 24 h — new deals, alerts sent, verdict counts, up to 8 clickable alert titles and feedback counts. A quiet period
+  with no activity is skipped silently. Guarded by `kv` key `digest_sent_date` so it sends once per local date.
 - **Weekly summary:** on `WEEKLY_SUMMARY_DAY` at `WEEKLY_SUMMARY_HOUR` local (default Monday 09:00) it sends the same
-  summary over the last 7 days (`weekly_sent_date`). `DIGEST_HOUR` / `WEEKLY_SUMMARY_DAY` blank disables them.
+  summary (with clickable links) over the last 7 days (`weekly_sent_date`). `DIGEST_HOUR` / `WEEKLY_SUMMARY_DAY` blank
+  disables them. Titles and links are HTML-escaped before sending.
 
 ### Daily classification budget
 
@@ -328,7 +338,7 @@ importing the SQL into a fresh D1 and pointing `wrangler.toml` at it.
 cp .dev.vars.example .dev.vars      # fill in test values
 npm run db:migrate:local            # applies migrations to .wrangler/state
 npm run dev                         # http://localhost:8787
-npm test                            # 122 unit/integration tests (vitest + in-memory D1 shim)
+npm test                            # 128 unit/integration tests (vitest + in-memory D1 shim)
 npm run typecheck
 ```
 
@@ -353,7 +363,8 @@ npm run typecheck
 | Workers AI quota | Errors mention neurons/limits; resets 00:00 UTC; switch to `granite-4.0-h-micro` or lower `MAX_CLASSIFY_PER_CYCLE` |
 | Telegram 401/403 | Re-check bot token, chat id, and that you have messaged the bot first |
 | Webhook 403 | `TELEGRAM_WEBHOOK_SECRET` differs from the `secret_token` given to `setWebhook`; `GET /admin/telegram-webhook` shows delivery errors, `POST /admin/telegram-webhook` re-registers with the current secrets |
-| Bot commands do nothing | `GET /admin/telegram-webhook`: if `url` is empty or `pending_update_count` keeps growing, the webhook is not registered (Telegram drops it when a bot token is revoked). Fix with `POST /admin/telegram-webhook` |
+| Bot commands do nothing | `GET /admin/telegram-webhook`: if `url` is empty or `pending_update_count` keeps growing, the webhook is not registered (Telegram drops it when a bot token is revoked). Fix with `POST /admin/telegram-webhook` (also refreshes the command menu) |
+| `/` command menu missing or stale | `POST /admin/telegram-commands` re-registers `setMyCommands` from `BOT_COMMANDS` |
 | Buttons do nothing | Webhook not set (`getWebhookInfo`), or the tap came from a chat other than `TELEGRAM_CHAT_ID` (ignored by design) |
 | No pushes but classifications exist | Daily cap (`MAX_PUSHES_PER_DAY`), confidence threshold (`ALERT_MIN_CONFIDENCE`), or `DRY_RUN` |
 | Duplicate alerts | Not expected: `notifications` are keyed by `node_id`, and sent rows are never re-sent |
@@ -371,7 +382,7 @@ curl -sS "https://api.telegram.org/bot<BOT_TOKEN>/getWebhookInfo" | python3 -m j
 ## Project layout
 
 ```
-migrations/               D1 schema: deals, classifications, notifications, classifier_calls, kv, feedback, mutes, preferences + indexes
+migrations/               D1 schema: deals, classifications, notifications, classifier_calls, kv, feedback, mutes (+expiry), preferences + indexes
 src/index.ts               Worker fetch router (webhook, admin, health) + cron watchdog heartbeat; exports DealPoller
 src/poller.ts              DealPoller Durable Object: alarm every POLL_INTERVAL_SECONDS, status + start/stop/ensure
 src/pipeline.ts            runCycle: lock → poll → classify → flush notifications

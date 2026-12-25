@@ -38,6 +38,7 @@ describe("classifier prompt", () => {
     expect(user).toContain("Posted: 7 min ago");
     expect(user).toContain("Deals this shopper liked");
     expect(user).toContain("category: one of electronics");
+    expect(user).toContain('"reason"');
   });
 
   it("caps state and title lengths", () => {
@@ -73,9 +74,10 @@ describe("classifier prompt", () => {
   });
 
   it("exposes a JSON schema matching the required fields", () => {
-    expect(RESPONSE_SCHEMA.required).toEqual(["verdict", "confidence", "match", "category"]);
+    expect(RESPONSE_SCHEMA.required).toEqual(["verdict", "confidence", "match", "category", "reason"]);
     expect(RESPONSE_SCHEMA.properties.verdict.enum).toEqual(["alert", "maybe", "ignore"]);
     expect(RESPONSE_SCHEMA.properties.category.enum).toContain("electronics");
+    expect(RESPONSE_SCHEMA.properties.reason).toEqual({ type: "string", maxLength: 200 });
   });
 });
 
@@ -84,6 +86,32 @@ describe("parseClassificationPayload", () => {
     expect(
       parseClassificationPayload({ verdict: "alert", confidence: 0.92, match: 3.5, category: "electronics" }),
     ).toEqual({ verdict: "alert", confidence: 0.92, match: 3.5, category: "electronics" });
+  });
+
+  it("keeps a trimmed, bounded reason when the model supplies one", () => {
+    expect(
+      parseClassificationPayload({
+        verdict: "alert",
+        confidence: 0.9,
+        match: 4,
+        category: "electronics",
+        reason: "  Excellent SSD price  ",
+      }),
+    ).toEqual({
+      verdict: "alert",
+      confidence: 0.9,
+      match: 4,
+      category: "electronics",
+      reason: "Excellent SSD price",
+    });
+    const long = parseClassificationPayload({
+      verdict: "ignore",
+      confidence: 1,
+      match: 0,
+      category: "finance",
+      reason: "x".repeat(500),
+    });
+    expect(long.reason?.length).toBeLessThanOrEqual(200);
   });
 
   it("parses code-fenced strings with surrounding prose", () => {

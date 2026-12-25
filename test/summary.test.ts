@@ -84,12 +84,19 @@ describe("scheduled summaries", () => {
     expect(fetchMock).toHaveBeenCalledTimes(1);
     const [url, init] = fetchMock.mock.calls[0] as unknown as [string, RequestInit];
     expect(url).toBe("https://api.telegram.org/bot123:test-token/sendMessage");
-    const body = JSON.parse(String(init.body)) as { chat_id: string; text: string };
+    const body = JSON.parse(String(init.body)) as {
+      chat_id: string;
+      text: string;
+      parse_mode?: string;
+    };
     expect(body.chat_id).toBe("12345");
+    expect(body.parse_mode).toBe("HTML");
     expect(body.text).toContain("daily digest — 2026-12-26");
     expect(body.text).toContain("New deals: 2 · Alerts sent: 1");
     expect(body.text).toContain("Verdicts: alert 1 · maybe 0 · ignore 1");
-    expect(body.text).toContain("• Samsung 990 Pro 2TB SSD $149 @ Amazon AU");
+    expect(body.text).toContain(
+      '• <a href="https://www.ozbargain.com.au/node/9501">Samsung 990 Pro 2TB SSD $149 @ Amazon AU</a>',
+    );
     expect(body.text).toContain("Feedback: 👍 1 · 👎 0 · 🔕 0");
 
     expect(await maybeSendSummaries(env, config, now + 60)).toEqual([]);
@@ -127,9 +134,30 @@ describe("scheduled summaries", () => {
     const body = JSON.parse(String(init.body)) as { text: string };
     expect(body.text).toContain("weekly summary — 2026-12-21 → 2026-12-28");
     expect(body.text).toContain("New deals: 1 · Alerts sent: 1");
-    expect(body.text).toContain("• Dell 27-inch 4K Monitor $399 @ JB Hi-Fi");
+    expect(body.text).toContain(
+      '• <a href="https://www.ozbargain.com.au/node/9601">Dell 27-inch 4K Monitor $399 @ JB Hi-Fi</a>',
+    );
 
     expect(await maybeSendSummaries(env, config, now + 60)).toEqual([]);
     expect(fetchMock).toHaveBeenCalledTimes(1);
+  });
+
+  it("escapes deal titles and links in digest HTML", async () => {
+    const db = new MemoryD1();
+    const repo = new Repo(db.asD1());
+    const now = Date.UTC(2026, 11, 25, 21, 0, 0) / 1000;
+    await seedDeal(repo, 9701, `<script>alert("x")</script> & "Deal" $10 @ Store`, now, {
+      sentAt: now - 3000,
+    });
+    const fetchMock = mockTelegram();
+    const config = makeConfig({ digestHour: 8, weeklySummaryWeekday: null, weeklySummaryHour: null });
+    await maybeSendSummaries({ DB: db.asD1() } as unknown as Env, config, now);
+    const [, init] = fetchMock.mock.calls[0] as unknown as [string, RequestInit];
+    const body = JSON.parse(String(init.body)) as { text: string; parse_mode?: string };
+    expect(body.parse_mode).toBe("HTML");
+    expect(body.text).toContain(
+      "&lt;script&gt;alert(&quot;x&quot;)&lt;/script&gt; &amp; &quot;Deal&quot; $10 @ Store",
+    );
+    expect(body.text).not.toContain("<script>");
   });
 });

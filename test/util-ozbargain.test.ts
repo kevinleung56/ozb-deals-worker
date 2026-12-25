@@ -8,6 +8,12 @@ describe("util helpers", () => {
     expect(
       extractMerchant("Sony A7C II (Body Only) $2,388 & 10% Bonus Gift Card @ Harvey Norman | eBay Plus"),
     ).toBe("Harvey Norman");
+    expect(
+      extractMerchant("SanDisk Extreme PRO microSDXC U3 512GB $99 + Delivery via PLE Computers"),
+    ).toBe("PLE Computers");
+    expect(extractMerchant("Samsung 990 Pro 2TB SSD $149 via Amazon AU")).toBe("Amazon AU");
+    expect(extractMerchant("Sony Camera $999 with Delivery via JB Hi-Fi | eBay")).toBe("JB Hi-Fi");
+    expect(extractMerchant("USB-C Cable 2m $10 via USB-C")).toBe("");
     expect(extractMerchant("No store mentioned here")).toBe("");
     expect(extractMerchant(`${"x".repeat(200)} @ ${"Store".repeat(30)}`).length).toBeLessThanOrEqual(80);
   });

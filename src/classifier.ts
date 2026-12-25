@@ -48,8 +48,9 @@ export const RESPONSE_SCHEMA = {
     confidence: { type: "number", minimum: 0, maximum: 1 },
     match: { type: "number", minimum: 0, maximum: 4 },
     category: { type: "string", enum: CATEGORY_NAMES },
+    reason: { type: "string", maxLength: 200 },
   },
-  required: ["verdict", "confidence", "match", "category"],
+  required: ["verdict", "confidence", "match", "category", "reason"],
   additionalProperties: false,
 };
 
@@ -96,8 +97,9 @@ export function buildClassifierMessages(
         "- confidence: 0 to 1, how confident you are in that verdict.",
         "- match: 0 to 4, how broadly appealing and notable the product is for a general Australian bargain hunter, ignoring how good the price is (0 = niche or unwanted, 1 = weak, 2 = partial, 3 = good, 4 = very broadly appealing).",
         `- category: one of ${categories}.`,
+        "- reason: one short sentence (max 20 words) explaining this verdict.",
         "",
-        'Return only a single JSON object: {"verdict":"alert"|"maybe"|"ignore","confidence":0.0,"match":0,"category":"electronics"}',
+        'Return only a single JSON object: {"verdict":"alert"|"maybe"|"ignore","confidence":0.0,"match":0,"category":"electronics","reason":"short explanation"}',
       ]
     : [
         "Decide:",
@@ -105,8 +107,9 @@ export function buildClassifierMessages(
         "- confidence: 0 to 1, how confident you are in that verdict.",
         "- match: 0 to 4, how well the deal matches what the shopper wants, ignoring how good the price is (0 = no fit, 1 = weak, 2 = partial, 3 = good, 4 = excellent).",
         `- category: one of ${categories}.`,
+        "- reason: one short sentence (max 20 words) explaining this verdict.",
         "",
-        'Return only a single JSON object: {"verdict":"alert"|"maybe"|"ignore","confidence":0.0,"match":0,"category":"electronics"}',
+        'Return only a single JSON object: {"verdict":"alert"|"maybe"|"ignore","confidence":0.0,"match":0,"category":"electronics","reason":"short explanation"}',
       ];
   lines.push("", ...instructions);
 
@@ -144,6 +147,7 @@ export interface ParsedClassification {
   confidence: number;
   match: number;
   category: string;
+  reason?: string;
 }
 
 /** Validate and normalise the model's JSON answer. Throws ClassifierError on garbage. */
@@ -184,7 +188,17 @@ export function parseClassificationPayload(input: unknown): ParsedClassification
   let category = String(fields.category ?? "other").trim().toLowerCase();
   if (!CATEGORY_NAMES.includes(category)) category = CATEGORY_ALIASES[category] ?? "other";
 
-  return { verdict: verdictRaw, confidence, match, category };
+  const reason =
+    typeof fields.reason === "string"
+      ? fields.reason.replace(/\s+/g, " ").trim().slice(0, 200)
+      : "";
+  return {
+    verdict: verdictRaw,
+    confidence,
+    match,
+    category,
+    ...(reason ? { reason } : {}),
+  };
 }
 
 /** Pull the text/object payload and usage out of whatever Workers AI returned. */

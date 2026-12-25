@@ -5,7 +5,7 @@ import { Repo, type PeriodSummary } from "./repo";
 import { localParts } from "./schedule";
 import { TelegramClient } from "./telegram";
 import type { Env } from "./types";
-import { truncate } from "./util";
+import { htmlEscape, truncate } from "./util";
 
 export const DAILY_DIGEST_KEY = "digest_sent_date";
 export const WEEKLY_SUMMARY_KEY = "weekly_sent_date";
@@ -25,9 +25,12 @@ function formatSummary(header: string, summary: PeriodSummary): string {
     `New deals: ${summary.newDeals} · Alerts sent: ${summary.alertsSent}`,
     `Verdicts: alert ${summary.verdicts.alert ?? 0} · maybe ${summary.verdicts.maybe ?? 0} · ignore ${summary.verdicts.ignore ?? 0}`,
   ];
-  if (summary.alertTitles.length > 0) {
+  if (summary.alerts.length > 0) {
     lines.push("", "Alerts:");
-    for (const title of summary.alertTitles.slice(0, 8)) lines.push(`• ${truncate(title, 100)}`);
+    for (const alert of summary.alerts.slice(0, 8)) {
+      const link = alert.permalink || `https://www.ozbargain.com.au/node/${alert.nodeId}`;
+      lines.push(`• <a href="${htmlEscape(link)}">${htmlEscape(truncate(alert.title, 100))}</a>`);
+    }
     if (summary.alertsSent > 8) lines.push(`…and ${summary.alertsSent - 8} more`);
   }
   lines.push(
@@ -39,7 +42,7 @@ function formatSummary(header: string, summary: PeriodSummary): string {
 
 async function sendSummary(env: Env, config: AppConfig, text: string): Promise<void> {
   const tg = new TelegramClient(config.telegramBotToken);
-  await tg.sendText(config.telegramChatId, truncate(text, 4000));
+  await tg.sendHtml(config.telegramChatId, truncate(text, 4000));
 }
 
 /**
