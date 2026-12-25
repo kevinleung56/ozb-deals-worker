@@ -1,0 +1,148 @@
+/** Shared types for the ozb-deals Cloudflare Worker. */
+
+export interface Env {
+  DB: D1Database;
+  AI: Ai;
+
+  // Vars (wrangler.toml [vars])
+  LIVE_URL?: string;
+  CLASSIFIER_MODEL?: string;
+  ALERT_MIN_CONFIDENCE?: string;
+  MAX_PUSHES_PER_DAY?: string;
+  MAX_ALERT_AGE_SECONDS?: string;
+  INITIAL_LOOKBACK_SECONDS?: string;
+  MAX_CLASSIFY_PER_CYCLE?: string;
+  MAX_NOTIFY_PER_CYCLE?: string;
+  MAX_PUSH_ATTEMPTS?: string;
+  PROFILE_ABOUT?: string;
+  PROFILE_WANT?: string;
+  PROFILE_AVOID?: string;
+  DRY_RUN?: string;
+
+  // Secrets (wrangler secret put)
+  TELEGRAM_BOT_TOKEN?: string;
+  TELEGRAM_CHAT_ID?: string;
+  TELEGRAM_WEBHOOK_SECRET?: string;
+  ADMIN_KEY?: string;
+}
+
+export interface Profile {
+  about: string;
+  want: string[];
+  avoid: string[];
+}
+
+export interface LiveRecord {
+  nodeId: number;
+  title: string;
+  permalink: string;
+  dealType: string;
+  action: string;
+  postedTs: number;
+  author: string;
+}
+
+export interface LiveResponse {
+  timestamp: number;
+  records: LiveRecord[];
+}
+
+export type Verdict = "alert" | "maybe" | "ignore";
+export type FeedbackSignal = "like" | "nope" | "mute";
+
+export interface ClassificationResult {
+  verdict: Verdict;
+  confidence: number;
+  matchScore: number;
+  category: string;
+  model: string;
+  latencyMs: number;
+  inputTokens: number;
+  outputTokens: number;
+  raw: unknown;
+}
+
+export interface DealRow {
+  node_id: number;
+  title: string;
+  permalink: string;
+  deal_type: string;
+  action: string;
+  posted_ts: number | null;
+  first_seen_at: number;
+  merchant: string;
+  expired: number;
+}
+
+export interface AlertContext {
+  nodeId: number;
+  title: string;
+  permalink: string;
+  merchant: string;
+  verdict: Verdict;
+  confidence: number;
+  category: string;
+  matchScore: number;
+  postedTs: number | null;
+}
+
+export interface LearnedContext {
+  likedExamples: string[];
+  dislikedExamples: string[];
+  notes: string[];
+}
+
+/** Pending notification joined with its deal + classification (one D1 query). */
+export interface DueNotification {
+  nodeId: number;
+  attempts: number;
+  expired: boolean;
+  ctx: AlertContext | null;
+}
+
+export interface CycleSummary {
+  feed: string;
+  new_deals: number;
+  classified: number;
+  alerts_queued: number;
+  stale: number;
+  skipped_muted: number;
+  classifier_errors: number;
+  notifications_sent: number;
+  notifications_retrying: number;
+  notifications_failed: number;
+  notifications_suppressed: number;
+}
+
+export interface TelegramUser {
+  id: number;
+  is_bot?: boolean;
+  first_name?: string;
+  username?: string;
+}
+
+export interface TelegramChat {
+  id: number;
+  type?: string;
+}
+
+export interface TelegramMessage {
+  message_id: number;
+  chat: TelegramChat;
+  from?: TelegramUser;
+  date?: number;
+  text?: string;
+}
+
+export interface TelegramCallbackQuery {
+  id: string;
+  from: TelegramUser;
+  message?: TelegramMessage;
+  data?: string;
+}
+
+export interface TelegramUpdate {
+  update_id?: number;
+  message?: TelegramMessage;
+  callback_query?: TelegramCallbackQuery;
+}

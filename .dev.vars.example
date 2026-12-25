@@ -1,0 +1,6 @@
+# Local development secrets for `wrangler dev` (never commit this file).
+# In production set these with `npx wrangler secret put <NAME>`.
+TELEGRAM_BOT_TOKEN=123456:replace-with-botfather-token
+TELEGRAM_CHAT_ID=123456789
+TELEGRAM_WEBHOOK_SECRET=replace-with-openssl-rand-hex-32
+ADMIN_KEY=replace-with-another-long-random-string

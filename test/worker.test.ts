@@ -1,0 +1,321 @@
+import { afterEach, describe, expect, it, vi } from "vitest";
+import worker from "../src/index";
+import { Repo } from "../src/repo";
+import type { Env } from "../src/types";
+import { callbackUpdate, commandUpdate, MemoryD1 } from "./helpers";
+
+function makeEnv(db: MemoryD1, overrides: Record<string, unknown> = {}): Env {
+  return {
+    DB: db.asD1(),
+    AI: {
+      run: async () => ({
+        response: JSON.stringify({ verdict: "alert", confidence: 0.9, match: 4, category: "electronics" }),
+        usage: { prompt_tokens: 500, completion_tokens: 20 },
+      }),
+    },
+    CLASSIFIER_MODEL: "@cf/test/model",
+    TELEGRAM_BOT_TOKEN: "123:test-token",
+    TELEGRAM_CHAT_ID: "12345",
+    TELEGRAM_WEBHOOK_SECRET: "webhook-secret",
+    ADMIN_KEY: "admin-key",
+    ...overrides,
+  } as unknown as Env;
+}
+
+async function seedAlert(repo: Repo, nodeId: number, title: string, now = 1_800_000_000) {
+  await repo.upsertLiveDeal(
+    {
+      nodeId,
+      title,
+      permalink: `https://www.ozbargain.com.au/node/${nodeId}`,
+      dealType: "Deal",
+      action: "Post",
+      postedTs: now - 60,
+      author: "",
+    },
+    now - 60,
+  );
+  await repo.saveClassification(
+    nodeId,
+    {
+      verdict: "alert",
+      confidence: 0.92,
+      matchScore: 4,
+      category: "electronics",
+      model: "test-model",
+      latencyMs: 100,
+      inputTokens: 100,
+      outputTokens: 20,
+      raw: {},
+    },
+    now - 50,
+  );
+}
+
+function webhookRequest(body: unknown, secret: string | null = "webhook-secret"): Request {
+  const headers: Record<string, string> = { "content-type": "application/json" };
+  if (secret !== null) headers["X-Telegram-Bot-Api-Secret-Token"] = secret;
+  return new Request("https://ozb-deals.example/telegram/webhook", {
+    method: "POST",
+    headers,
+    body: JSON.stringify(body),
+  });
+}
+
+function adminRequest(path: string, token: string | null, method = "GET"): Request {
+  const headers: Record<string, string> = {};
+  if (token !== null) headers.Authorization = `Bearer ${token}`;
+  return new Request(`https://ozb-deals.example${path}`, { method, headers });
+}
+
+afterEach(() => {
+  vi.unstubAllGlobals();
+});
+
+describe("worker HTTP routes", () => {
+  it("serves health without auth and 404s unknown routes", async () => {
+    const env = makeEnv(new MemoryD1());
+    const health = await worker.fetch(new Request("https://x.test/health"), env);
+    expect(health.status).toBe(200);
+    expect(await health.json()).toMatchObject({ ok: true, service: "ozb-deals-worker" });
+    const missing = await worker.fetch(new Request("https://x.test/nope"), env);
+    expect(missing.status).toBe(404);
+  });
+
+  it("rejects webhook calls with a missing or wrong secret", async () => {
+    const env = makeEnv(new MemoryD1());
+    const noSecret = await worker.fetch(webhookRequest(callbackUpdate("fb:like:1"), null), env);
+    expect(noSecret.status).toBe(403);
+    const wrong = await worker.fetch(webhookRequest(callbackUpdate("fb:like:1"), "nope"), env);
+    expect(wrong.status).toBe(403);
+    const unconfigured = await worker.fetch(
+      webhookRequest(callbackUpdate("fb:like:1")),
+      makeEnv(new MemoryD1(), { TELEGRAM_WEBHOOK_SECRET: "" }),
+    );
+    expect(unconfigured.status).toBe(503);
+  });
+
+  it("returns 400 for malformed webhook JSON", async () => {
+    const env = makeEnv(new MemoryD1());
+    const req = new Request("https://x.test/telegram/webhook", {
+      method: "POST",
+      headers: { "X-Telegram-Bot-Api-Secret-Token": "webhook-secret" },
+      body: "{not json",
+    });
+    const res = await worker.fetch(req, env);
+    expect(res.status).toBe(400);
+  });
+
+  it("handles a feedback callback end-to-end via the Telegram API", async () => {
+    const db = new MemoryD1();
+    const repo = new Repo(db.asD1());
+    await seedAlert(repo, 1001, "Samsung 990 Pro 2TB SSD $149 @ Amazon AU");
+    const env = makeEnv(db);
+    const calls: Array<{ url: string; body: Record<string, unknown> }> = [];
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+        calls.push({ url: String(input), body: JSON.parse(String(init?.body ?? "{}")) });
+        return new Response(JSON.stringify({ ok: true, result: { message_id: 77 } }), {
+          status: 200,
+          headers: { "content-type": "application/json" },
+        });
+      }),
+    );
+
+    const res = await worker.fetch(webhookRequest(callbackUpdate("fb:like:1001")), env);
+    expect(res.status).toBe(200);
+    expect(await res.json()).toEqual({ ok: true, result: "feedback:like:1001" });
+
+    expect(calls.map((c) => c.url)).toEqual([
+      "https://api.telegram.org/bot123:test-token/answerCallbackQuery",
+      "https://api.telegram.org/bot123:test-token/editMessageText",
+    ]);
+    expect(calls[0].body).toMatchObject({ callback_query_id: "cb-1", text: "Saved: more like this 👍" });
+    expect(calls[1].body).toMatchObject({ chat_id: "12345", message_id: 77, parse_mode: "HTML" });
+    expect(String(calls[1].body.text)).toContain("Recorded: more deals like this");
+    expect(calls[1].body.reply_markup).toEqual({ inline_keyboard: [] });
+    expect((await repo.getFeedback(1001))?.signal).toBe("like");
+  });
+
+  it("handles a command message and ignores non-owner updates without calling Telegram", async () => {
+    const db = new MemoryD1();
+    const repo = new Repo(db.asD1());
+    await seedAlert(repo, 1002, "Samsung SSD $149 @ Amazon AU");
+    const env = makeEnv(db);
+    const fetchMock = vi.fn(async (input: RequestInfo | URL) => {
+      if (String(input).includes("getUpdates")) {
+        // not expected
+      }
+      return new Response(JSON.stringify({ ok: true, result: { message_id: 123 } }), {
+        status: 200,
+        headers: { "content-type": "application/json" },
+      });
+    });
+    vi.stubGlobal("fetch", fetchMock);
+
+    const res = await worker.fetch(webhookRequest(commandUpdate("/want Espresso machines")), env);
+    expect(res.status).toBe(200);
+    expect(await res.json()).toEqual({ ok: true, result: "command:want" });
+    expect((await repo.listPreferences()).want).toEqual(["Espresso machines"]);
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    const [url, init] = fetchMock.mock.calls[0] as unknown as [string, RequestInit];
+    expect(url).toBe("https://api.telegram.org/bot123:test-token/sendMessage");
+    expect(JSON.parse(String(init.body))).toMatchObject({ chat_id: "12345" });
+
+    fetchMock.mockClear();
+    const ignored = await worker.fetch(
+      webhookRequest(callbackUpdate("fb:like:1002", { fromId: 777, chatId: 777 })),
+      env,
+    );
+    expect(ignored.status).toBe(200);
+    expect(await ignored.json()).toEqual({ ok: true, result: "ignored:not_owner" });
+    expect(fetchMock).not.toHaveBeenCalled();
+    expect(await repo.getFeedback(1002)).toBeNull();
+  });
+});
+
+describe("admin routes", () => {
+  it("requires a configured ADMIN_KEY and matching bearer token", async () => {
+    const db = new MemoryD1();
+    const env = makeEnv(db);
+    expect((await worker.fetch(adminRequest("/admin/stats", null), env)).status).toBe(401);
+    expect((await worker.fetch(adminRequest("/admin/stats", "wrong"), env)).status).toBe(401);
+    const ok = await worker.fetch(adminRequest("/admin/stats", "admin-key"), env);
+    expect(ok.status).toBe(200);
+    expect(await ok.json()).toMatchObject({
+      ok: true,
+      stats: { deals_total: 0, feedback_total: 0, mutes_total: 0, preferences_total: 0 },
+    });
+
+    const disabledEnv = makeEnv(new MemoryD1(), { ADMIN_KEY: "" });
+    const disabled = await worker.fetch(adminRequest("/admin/stats", "admin-key"), disabledEnv);
+    expect(disabled.status).toBe(404);
+  });
+
+  it("runs a cycle manually via POST /admin/run", async () => {
+    const now = Math.floor(Date.now() / 1000);
+    const env = makeEnv(new MemoryD1());
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async () =>
+        new Response(
+          JSON.stringify({
+            timestamp: now - 10,
+            records: [
+              {
+                action: "Post",
+                type: "Deal",
+                title: "Samsung 990 Pro 2TB SSD $149 @ Amazon AU",
+                link: "/node/2001",
+                timestamp: now - 20,
+              },
+            ],
+          }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        ),
+      ),
+    );
+    const res = await worker.fetch(adminRequest("/admin/run", "admin-key", "POST"), env);
+    expect(res.status).toBe(200);
+    const body = (await res.json()) as { ok: boolean; summary: Record<string, unknown> };
+    expect(body.ok).toBe(true);
+    expect(body.summary).toMatchObject({
+      feed: "ok",
+      new_deals: 1,
+      classified: 1,
+      alerts_queued: 1,
+      classifier_errors: 0,
+    });
+  });
+
+  it("smoke test checks live feed reachability from Cloudflare and one AI classification", async () => {
+    const now = Math.floor(Date.now() / 1000);
+    const db = new MemoryD1();
+    const aiRun = vi.fn(async () => ({
+      response: JSON.stringify({ verdict: "alert", confidence: 0.88, match: 4, category: "electronics" }),
+      usage: { prompt_tokens: 640, completion_tokens: 24 },
+    }));
+    const env = makeEnv(db, { AI: { run: aiRun } });
+    const fetchMock = vi.fn(async () =>
+      new Response(
+        JSON.stringify({
+          timestamp: now,
+          records: [
+            {
+              action: "Post",
+              type: "Deal",
+              title: "Dell 27-inch 4K Monitor $399 @ JB Hi-Fi",
+              link: "/node/3001",
+              timestamp: now - 30,
+            },
+          ],
+        }),
+        { status: 200, headers: { "content-type": "application/json" } },
+      ),
+    );
+    vi.stubGlobal("fetch", fetchMock);
+
+    const res = await worker.fetch(adminRequest("/admin/smoke", "admin-key"), env);
+    expect(res.status).toBe(200);
+    const body = (await res.json()) as Record<string, any>;
+    expect(body.ok).toBe(true);
+    expect(body.feed).toMatchObject({ ok: true, records: 1, deals: 1 });
+    expect(body.ai).toMatchObject({
+      ok: true,
+      model: "@cf/test/model",
+      verdict: "alert",
+      confidence: 0.88,
+      match: 4,
+      category: "electronics",
+      input_tokens: 640,
+      output_tokens: 24,
+      sample_title: "Dell 27-inch 4K Monitor $399 @ JB Hi-Fi",
+    });
+    expect(aiRun).toHaveBeenCalledTimes(1);
+    const [model, inputs] = aiRun.mock.calls[0] as unknown as [string, Record<string, unknown>];
+    expect(model).toBe("@cf/test/model");
+    expect(Array.isArray(inputs.messages)).toBe(true);
+    // Smoke test must not pollute state tables.
+    const repo = new Repo(db.asD1());
+    expect((await repo.stats(now)).deals_total).toBe(0);
+  });
+
+  it("smoke test reports a failing feed with HTTP 502", async () => {
+    const env = makeEnv(new MemoryD1());
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async () => new Response("<html>Just a moment...</html>", { status: 200 })),
+    );
+    const res = await worker.fetch(adminRequest("/admin/smoke", "admin-key"), env);
+    expect(res.status).toBe(502);
+    const body = (await res.json()) as Record<string, any>;
+    expect(body.ok).toBe(false);
+    expect(body.feed.ok).toBe(false);
+    expect(body.feed.error).toContain("HTML instead of JSON");
+    expect(body.ai.ok).toBe(true);
+  });
+
+  it("sends a plain test message via /admin/test-telegram", async () => {
+    const env = makeEnv(new MemoryD1());
+    const fetchMock = vi.fn(async () =>
+      new Response(JSON.stringify({ ok: true, result: { message_id: 42 } }), {
+        status: 200,
+        headers: { "content-type": "application/json" },
+      }),
+    );
+    vi.stubGlobal("fetch", fetchMock);
+    const res = await worker.fetch(adminRequest("/admin/test-telegram", "admin-key", "POST"), env);
+    expect(res.status).toBe(200);
+    expect(await res.json()).toEqual({ ok: true });
+    const [url, init] = fetchMock.mock.calls[0] as unknown as [string, RequestInit];
+    expect(url).toBe("https://api.telegram.org/bot123:test-token/sendMessage");
+    expect(JSON.parse(String(init.body))).toMatchObject({ chat_id: "12345" });
+  });
+
+  it("returns 400 for test-telegram when Telegram is not configured", async () => {
+    const env = makeEnv(new MemoryD1(), { TELEGRAM_BOT_TOKEN: "" });
+    const res = await worker.fetch(adminRequest("/admin/test-telegram", "admin-key", "POST"), env);
+    expect(res.status).toBe(400);
+  });
+});

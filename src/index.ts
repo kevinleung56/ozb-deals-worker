@@ -1,0 +1,186 @@
+/** Worker entry point: fetch routes + scheduled cron handler. */
+import { handleTelegramUpdate } from "./bot";
+import { classifyDeal, type AiRunner } from "./classifier";
+import { loadConfig, type AppConfig } from "./config";
+import { buildShopperState } from "./learning";
+import { fetchLive } from "./ozbargain";
+import { defaultLogger, runCycle } from "./pipeline";
+import { Repo } from "./repo";
+import { TelegramClient, webhookSecretMatches } from "./telegram";
+import type { Env, TelegramUpdate } from "./types";
+import { extractMerchant, safeEqual } from "./util";
+
+function json(data: unknown, status = 200): Response {
+  return new Response(JSON.stringify(data), {
+    status,
+    headers: { "content-type": "application/json; charset=utf-8" },
+  });
+}
+
+function errorMessage(err: unknown): string {
+  return err instanceof Error ? err.message : String(err);
+}
+
+function nowSeconds(): number {
+  return Math.floor(Date.now() / 1000);
+}
+
+function adminAuthorized(request: Request, config: AppConfig): boolean {
+  if (!config.adminKey) return false;
+  const header = request.headers.get("authorization") ?? "";
+  if (!header.startsWith("Bearer ")) return false;
+  const token = header.slice(7).trim();
+  return token.length > 0 && safeEqual(token, config.adminKey);
+}
+
+function makeAi(env: Env): AiRunner {
+  return (model, inputs) =>
+    (env.AI as unknown as { run(m: string, i: unknown): Promise<unknown> }).run(model, inputs);
+}
+
+async function handleWebhook(request: Request, env: Env, config: AppConfig): Promise<Response> {
+  if (!config.telegramWebhookSecret) {
+    return json({ ok: false, error: "webhook not configured" }, 503);
+  }
+  const header = request.headers.get("x-telegram-bot-api-secret-token");
+  if (!webhookSecretMatches(header, config.telegramWebhookSecret)) {
+    return json({ ok: false }, 403);
+  }
+  if (!config.telegramBotToken) {
+    return json({ ok: false, error: "bot token not configured" }, 503);
+  }
+  let update: TelegramUpdate;
+  try {
+    update = (await request.json()) as TelegramUpdate;
+  } catch {
+    return json({ ok: false, error: "invalid JSON" }, 400);
+  }
+  if (typeof update !== "object" || update === null) {
+    return json({ ok: false, error: "invalid update" }, 400);
+  }
+
+  const ctx = {
+    repo: new Repo(env.DB),
+    telegram: new TelegramClient(config.telegramBotToken),
+    config,
+    now: nowSeconds(),
+    log: defaultLogger,
+  };
+  try {
+    const result = await handleTelegramUpdate(update, ctx);
+    return json({ ok: true, result });
+  } catch (err) {
+    defaultLogger("error", "telegram update failed", { error: errorMessage(err) });
+    return json({ ok: false, error: "update failed" }, 500);
+  }
+}
+
+async function runSmoke(env: Env, config: AppConfig): Promise<Record<string, unknown>> {
+  const now = nowSeconds();
+  const feedStarted = Date.now();
+  let sampleTitle = "Samsung 990 Pro 2TB NVMe SSD $149 Delivered @ Amazon AU";
+  let feed: Record<string, unknown>;
+  try {
+    const live = await fetchLive(config.liveUrl, now - 180, { timeoutMs: config.feedTimeoutMs });
+    const deals = live.records.filter((r) => r.dealType === "Deal" && r.action === "Post");
+    if (deals.length > 0) sampleTitle = deals[deals.length - 1].title;
+    feed = {
+      ok: true,
+      ms: Date.now() - feedStarted,
+      timestamp: live.timestamp,
+      records: live.records.length,
+      deals: deals.length,
+      sample_titles: deals.slice(-3).map((d) => d.title),
+    };
+  } catch (err) {
+    feed = { ok: false, ms: Date.now() - feedStarted, error: errorMessage(err) };
+  }
+
+  let ai: Record<string, unknown>;
+  try {
+    const result = await classifyDeal({
+      ai: makeAi(env),
+      model: config.classifierModel,
+      shopperState: buildShopperState({ profile: config.profile }),
+      deal: { title: sampleTitle, merchant: extractMerchant(sampleTitle) },
+      now,
+    });
+    ai = {
+      ok: true,
+      model: config.classifierModel,
+      latency_ms: result.latencyMs,
+      input_tokens: result.inputTokens,
+      output_tokens: result.outputTokens,
+      verdict: result.verdict,
+      confidence: result.confidence,
+      match: result.matchScore,
+      category: result.category,
+      sample_title: sampleTitle,
+    };
+  } catch (err) {
+    ai = { ok: false, model: config.classifierModel, error: errorMessage(err), sample_title: sampleTitle };
+  }
+
+  return { ok: feed.ok === true && ai.ok === true, feed, ai };
+}
+
+async function handleAdmin(request: Request, env: Env, config: AppConfig, path: string): Promise<Response> {
+  if (!config.adminKey) return json({ ok: false, error: "not found" }, 404);
+  if (!adminAuthorized(request, config)) {
+    return json({ ok: false, error: "unauthorized" }, 401);
+  }
+
+  if (path === "/admin/run" && request.method === "POST") {
+    const summary = await runCycle(env, nowSeconds(), { config });
+    return json({ ok: true, summary });
+  }
+  if (path === "/admin/stats" && request.method === "GET") {
+    const repo = new Repo(env.DB);
+    return json({ ok: true, stats: await repo.stats(nowSeconds()) });
+  }
+  if (path === "/admin/smoke" && (request.method === "GET" || request.method === "POST")) {
+    const result = await runSmoke(env, config);
+    return json(result, result.ok === true ? 200 : 502);
+  }
+  if (path === "/admin/test-telegram" && request.method === "POST") {
+    if (!config.telegramBotToken || !config.telegramChatId) {
+      return json({ ok: false, error: "Telegram is not configured" }, 400);
+    }
+    try {
+      const tg = new TelegramClient(config.telegramBotToken);
+      await tg.sendText(config.telegramChatId, "ozb-deals test ✅ Telegram is wired up. Send /help for commands.");
+      return json({ ok: true });
+    } catch (err) {
+      return json({ ok: false, error: errorMessage(err) }, 502);
+    }
+  }
+  return json({ ok: false, error: "not found" }, 404);
+}
+
+export default {
+  async fetch(request: Request, env: Env): Promise<Response> {
+    const url = new URL(request.url);
+    const path = url.pathname.replace(/\/+$/, "") || "/";
+
+    if ((path === "/" || path === "/health") && request.method === "GET") {
+      return json({ ok: true, service: "ozb-deals-worker" });
+    }
+    const config = loadConfig(env);
+    if (path === "/telegram/webhook" && request.method === "POST") {
+      return handleWebhook(request, env, config);
+    }
+    if (path.startsWith("/admin/")) {
+      return handleAdmin(request, env, config, path);
+    }
+    return json({ ok: false, error: "not found" }, 404);
+  },
+
+  async scheduled(controller: ScheduledController, env: Env, ctx: ExecutionContext): Promise<void> {
+    const now = Math.floor((controller.scheduledTime || Date.now()) / 1000);
+    ctx.waitUntil(
+      runCycle(env, now)
+        .then((summary) => defaultLogger("info", "cycle complete", { ...summary }))
+        .catch((err) => defaultLogger("error", "cycle crashed", { error: errorMessage(err) })),
+    );
+  },
+} satisfies ExportedHandler<Env>;

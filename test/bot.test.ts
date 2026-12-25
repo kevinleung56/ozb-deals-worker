@@ -1,0 +1,253 @@
+import { describe, expect, it } from "vitest";
+import { handleTelegramUpdate, HELP_TEXT, isOwnerUpdate, type BotContext } from "../src/bot";
+import { Repo } from "../src/repo";
+import type { TelegramClient } from "../src/telegram";
+import { callbackUpdate, commandUpdate, FakeTelegram, makeConfig, MemoryD1 } from "./helpers";
+
+const NOW = 1_800_000_000;
+
+async function seedAlert(repo: Repo, nodeId: number, title: string, now = NOW, category = "electronics") {
+  await repo.upsertLiveDeal(
+    {
+      nodeId,
+      title,
+      permalink: `https://www.ozbargain.com.au/node/${nodeId}`,
+      dealType: "Deal",
+      action: "Post",
+      postedTs: now - 60,
+      author: "",
+    },
+    now - 60,
+  );
+  await repo.saveClassification(
+    nodeId,
+    {
+      verdict: "alert",
+      confidence: 0.92,
+      matchScore: 4,
+      category,
+      model: "test-model",
+      latencyMs: 100,
+      inputTokens: 100,
+      outputTokens: 20,
+      raw: {},
+    },
+    now - 50,
+  );
+}
+
+async function setup() {
+  const db = new MemoryD1();
+  const repo = new Repo(db.asD1());
+  const telegram = new FakeTelegram();
+  const config = makeConfig();
+  const ctxFor = (now = NOW): BotContext => ({
+    repo,
+    telegram: telegram as unknown as TelegramClient,
+    config,
+    now,
+    log: () => undefined,
+  });
+  return { db, repo, telegram, config, ctxFor };
+}
+
+describe("isOwnerUpdate", () => {
+  it("requires the owner from id and private chat id", () => {
+    expect(isOwnerUpdate(callbackUpdate("fb:like:1"), "12345")).toBe(true);
+    expect(isOwnerUpdate(callbackUpdate("fb:like:1", { fromId: 9 }), "12345")).toBe(false);
+    expect(isOwnerUpdate(callbackUpdate("fb:like:1", { chatId: 9 }), "12345")).toBe(false);
+    expect(isOwnerUpdate(commandUpdate("/help"), "12345")).toBe(true);
+    expect(isOwnerUpdate(commandUpdate("/help", { chatId: -100 }), "12345")).toBe(false);
+    expect(isOwnerUpdate(commandUpdate("/help"), "")).toBe(false);
+    expect(isOwnerUpdate({}, "12345")).toBe(false);
+  });
+});
+
+describe("feedback buttons", () => {
+  it("records a like, answers the callback, edits the message and feeds learning", async () => {
+    const { repo, telegram, ctxFor } = await setup();
+    await seedAlert(repo, 1001, "Samsung 990 Pro 2TB SSD $149 @ Amazon AU");
+
+    const result = await handleTelegramUpdate(callbackUpdate("fb:like:1001"), ctxFor());
+    expect(result).toBe("feedback:like:1001");
+    expect(telegram.answers).toEqual([{ id: "cb-1", text: "Saved: more like this 👍" }]);
+    expect(telegram.edits).toHaveLength(1);
+    expect(telegram.edits[0]).toMatchObject({ chatId: "12345", messageId: 77 });
+    expect(telegram.edits[0].ctx.nodeId).toBe(1001);
+    expect(telegram.edits[0].footer).toContain("Recorded: more deals like this");
+    expect((await repo.getFeedback(1001))?.signal).toBe("like");
+
+    const learned = await repo.getLearnedContext(NOW);
+    expect(learned.likedExamples).toEqual(["Samsung 990 Pro 2TB SSD $149 @ Amazon AU"]);
+    expect(learned.dislikedExamples).toEqual([]);
+  });
+
+  it("records a dislike and upserts when the same deal is tapped again", async () => {
+    const { db, repo, telegram, ctxFor } = await setup();
+    await seedAlert(repo, 1002, "Sony A7C II Camera $2,388 @ Harvey Norman");
+
+    await handleTelegramUpdate(callbackUpdate("fb:nope:1002", { callbackId: "cb-1" }), ctxFor());
+    await handleTelegramUpdate(callbackUpdate("fb:like:1002", { callbackId: "cb-2" }), ctxFor(NOW + 5));
+
+    const rows = await db.prepare("SELECT node_id, signal, created_at FROM feedback").all<Record<string, unknown>>();
+    expect(rows.results).toEqual([{ node_id: 1002, signal: "like", created_at: NOW + 5 }]);
+    expect(telegram.answers.map((a) => a.text)).toEqual(["Saved: not for me 👎", "Saved: more like this 👍"]);
+    const learned = await repo.getLearnedContext(NOW + 10);
+    expect(learned.likedExamples).toEqual(["Sony A7C II Camera $2,388 @ Harvey Norman"]);
+    expect(learned.dislikedExamples).toEqual([]);
+  });
+
+  it("records a mute button tap and adds the store to the mute list", async () => {
+    const { repo, telegram, ctxFor } = await setup();
+    await seedAlert(repo, 1003, "Dyson V15 Vacuum $899 @ Harvey Norman");
+
+    const result = await handleTelegramUpdate(callbackUpdate("fb:mute:1003"), ctxFor());
+    expect(result).toBe("feedback:mute:1003");
+    expect(telegram.answers[0].text).toBe("Muting Harvey Norman 🔕");
+    expect(telegram.edits[0].footer).toContain("Recorded: muting Harvey Norman");
+    expect(await repo.isMuted("Harvey Norman")).toBe(true);
+    expect((await repo.listMutes()).map((m) => m.merchant)).toEqual(["Harvey Norman"]);
+    expect((await repo.getFeedback(1003))?.signal).toBe("mute");
+    expect((await repo.getLearnedContext(NOW)).dislikedExamples).toEqual(["Dyson V15 Vacuum $899 @ Harvey Norman"]);
+  });
+
+  it("rejects bad callback data, missing deals and mute-without-store", async () => {
+    const { repo, telegram, ctxFor } = await setup();
+    await seedAlert(repo, 1004, "Free sample with no store");
+
+    expect(await handleTelegramUpdate(callbackUpdate("garbage"), ctxFor())).toBe("callback:unknown");
+    expect(await handleTelegramUpdate(callbackUpdate("fb:like:999999"), ctxFor())).toBe("callback:missing_deal");
+    expect(await handleTelegramUpdate(callbackUpdate("fb:mute:1004"), ctxFor())).toBe("callback:no_merchant");
+
+    expect(telegram.answers.map((a) => a.text)).toEqual([
+      "Unsupported action",
+      "Deal not found",
+      "No store to mute for this deal",
+    ]);
+    expect(telegram.edits).toHaveLength(0);
+    expect(await repo.getFeedback(1004)).toBeNull();
+    expect(await repo.listMutes()).toEqual([]);
+  });
+
+  it("ignores updates that are not from the owner", async () => {
+    const { repo, telegram, ctxFor } = await setup();
+    await seedAlert(repo, 1005, "Samsung SSD $149 @ Amazon AU");
+
+    const cb = await handleTelegramUpdate(
+      callbackUpdate("fb:like:1005", { fromId: 999, chatId: 999 }),
+      ctxFor(),
+    );
+    expect(cb).toBe("ignored:not_owner");
+    const cmd = await handleTelegramUpdate(commandUpdate("/mute Amazon", { fromId: 999, chatId: 999 }), ctxFor());
+    expect(cmd).toBe("ignored:not_owner");
+
+    expect(telegram.answers).toHaveLength(0);
+    expect(telegram.edits).toHaveLength(0);
+    expect(telegram.texts).toHaveLength(0);
+    expect(await repo.getFeedback(1005)).toBeNull();
+    expect(await repo.listMutes()).toEqual([]);
+  });
+});
+
+describe("Telegram commands", () => {
+  it("handles /help and /start", async () => {
+    const { telegram, ctxFor } = await setup();
+    expect(await handleTelegramUpdate(commandUpdate("/help"), ctxFor())).toBe("command:help");
+    expect(await handleTelegramUpdate(commandUpdate("/start@ozb_deals_bot"), ctxFor())).toBe("command:start");
+    expect(telegram.texts).toHaveLength(2);
+    expect(telegram.texts[0].text).toBe(HELP_TEXT);
+    expect(telegram.texts[0].text).toContain("/want <text>");
+    expect(telegram.texts[0].chatId).toBe("12345");
+  });
+
+  it("manages wants and avoids", async () => {
+    const { repo, telegram, ctxFor } = await setup();
+    await handleTelegramUpdate(commandUpdate("/want 4K monitors"), ctxFor());
+    await handleTelegramUpdate(commandUpdate("/want 4K MONITORS"), ctxFor());
+    await handleTelegramUpdate(commandUpdate("/want"), ctxFor());
+    await handleTelegramUpdate(commandUpdate("/avoid Air fryers"), ctxFor());
+    await handleTelegramUpdate(commandUpdate("/unavoid air fryers"), ctxFor());
+    await handleTelegramUpdate(commandUpdate("/unavoid air fryers"), ctxFor());
+    await handleTelegramUpdate(commandUpdate("/prefs"), ctxFor());
+
+    expect((await repo.listPreferences()).want).toEqual(["4K monitors"]);
+    const replies = telegram.texts.map((t) => t.text);
+    expect(replies[0]).toBe("Added to wants: 4K monitors");
+    expect(replies[1]).toBe("Already in wants: 4K MONITORS");
+    expect(replies[2]).toBe("Usage: /want <something you want>");
+    expect(replies[3]).toBe("Added to avoids: Air fryers");
+    expect(replies[4]).toBe("Removed from avoids: air fryers");
+    expect(replies[5]).toBe("Not found in avoids: air fryers");
+    expect(replies[6]).toContain("Added wants: 4K monitors");
+    expect(replies[6]).toContain("Added avoids: (none)");
+  });
+
+  it("caps each preference list at 30 entries", async () => {
+    const { telegram, ctxFor } = await setup();
+    for (let i = 0; i < 30; i++) {
+      await handleTelegramUpdate(commandUpdate(`/avoid filler ${i}`), ctxFor());
+    }
+    await handleTelegramUpdate(commandUpdate("/avoid one too many"), ctxFor());
+    expect(telegram.texts[29].text).toBe("Added to avoids: filler 29");
+    expect(telegram.texts[30].text).toContain("Your avoids list is full (30)");
+  });
+
+  it("mutes, lists and unmutes stores", async () => {
+    const { repo, telegram, ctxFor } = await setup();
+    await handleTelegramUpdate(commandUpdate("/mute Kogan"), ctxFor());
+    expect(await repo.isMuted("kogan")).toBe(true);
+    await handleTelegramUpdate(commandUpdate("/mutes"), ctxFor());
+    await handleTelegramUpdate(commandUpdate("/unmute KOGAN"), ctxFor());
+    await handleTelegramUpdate(commandUpdate("/unmute Kogan"), ctxFor());
+    await handleTelegramUpdate(commandUpdate("/mute"), ctxFor());
+    await handleTelegramUpdate(commandUpdate("/mutes"), ctxFor());
+
+    const replies = telegram.texts.map((t) => t.text);
+    expect(replies[0]).toContain("Muted store: Kogan");
+    expect(replies[1]).toBe("Muted stores:\n• Kogan");
+    expect(replies[2]).toBe("Unmuted store: KOGAN");
+    expect(replies[3]).toBe("Not in the mute list: Kogan");
+    expect(replies[4]).toContain("Usage: /mute <store name>");
+    expect(replies[5]).toBe("No muted stores.");
+  });
+
+  it("undoes the most recent feedback and un-mutes stores muted by button", async () => {
+    const { repo, telegram, ctxFor } = await setup();
+    expect(await handleTelegramUpdate(commandUpdate("/undo"), ctxFor())).toBe("command:undo");
+    expect(telegram.texts[0].text).toBe("Nothing to undo.");
+
+    await seedAlert(repo, 1006, "Samsung 990 Pro 2TB SSD $149 @ Amazon AU");
+    await handleTelegramUpdate(callbackUpdate("fb:like:1006"), ctxFor(NOW));
+    await handleTelegramUpdate(commandUpdate("/undo"), ctxFor(NOW + 10));
+    expect(await repo.getFeedback(1006)).toBeNull();
+    expect(telegram.texts[1].text).toBe(
+      'Undid last feedback: 👍 more like this on "Samsung 990 Pro 2TB SSD $149 @ Amazon AU".',
+    );
+
+    await seedAlert(repo, 1007, "Dyson V15 Vacuum $899 @ Harvey Norman");
+    await handleTelegramUpdate(callbackUpdate("fb:mute:1007"), ctxFor(NOW + 20));
+    expect(await repo.isMuted("Harvey Norman")).toBe(true);
+    await handleTelegramUpdate(commandUpdate("/undo"), ctxFor(NOW + 30));
+    expect(await repo.getFeedback(1007)).toBeNull();
+    expect(await repo.isMuted("Harvey Norman")).toBe(false);
+    expect(telegram.texts[2].text).toContain("Undid last feedback: 🔕 mute store");
+    expect(telegram.texts[2].text).toContain("Also unmuted Harvey Norman.");
+  });
+
+  it("reports stats and handles unknown commands and plain text", async () => {
+    const { repo, telegram, ctxFor } = await setup();
+    await seedAlert(repo, 1010, "Samsung SSD $149 @ Amazon AU");
+    await handleTelegramUpdate(callbackUpdate("fb:like:1010"), ctxFor());
+    await handleTelegramUpdate(commandUpdate("/stats"), ctxFor());
+    const stats = telegram.texts[0].text;
+    expect(stats).toContain("ozb-deals stats");
+    expect(stats).toContain("Deals: 1 (unclassified: 0)");
+    expect(stats).toContain("Verdicts: alert 1");
+    expect(stats).toContain("Feedback: 1 · Mutes: 0 · Preferences: 0");
+
+    await handleTelegramUpdate(commandUpdate("/frobnicate"), ctxFor());
+    expect(telegram.texts[1].text).toContain("Unknown command /frobnicate");
+    expect(await handleTelegramUpdate(commandUpdate("hello there"), ctxFor())).toBe("ignored");
+    expect(telegram.texts).toHaveLength(2);
+  });
+});

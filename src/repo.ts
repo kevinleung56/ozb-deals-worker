@@ -1,0 +1,672 @@
+/** D1 persistence layer (plain SQL over the SQLite-compatible D1 binding). */
+import type {
+  AlertContext,
+  ClassificationResult,
+  DealRow,
+  DueNotification,
+  FeedbackSignal,
+  LearnedContext,
+  LiveRecord,
+  Verdict,
+} from "./types";
+import { extractMerchant, merchantKey } from "./util";
+import {
+  formatCategoryNotes,
+  formatMerchantNotes,
+  type CategoryStat,
+  type MerchantStat,
+} from "./learning";
+
+export interface FeedbackRow {
+  id: number;
+  node_id: number;
+  signal: FeedbackSignal;
+  created_at: number;
+}
+
+export interface FeedbackWithDeal extends FeedbackRow {
+  title: string;
+  merchant: string;
+}
+
+export interface MuteRow {
+  merchant_key: string;
+  merchant: string;
+  created_at: number;
+}
+
+export const MAX_PREFERENCES_PER_KIND = 30;
+
+// Keep D1 batches modest; every batch() call is one round trip / subrequest.
+export const UPSERT_BATCH_SIZE = 50;
+
+export interface ClassifierInputs {
+  want: string[];
+  avoid: string[];
+  learned: LearnedContext;
+  mutedKeys: Set<string>;
+}
+
+function rowsOf<T>(result: D1Result<T> | undefined): T[] {
+  return result?.results ?? [];
+}
+
+export class Repo {
+  constructor(private readonly db: D1Database) {}
+
+  // -------------------------------------------------------------------- kv
+  async getKV(key: string): Promise<string | null> {
+    const row = await this.db.prepare("SELECT value FROM kv WHERE key = ?").bind(key).first<{ value: string }>();
+    return row ? row.value : null;
+  }
+
+  async setKV(key: string, value: string): Promise<void> {
+    await this.db
+      .prepare(
+        "INSERT INTO kv (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+      )
+      .bind(key, String(value))
+      .run();
+  }
+
+  async deleteKV(key: string): Promise<void> {
+    await this.db.prepare("DELETE FROM kv WHERE key = ?").bind(key).run();
+  }
+
+  async getIntKV(key: string): Promise<number | null> {
+    const raw = await this.getKV(key);
+    if (raw === null) return null;
+    const n = Number(raw);
+    return Number.isFinite(n) ? Math.floor(n) : null;
+  }
+
+  /** Best-effort single-flight guard for overlapping cron invocations. */
+  async acquireCycleLock(now: number, ttlSeconds: number): Promise<boolean> {
+    const last = await this.getIntKV("cycle_lock");
+    if (last !== null && last > 0 && now - last < ttlSeconds) return false;
+    await this.setKV("cycle_lock", String(now));
+    return true;
+  }
+
+  async releaseCycleLock(): Promise<void> {
+    await this.setKV("cycle_lock", "0");
+  }
+
+  // ----------------------------------------------------------------- deals
+  async getDeal(nodeId: number): Promise<DealRow | null> {
+    return this.db.prepare("SELECT * FROM deals WHERE node_id = ?").bind(nodeId).first<DealRow>();
+  }
+
+  private dealInsertStatement(rec: LiveRecord, now: number): D1PreparedStatement {
+    return this.db
+      .prepare(
+        `INSERT INTO deals (node_id, title, permalink, deal_type, action, posted_ts, first_seen_at, merchant)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+         ON CONFLICT(node_id) DO NOTHING`,
+      )
+      .bind(
+        rec.nodeId,
+        rec.title,
+        rec.permalink,
+        rec.dealType,
+        rec.action,
+        rec.postedTs || null,
+        now,
+        extractMerchant(rec.title),
+      );
+  }
+
+  /** Insert or ignore one deal. Returns true when it is new. */
+  async upsertLiveDeal(rec: LiveRecord, now: number): Promise<boolean> {
+    const res = await this.dealInsertStatement(rec, now).run();
+    return Number(res.meta?.changes ?? 0) > 0;
+  }
+
+  /**
+   * Insert a feed batch in as few D1 calls as possible. Returns the records that
+   * were newly created (existing conflict-ignored rows are not refreshed).
+   */
+  async upsertLiveDeals(records: LiveRecord[], now: number): Promise<LiveRecord[]> {
+    const inserted: LiveRecord[] = [];
+    for (let i = 0; i < records.length; i += UPSERT_BATCH_SIZE) {
+      const chunk = records.slice(i, i + UPSERT_BATCH_SIZE);
+      const results = await this.db.batch(chunk.map((rec) => this.dealInsertStatement(rec, now)));
+      results.forEach((res, idx) => {
+        if (Number(res?.meta?.changes ?? 0) > 0) inserted.push(chunk[idx]);
+      });
+    }
+    return inserted;
+  }
+
+  /**
+   * Deals still awaiting classification, oldest first. Deals that already failed
+   * a classifier call move behind fresh deals so one bad title cannot block the
+   * queue (they are still retried and age out via maxAlertAgeSeconds).
+   */
+  async unclassifiedDeals(limit: number): Promise<DealRow[]> {
+    const res = await this.db
+      .prepare(
+        `SELECT d.* FROM deals d
+         LEFT JOIN classifications c ON c.node_id = d.node_id
+         WHERE c.node_id IS NULL AND d.expired = 0
+         ORDER BY (
+           SELECT COUNT(*) FROM classifier_calls cc WHERE cc.node_id = d.node_id AND cc.ok = 0
+         ) ASC, COALESCE(d.posted_ts, d.first_seen_at) ASC, d.node_id ASC
+         LIMIT ?`,
+      )
+      .bind(limit)
+      .all<DealRow>();
+    return res.results ?? [];
+  }
+
+  // -------------------------------------------------------- classifications
+  private classificationStatement(
+    nodeId: number,
+    result: ClassificationResult,
+    now: number,
+  ): D1PreparedStatement {
+    return this.db
+      .prepare(
+        `INSERT INTO classifications (
+           node_id, verdict, verdict_confidence, category, match_score, match_confidence,
+           model, latency_ms, input_tokens, output_tokens, raw, classified_at
+         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+         ON CONFLICT(node_id) DO UPDATE SET
+           verdict = excluded.verdict,
+           verdict_confidence = excluded.verdict_confidence,
+           category = excluded.category,
+           match_score = excluded.match_score,
+           match_confidence = excluded.match_confidence,
+           model = excluded.model,
+           latency_ms = excluded.latency_ms,
+           input_tokens = excluded.input_tokens,
+           output_tokens = excluded.output_tokens,
+           raw = excluded.raw,
+           classified_at = excluded.classified_at`,
+      )
+      .bind(
+        nodeId,
+        result.verdict,
+        Number(result.confidence) || 0,
+        result.category || "other",
+        Number(result.matchScore) || 0,
+        Number(result.confidence) || 0,
+        result.model || "",
+        Math.round(Number(result.latencyMs) || 0),
+        Math.round(Number(result.inputTokens) || 0),
+        Math.round(Number(result.outputTokens) || 0),
+        JSON.stringify(result.raw ?? null),
+        now,
+      );
+  }
+
+  async saveClassification(nodeId: number, result: ClassificationResult, now: number): Promise<void> {
+    await this.classificationStatement(nodeId, result, now).run();
+  }
+
+  private classifierCallStatement(
+    nodeId: number | null,
+    calledAt: number,
+    ok: boolean,
+    latencyMs: number | null,
+    inputTokens: number | null,
+    outputTokens: number | null,
+    error: string | null,
+  ): D1PreparedStatement {
+    return this.db
+      .prepare(
+        `INSERT INTO classifier_calls (node_id, called_at, ok, latency_ms, input_tokens, output_tokens, error)
+         VALUES (?, ?, ?, ?, ?, ?, ?)`,
+      )
+      .bind(
+        nodeId,
+        calledAt,
+        ok ? 1 : 0,
+        latencyMs,
+        inputTokens,
+        outputTokens,
+        error ? error.slice(0, 500) : null,
+      );
+  }
+
+  async markStale(nodeId: number, now: number): Promise<void> {
+    await this.db
+      .prepare(
+        `INSERT INTO classifications (node_id, verdict, model, classified_at)
+         VALUES (?, 'stale', 'age_filter', ?)
+         ON CONFLICT(node_id) DO NOTHING`,
+      )
+      .bind(nodeId, now)
+      .run();
+  }
+
+  async recordClassifierCall(
+    nodeId: number | null,
+    calledAt: number,
+    ok: boolean,
+    latencyMs: number | null = null,
+    inputTokens: number | null = null,
+    outputTokens: number | null = null,
+    error: string | null = null,
+  ): Promise<void> {
+    await this.classifierCallStatement(nodeId, calledAt, ok, latencyMs, inputTokens, outputTokens, error).run();
+  }
+
+  private enqueueNotificationStatement(nodeId: number, now: number): D1PreparedStatement {
+    return this.db
+      .prepare(
+        `INSERT INTO notifications (node_id, status, attempts, created_at, next_attempt_ts)
+         VALUES (?, 'pending', 0, ?, ?)
+         ON CONFLICT(node_id) DO NOTHING`,
+      )
+      .bind(nodeId, now, now);
+  }
+
+  /**
+   * Persist one successful classification (call log + verdict + optional queue
+   * entry) in a single D1 batch, so each deal costs one subrequest here.
+   */
+  async saveClassificationOutcome(
+    nodeId: number,
+    result: ClassificationResult,
+    now: number,
+    call: { latencyMs: number | null; inputTokens: number | null; outputTokens: number | null },
+    queueNotification: boolean,
+  ): Promise<void> {
+    const statements = [
+      this.classifierCallStatement(
+        nodeId,
+        now,
+        true,
+        call.latencyMs,
+        call.inputTokens,
+        call.outputTokens,
+        null,
+      ),
+      this.classificationStatement(nodeId, result, now),
+    ];
+    if (queueNotification) statements.push(this.enqueueNotificationStatement(nodeId, now));
+    await this.db.batch(statements);
+  }
+
+  // ---------------------------------------------------------- notifications
+  async enqueueNotification(nodeId: number, now: number): Promise<void> {
+    await this.enqueueNotificationStatement(nodeId, now).run();
+  }
+
+  /**
+   * Due pending notifications joined with their deal/classification so the
+   * flush loop needs no extra lookups per message (one D1 query total).
+   */
+  async dueNotificationsWithContext(now: number, limit: number): Promise<DueNotification[]> {
+    const res = await this.db
+      .prepare(
+        `SELECT n.node_id AS node_id, n.attempts AS attempts,
+                COALESCE(d.expired, 0) AS expired,
+                d.title AS title, d.permalink AS permalink, d.merchant AS merchant, d.posted_ts AS posted_ts,
+                c.verdict AS verdict, c.verdict_confidence AS verdict_confidence,
+                c.category AS category, c.match_score AS match_score
+         FROM notifications n
+         LEFT JOIN deals d ON d.node_id = n.node_id
+         LEFT JOIN classifications c ON c.node_id = n.node_id
+         WHERE n.status = 'pending' AND n.next_attempt_ts <= ?
+         ORDER BY n.created_at ASC, n.node_id ASC
+         LIMIT ?`,
+      )
+      .bind(now, limit)
+      .all<{
+        node_id: number;
+        attempts: number;
+        expired: number;
+        title: string | null;
+        permalink: string | null;
+        merchant: string | null;
+        posted_ts: number | null;
+        verdict: Verdict | null;
+        verdict_confidence: number | null;
+        category: string | null;
+        match_score: number | null;
+      }>();
+    return rowsOf(res).map((row) => {
+      const ctx: AlertContext | null =
+        row.verdict && row.title !== null
+          ? {
+              nodeId: Number(row.node_id),
+              title: row.title,
+              permalink: row.permalink ?? "",
+              merchant: row.merchant ?? "",
+              verdict: row.verdict,
+              confidence: Number(row.verdict_confidence ?? 0),
+              category: row.category ?? "",
+              matchScore: Number(row.match_score ?? 0),
+              postedTs: row.posted_ts ?? null,
+            }
+          : null;
+      return {
+        nodeId: Number(row.node_id),
+        attempts: Number(row.attempts ?? 0),
+        expired: Number(row.expired) === 1,
+        ctx,
+      };
+    });
+  }
+
+  async countSentSince(ts: number): Promise<number> {
+    const row = await this.db
+      .prepare("SELECT COUNT(*) AS n FROM notifications WHERE status = 'sent' AND sent_at >= ?")
+      .bind(ts)
+      .first<{ n: number }>();
+    return Number(row?.n ?? 0);
+  }
+
+  async getAlertContext(nodeId: number): Promise<AlertContext | null> {
+    const row = await this.db
+      .prepare(
+        `SELECT d.node_id, d.title, d.permalink, d.merchant, d.posted_ts,
+                c.verdict, c.verdict_confidence, c.category, c.match_score
+         FROM deals d
+         JOIN classifications c ON c.node_id = d.node_id
+         WHERE d.node_id = ?`,
+      )
+      .bind(nodeId)
+      .first<{
+        node_id: number;
+        title: string;
+        permalink: string;
+        merchant: string;
+        posted_ts: number | null;
+        verdict: Verdict;
+        verdict_confidence: number;
+        category: string;
+        match_score: number;
+      }>();
+    if (!row) return null;
+    return {
+      nodeId: Number(row.node_id),
+      title: row.title ?? "",
+      permalink: row.permalink ?? "",
+      merchant: row.merchant ?? "",
+      verdict: row.verdict,
+      confidence: Number(row.verdict_confidence ?? 0),
+      category: row.category ?? "",
+      matchScore: Number(row.match_score ?? 0),
+      postedTs: row.posted_ts ?? null,
+    };
+  }
+
+  async markNotificationSent(nodeId: number, now: number, messageId: number | null): Promise<void> {
+    await this.db
+      .prepare(
+        `UPDATE notifications
+         SET status = 'sent', sent_at = ?, attempts = attempts + 1, message_id = ?, error = NULL
+         WHERE node_id = ?`,
+      )
+      .bind(now, messageId, nodeId)
+      .run();
+  }
+
+  async markNotificationRetry(nodeId: number, attempts: number, nextAttemptTs: number, error: string): Promise<void> {
+    await this.db
+      .prepare("UPDATE notifications SET attempts = ?, next_attempt_ts = ?, error = ? WHERE node_id = ?")
+      .bind(attempts, nextAttemptTs, error.slice(0, 500), nodeId)
+      .run();
+  }
+
+  async markNotificationFailed(nodeId: number, attempts: number, error: string): Promise<void> {
+    await this.db
+      .prepare("UPDATE notifications SET status = 'failed', attempts = ?, error = ? WHERE node_id = ?")
+      .bind(attempts, error.slice(0, 500), nodeId)
+      .run();
+  }
+
+  async markNotificationSuppressed(nodeId: number, reason: string): Promise<void> {
+    await this.db
+      .prepare("UPDATE notifications SET status = 'suppressed', error = ? WHERE node_id = ?")
+      .bind(reason.slice(0, 200), nodeId)
+      .run();
+  }
+
+  // --------------------------------------------------------------- feedback
+  async upsertFeedback(nodeId: number, signal: FeedbackSignal, now: number): Promise<void> {
+    await this.db
+      .prepare(
+        `INSERT INTO feedback (node_id, signal, created_at) VALUES (?, ?, ?)
+         ON CONFLICT(node_id) DO UPDATE SET signal = excluded.signal, created_at = excluded.created_at`,
+      )
+      .bind(nodeId, signal, now)
+      .run();
+  }
+
+  async getFeedback(nodeId: number): Promise<FeedbackRow | null> {
+    return this.db
+      .prepare("SELECT id, node_id, signal, created_at FROM feedback WHERE node_id = ?")
+      .bind(nodeId)
+      .first<FeedbackRow>();
+  }
+
+  async getLatestFeedbackWithDeal(): Promise<FeedbackWithDeal | null> {
+    return this.db
+      .prepare(
+        `SELECT f.id, f.node_id, f.signal, f.created_at,
+                COALESCE(d.title, '') AS title, COALESCE(d.merchant, '') AS merchant
+         FROM feedback f
+         LEFT JOIN deals d ON d.node_id = f.node_id
+         ORDER BY f.created_at DESC, f.id DESC
+         LIMIT 1`,
+      )
+      .first<FeedbackWithDeal>();
+  }
+
+  async deleteFeedback(id: number): Promise<void> {
+    await this.db.prepare("DELETE FROM feedback WHERE id = ?").bind(id).run();
+  }
+
+  /**
+   * Everything the classifier prompt needs (prefs, feedback examples, learned
+   * notes, muted keys) loaded in one D1 batch = one subrequest.
+   */
+  async loadClassifierInputs(now: number, exampleLimit = 4, notesLimit = 3): Promise<ClassifierInputs> {
+    const since = now - 30 * 86400;
+    const [prefsRes, likesRes, dislikesRes, merchantsRes, categoriesRes, mutesRes] = await this.db.batch([
+      this.db.prepare("SELECT kind, text FROM preferences ORDER BY created_at ASC, id ASC"),
+      this.db
+        .prepare(
+          `SELECT d.title AS title FROM feedback f
+           JOIN deals d ON d.node_id = f.node_id
+           WHERE f.signal = 'like'
+           ORDER BY f.created_at DESC, f.id DESC LIMIT ?`,
+        )
+        .bind(exampleLimit),
+      this.db
+        .prepare(
+          `SELECT d.title AS title FROM feedback f
+           JOIN deals d ON d.node_id = f.node_id
+           WHERE f.signal IN ('nope', 'mute')
+           ORDER BY f.created_at DESC, f.id DESC LIMIT ?`,
+        )
+        .bind(exampleLimit),
+      this.db
+        .prepare(
+          `SELECT d.merchant AS merchant, COUNT(*) AS n,
+                  SUM(CASE WHEN f.signal = 'like' THEN 1 ELSE 0 END) AS likes
+           FROM feedback f
+           JOIN deals d ON d.node_id = f.node_id
+           WHERE f.created_at >= ? AND d.merchant <> ''
+           GROUP BY LOWER(d.merchant)
+           HAVING COUNT(*) >= 2
+           ORDER BY n DESC
+           LIMIT 10`,
+        )
+        .bind(since),
+      this.db
+        .prepare(
+          `SELECT c.category AS category, COUNT(*) AS n,
+                  SUM(CASE WHEN f.signal = 'like' THEN 1 ELSE 0 END) AS likes
+           FROM feedback f
+           JOIN classifications c ON c.node_id = f.node_id
+           WHERE f.created_at >= ? AND f.signal IN ('like', 'nope') AND c.category <> ''
+           GROUP BY c.category
+           HAVING COUNT(*) >= 2
+           ORDER BY n DESC
+           LIMIT 10`,
+        )
+        .bind(since),
+      this.db.prepare("SELECT merchant_key FROM mutes"),
+    ]);
+
+    const want: string[] = [];
+    const avoid: string[] = [];
+    for (const row of rowsOf(prefsRes as D1Result<{ kind: "want" | "avoid"; text: string }>)) {
+      if (row.kind === "want") want.push(row.text);
+      else if (row.kind === "avoid") avoid.push(row.text);
+    }
+
+    const notes = [
+      ...formatMerchantNotes(rowsOf(merchantsRes as D1Result<MerchantStat>), notesLimit),
+      ...formatCategoryNotes(rowsOf(categoriesRes as D1Result<CategoryStat>), notesLimit),
+    ].slice(0, notesLimit + 2);
+
+    return {
+      want,
+      avoid,
+      learned: {
+        likedExamples: rowsOf(likesRes as D1Result<{ title: string }>).map((r) => r.title),
+        dislikedExamples: rowsOf(dislikesRes as D1Result<{ title: string }>).map((r) => r.title),
+        notes,
+      },
+      mutedKeys: new Set(
+        rowsOf(mutesRes as D1Result<{ merchant_key: string }>).map((r) => r.merchant_key),
+      ),
+    };
+  }
+
+  async getLearnedContext(now: number, exampleLimit = 4, notesLimit = 3): Promise<LearnedContext> {
+    return (await this.loadClassifierInputs(now, exampleLimit, notesLimit)).learned;
+  }
+
+  // ------------------------------------------------------------------ mutes
+  async addMute(merchant: string, now: number): Promise<void> {
+    const key = merchantKey(merchant);
+    if (!key) return;
+    await this.db
+      .prepare(
+        `INSERT INTO mutes (merchant_key, merchant, created_at) VALUES (?, ?, ?)
+         ON CONFLICT(merchant_key) DO UPDATE SET merchant = excluded.merchant, created_at = excluded.created_at`,
+      )
+      .bind(key, merchant.trim().slice(0, 80), now)
+      .run();
+  }
+
+  async removeMute(merchant: string): Promise<boolean> {
+    const key = merchantKey(merchant);
+    if (!key) return false;
+    const res = await this.db.prepare("DELETE FROM mutes WHERE merchant_key = ?").bind(key).run();
+    return Number(res.meta?.changes ?? 0) > 0;
+  }
+
+  async listMutes(): Promise<MuteRow[]> {
+    const res = await this.db
+      .prepare("SELECT merchant_key, merchant, created_at FROM mutes ORDER BY created_at DESC LIMIT 50")
+      .all<MuteRow>();
+    return res.results ?? [];
+  }
+
+  async isMuted(merchant: string): Promise<boolean> {
+    const key = merchantKey(merchant);
+    if (!key) return false;
+    const row = await this.db
+      .prepare("SELECT 1 AS x FROM mutes WHERE merchant_key = ?")
+      .bind(key)
+      .first<{ x: number }>();
+    return row !== null;
+  }
+
+  // ------------------------------------------------------------ preferences
+  async addPreference(kind: "want" | "avoid", text: string, now: number): Promise<"added" | "exists" | "limit"> {
+    const clean = text.replace(/\s+/g, " ").trim().slice(0, 200);
+    if (!clean) return "exists";
+    const existing = await this.db
+      .prepare("SELECT 1 AS x FROM preferences WHERE kind = ? AND text = ? COLLATE NOCASE")
+      .bind(kind, clean)
+      .first<{ x: number }>();
+    if (existing) return "exists";
+    const count = await this.db
+      .prepare("SELECT COUNT(*) AS n FROM preferences WHERE kind = ?")
+      .bind(kind)
+      .first<{ n: number }>();
+    if (Number(count?.n ?? 0) >= MAX_PREFERENCES_PER_KIND) return "limit";
+    await this.db
+      .prepare("INSERT OR IGNORE INTO preferences (kind, text, created_at) VALUES (?, ?, ?)")
+      .bind(kind, clean, now)
+      .run();
+    return "added";
+  }
+
+  async removePreference(kind: "want" | "avoid", text: string): Promise<boolean> {
+    const clean = text.replace(/\s+/g, " ").trim();
+    const res = await this.db
+      .prepare("DELETE FROM preferences WHERE kind = ? AND text = ? COLLATE NOCASE")
+      .bind(kind, clean)
+      .run();
+    return Number(res.meta?.changes ?? 0) > 0;
+  }
+
+  async listPreferences(): Promise<{ want: string[]; avoid: string[] }> {
+    const res = await this.db
+      .prepare("SELECT kind, text FROM preferences ORDER BY created_at ASC, id ASC")
+      .all<{ kind: "want" | "avoid"; text: string }>();
+    const want: string[] = [];
+    const avoid: string[] = [];
+    for (const row of res.results ?? []) {
+      if (row.kind === "want") want.push(row.text);
+      else if (row.kind === "avoid") avoid.push(row.text);
+    }
+    return { want, avoid };
+  }
+
+  // ------------------------------------------------------------------ stats
+  async stats(now: number): Promise<Record<string, unknown>> {
+    const scalar = async (sql: string, params: unknown[] = []): Promise<number> => {
+      const row = await this.db.prepare(sql).bind(...params).first<{ n: number }>();
+      return Number(row?.n ?? 0);
+    };
+    const verdicts: Record<string, number> = {};
+    const verdictRows = await this.db
+      .prepare("SELECT verdict, COUNT(*) AS n FROM classifications GROUP BY verdict")
+      .all<{ verdict: string; n: number }>();
+    for (const row of verdictRows.results ?? []) verdicts[row.verdict] = Number(row.n);
+
+    const notifications: Record<string, number> = {};
+    const noteRows = await this.db
+      .prepare("SELECT status, COUNT(*) AS n FROM notifications GROUP BY status")
+      .all<{ status: string; n: number }>();
+    for (const row of noteRows.results ?? []) notifications[row.status] = Number(row.n);
+
+    return {
+      deals_total: await scalar("SELECT COUNT(*) AS n FROM deals"),
+      unclassified: await scalar(
+        `SELECT COUNT(*) AS n FROM deals d
+         LEFT JOIN classifications c ON c.node_id = d.node_id
+         WHERE c.node_id IS NULL AND d.expired = 0`,
+      ),
+      verdicts,
+      notifications,
+      sent_last_24h: await scalar(
+        "SELECT COUNT(*) AS n FROM notifications WHERE status = 'sent' AND sent_at >= ?",
+        [now - 86400],
+      ),
+      classifier_calls_24h: await scalar(
+        "SELECT COUNT(*) AS n FROM classifier_calls WHERE called_at >= ?",
+        [now - 86400],
+      ),
+      classifier_failures_24h: await scalar(
+        "SELECT COUNT(*) AS n FROM classifier_calls WHERE called_at >= ? AND ok = 0",
+        [now - 86400],
+      ),
+      feedback_total: await scalar("SELECT COUNT(*) AS n FROM feedback"),
+      mutes_total: await scalar("SELECT COUNT(*) AS n FROM mutes"),
+      preferences_total: await scalar("SELECT COUNT(*) AS n FROM preferences"),
+      live_last_ts: await this.getIntKV("live_last_ts"),
+    };
+  }
+}

@@ -1,0 +1,303 @@
+/** Cron pipeline: live feed -> classify -> notification queue -> Telegram. */
+import type { AiRunner } from "./classifier";
+import { classifyDeal, shouldPush } from "./classifier";
+import { loadConfig, type AppConfig } from "./config";
+import { fetchLive, FeedError } from "./ozbargain";
+import { buildShopperState } from "./learning";
+import { Repo } from "./repo";
+import { TelegramClient } from "./telegram";
+import type { ClassificationResult, CycleSummary, Env } from "./types";
+import { extractMerchant, merchantKey } from "./util";
+
+export type LogLevel = "info" | "warn" | "error";
+export type Logger = (level: LogLevel, message: string, extra?: Record<string, unknown>) => void;
+
+export interface PipelineDeps {
+  config?: AppConfig;
+  fetchImpl?: typeof fetch;
+  ai?: AiRunner;
+  telegram?: TelegramClient;
+  logger?: Logger;
+}
+
+export const defaultLogger: Logger = (level, message, extra = {}) => {
+  const line = JSON.stringify({ ts: new Date().toISOString(), level, msg: message, ...extra });
+  if (level === "error") console.error(line);
+  else if (level === "warn") console.warn(line);
+  else console.log(line);
+};
+
+// Stop classifying for this cycle after this many consecutive AI failures
+// (likely an outage, quota exhaustion or rejected schema), so one broken
+// cycle does not burn every subrequest in the budget.
+export const MAX_CONSECUTIVE_CLASSIFIER_ERRORS = 2;
+
+function emptySummary(feed = "ok"): CycleSummary {
+  return {
+    feed,
+    new_deals: 0,
+    classified: 0,
+    alerts_queued: 0,
+    stale: 0,
+    skipped_muted: 0,
+    classifier_errors: 0,
+    notifications_sent: 0,
+    notifications_retrying: 0,
+    notifications_failed: 0,
+    notifications_suppressed: 0,
+  };
+}
+
+function errorMessage(err: unknown): string {
+  return err instanceof Error ? err.message : String(err);
+}
+
+export function mutedClassification(): ClassificationResult {
+  return {
+    verdict: "ignore",
+    confidence: 0,
+    matchScore: 0,
+    category: "other",
+    model: "mute_filter",
+    latencyMs: 0,
+    inputTokens: 0,
+    outputTokens: 0,
+    raw: { skipped: "muted" },
+  };
+}
+
+function resolveAi(env: Env, deps: PipelineDeps): AiRunner {
+  if (deps.ai) return deps.ai;
+  return (model, inputs) =>
+    (env.AI as unknown as { run(m: string, i: unknown): Promise<unknown> }).run(model, inputs);
+}
+
+export async function runCycle(env: Env, now: number, deps: PipelineDeps = {}): Promise<CycleSummary> {
+  const config = deps.config ?? loadConfig(env);
+  const log = deps.logger ?? defaultLogger;
+  const repo = new Repo(env.DB);
+  const summary = emptySummary();
+
+  if (!(await repo.acquireCycleLock(now, config.cycleLockSeconds))) {
+    summary.feed = "locked";
+    log("info", "cycle skipped: another cycle is still running");
+    return summary;
+  }
+
+  try {
+    await pollLive(env, repo, config, deps, now, summary, log);
+    await classifyPending(env, repo, config, deps, now, summary, log);
+    await flushNotifications(repo, config, deps, now, summary, log);
+    return summary;
+  } finally {
+    try {
+      await repo.releaseCycleLock();
+    } catch (err) {
+      log("warn", "could not release cycle lock", { error: errorMessage(err) });
+    }
+  }
+}
+
+async function pollLive(
+  env: Env,
+  repo: Repo,
+  config: AppConfig,
+  deps: PipelineDeps,
+  now: number,
+  summary: CycleSummary,
+  log: Logger,
+): Promise<void> {
+  const storedLast = await repo.getIntKV("live_last_ts");
+  const last = storedLast ?? now - config.initialLookbackSeconds;
+  let response;
+  try {
+    response = await fetchLive(config.liveUrl, last, {
+      timeoutMs: config.feedTimeoutMs,
+      fetchImpl: deps.fetchImpl,
+    });
+  } catch (err) {
+    const message = err instanceof FeedError ? err.message : errorMessage(err);
+    summary.feed = `error: ${message}`;
+    log("warn", "live feed error", { error: message });
+    return;
+  }
+
+  let newest = Math.max(last, response.timestamp);
+  const records = [...response.records].sort((a, b) => a.postedTs - b.postedTs || a.nodeId - b.nodeId);
+  const dealRecords = [];
+  for (const rec of records) {
+    if (rec.postedTs) newest = Math.max(newest, rec.postedTs);
+    if (rec.dealType !== "Deal" || rec.action !== "Post") continue;
+    dealRecords.push(rec);
+  }
+  if (dealRecords.length > 0) {
+    const inserted = await repo.upsertLiveDeals(dealRecords, now);
+    for (const rec of inserted) {
+      summary.new_deals += 1;
+      log("info", "new deal", { node_id: rec.nodeId, title: rec.title.slice(0, 140) });
+    }
+  }
+  await repo.setKV("live_last_ts", String(newest));
+  summary.feed = "ok";
+}
+
+async function classifyPending(
+  env: Env,
+  repo: Repo,
+  config: AppConfig,
+  deps: PipelineDeps,
+  now: number,
+  summary: CycleSummary,
+  log: Logger,
+): Promise<void> {
+  const rows = await repo.unclassifiedDeals(config.maxClassifyPerCycle);
+  if (rows.length === 0) return;
+
+  const inputs = await repo.loadClassifierInputs(now);
+  const shopperState = buildShopperState({
+    profile: config.profile,
+    extraWant: inputs.want,
+    extraAvoid: inputs.avoid,
+    learned: inputs.learned,
+  });
+  const ai = resolveAi(env, deps);
+  let consecutiveErrors = 0;
+
+  for (const row of rows) {
+    const nodeId = Number(row.node_id);
+    const postedTs = Number(row.posted_ts ?? row.first_seen_at ?? now);
+    if (now - postedTs > config.maxAlertAgeSeconds) {
+      await repo.markStale(nodeId, now);
+      summary.stale += 1;
+      continue;
+    }
+    const merchant = (row.merchant || extractMerchant(row.title)).trim();
+    if (merchant && inputs.mutedKeys.has(merchantKey(merchant))) {
+      await repo.saveClassification(nodeId, mutedClassification(), now);
+      summary.skipped_muted += 1;
+      log("info", "skipped muted store", { node_id: nodeId, merchant });
+      continue;
+    }
+
+    let result: ClassificationResult;
+    try {
+      result = await classifyDeal({
+        ai,
+        model: config.classifierModel,
+        shopperState,
+        deal: { title: row.title, merchant, postedTs },
+        now,
+      });
+    } catch (err) {
+      const message = errorMessage(err);
+      await repo.recordClassifierCall(nodeId, now, false, null, null, null, message);
+      summary.classifier_errors += 1;
+      consecutiveErrors += 1;
+      log("warn", "classifier failed; deal stays queued", {
+        node_id: nodeId,
+        error: message,
+        consecutive_errors: consecutiveErrors,
+      });
+      // A bad deal falls to the back of the queue on the next cycle; stop the
+      // cycle entirely only when failures look systemic (AI down / quota out).
+      if (consecutiveErrors >= MAX_CONSECUTIVE_CLASSIFIER_ERRORS) break;
+      continue;
+    }
+    consecutiveErrors = 0;
+
+    const push = shouldPush(result, config.alertMinConfidence);
+    await repo.saveClassificationOutcome(
+      nodeId,
+      result,
+      now,
+      { latencyMs: result.latencyMs, inputTokens: result.inputTokens, outputTokens: result.outputTokens },
+      push && !config.dryRun,
+    );
+    summary.classified += 1;
+    if (push) summary.alerts_queued += 1;
+    log("info", "classified", {
+      node_id: nodeId,
+      verdict: result.verdict,
+      confidence: Number(result.confidence.toFixed(3)),
+      category: result.category,
+      match: result.matchScore,
+      push,
+      latency_ms: result.latencyMs,
+      title: row.title.slice(0, 120),
+    });
+  }
+}
+
+async function flushNotifications(
+  repo: Repo,
+  config: AppConfig,
+  deps: PipelineDeps,
+  now: number,
+  summary: CycleSummary,
+  log: Logger,
+): Promise<void> {
+  const pending = await repo.dueNotificationsWithContext(now, config.maxNotifyPerCycle);
+  if (pending.length === 0) return;
+
+  const telegram =
+    deps.telegram ??
+    (config.telegramBotToken ? new TelegramClient(config.telegramBotToken, { fetchImpl: deps.fetchImpl }) : null);
+  if (!telegram || !config.telegramChatId) {
+    log("warn", "Telegram is not configured; notifications stay queued", { pending: pending.length });
+    return;
+  }
+  if (config.dryRun) {
+    log("info", "dry run: would send queued notifications", { pending: pending.length });
+    return;
+  }
+
+  let sentLast24h = await repo.countSentSince(now - 86400);
+  for (const note of pending) {
+    const nodeId = note.nodeId;
+    const attemptsSoFar = note.attempts;
+
+    if (sentLast24h >= config.maxPushesPerDay) {
+      await repo.markNotificationSuppressed(nodeId, "daily push cap reached");
+      summary.notifications_suppressed += 1;
+      log("warn", "notification suppressed: daily cap reached", {
+        node_id: nodeId,
+        cap: config.maxPushesPerDay,
+      });
+      continue;
+    }
+
+    if (note.expired) {
+      await repo.markNotificationSuppressed(nodeId, "deal expired before delivery");
+      summary.notifications_suppressed += 1;
+      continue;
+    }
+
+    const ctx = note.ctx;
+    if (!ctx) {
+      await repo.markNotificationFailed(nodeId, attemptsSoFar + 1, "missing alert context");
+      summary.notifications_failed += 1;
+      continue;
+    }
+
+    try {
+      const messageId = await telegram.sendAlert(ctx, config.telegramChatId);
+      await repo.markNotificationSent(nodeId, now, messageId || null);
+      sentLast24h += 1;
+      summary.notifications_sent += 1;
+      log("info", "alert pushed", { node_id: nodeId, title: ctx.title.slice(0, 120) });
+    } catch (err) {
+      const attempts = attemptsSoFar + 1;
+      const message = errorMessage(err);
+      if (attempts >= config.maxPushAttempts) {
+        await repo.markNotificationFailed(nodeId, attempts, message);
+        summary.notifications_failed += 1;
+        log("warn", "push failed permanently", { node_id: nodeId, attempts, error: message });
+      } else {
+        const delay = Math.min(60 * 2 ** (attempts - 1), 900);
+        await repo.markNotificationRetry(nodeId, attempts, now + delay, message);
+        summary.notifications_retrying += 1;
+        log("warn", "push failed; will retry", { node_id: nodeId, attempts, retry_in_s: delay, error: message });
+      }
+    }
+  }
+}

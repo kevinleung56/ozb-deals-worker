@@ -1,0 +1,175 @@
+/** Telegram Bot API helpers: alert formatting, inline buttons, API calls. */
+import type { AlertContext, FeedbackSignal } from "./types";
+import { fitLabel, htmlEscape, safeEqual, truncate } from "./util";
+
+const TELEGRAM_API = "https://api.telegram.org";
+const DEFAULT_PERMALINK_BASE = "https://www.ozbargain.com.au/node/";
+
+export class TelegramError extends Error {}
+
+export function permalinkFor(ctx: AlertContext): string {
+  return ctx.permalink || `${DEFAULT_PERMALINK_BASE}${ctx.nodeId}`;
+}
+
+export function alertSummaryLine(ctx: AlertContext): string {
+  return `${ctx.verdict.toUpperCase()} · ${fitLabel(ctx.matchScore)} (${ctx.matchScore.toFixed(1)}/4) · ${Math.round(
+    ctx.confidence * 100,
+  )}% confident`;
+}
+
+export function formatAlertHtml(ctx: AlertContext): string {
+  const lines = [`<b>${htmlEscape(ctx.title)}</b>`, "", htmlEscape(alertSummaryLine(ctx))];
+  if (ctx.category) lines.push(htmlEscape(`Category: ${ctx.category}`));
+  lines.push(`<a href="${htmlEscape(permalinkFor(ctx))}">View on OzBargain</a>`);
+  return lines.join("\n");
+}
+
+export interface InlineKeyboardButton {
+  text: string;
+  url?: string;
+  callback_data?: string;
+}
+
+export function buildAlertKeyboard(ctx: AlertContext): { inline_keyboard: InlineKeyboardButton[][] } {
+  const rows: InlineKeyboardButton[][] = [
+    [{ text: "Open deal ↗", url: permalinkFor(ctx) }],
+    [
+      { text: "👍 More like this", callback_data: `fb:like:${ctx.nodeId}` },
+      { text: "👎 Not for me", callback_data: `fb:nope:${ctx.nodeId}` },
+    ],
+  ];
+  const merchant = (ctx.merchant || "").trim();
+  if (merchant) {
+    rows.push([
+      {
+        text: `🔕 Mute ${truncate(merchant, 24)}`,
+        callback_data: `fb:mute:${ctx.nodeId}`,
+      },
+    ]);
+  }
+  return { inline_keyboard: rows };
+}
+
+export function buildAlertPayload(ctx: AlertContext, chatId: string): Record<string, unknown> {
+  return {
+    chat_id: chatId,
+    text: formatAlertHtml(ctx),
+    parse_mode: "HTML",
+    disable_web_page_preview: true,
+    reply_markup: buildAlertKeyboard(ctx),
+  };
+}
+
+export function parseCallbackData(data: string | undefined): { signal: FeedbackSignal; nodeId: number } | null {
+  if (!data) return null;
+  const match = /^fb:(like|nope|mute):(\d+)$/.exec(data.trim());
+  if (!match) return null;
+  const nodeId = Number(match[2]);
+  if (!Number.isSafeInteger(nodeId) || nodeId <= 0) return null;
+  return { signal: match[1] as FeedbackSignal, nodeId };
+}
+
+export function feedbackFooter(signal: FeedbackSignal, merchant: string): string {
+  let text: string;
+  if (signal === "like") text = "👍 Recorded: more deals like this";
+  else if (signal === "nope") text = "👎 Recorded: not for me";
+  else text = `🔕 Recorded: muting ${merchant || "this store"}`;
+  return `\n\n<i>${htmlEscape(text)}</i>`;
+}
+
+export function webhookSecretMatches(headerValue: string | null, expected: string): boolean {
+  if (!expected) return false;
+  if (headerValue === null) return false;
+  return safeEqual(headerValue, expected);
+}
+
+export interface TelegramClientOptions {
+  fetchImpl?: typeof fetch;
+  timeoutMs?: number;
+}
+
+export class TelegramClient {
+  private readonly fetchImpl: typeof fetch;
+  private readonly timeoutMs: number;
+
+  constructor(
+    private readonly token: string,
+    opts: TelegramClientOptions = {},
+  ) {
+    // Wrap the global fetch so it is never invoked as a method on this instance
+    // (workerd throws "Illegal invocation" when `this` is not the global object).
+    const customFetch = opts.fetchImpl;
+    this.fetchImpl = customFetch ? (input, init) => customFetch(input, init) : (input, init) => fetch(input, init);
+    this.timeoutMs = opts.timeoutMs ?? 10_000;
+  }
+
+  async call(method: string, payload: Record<string, unknown>): Promise<unknown> {
+    if (!this.token) throw new TelegramError("TELEGRAM_BOT_TOKEN is not configured");
+    let resp: Response;
+    try {
+      resp = await this.fetchImpl(`${TELEGRAM_API}/bot${this.token}/${method}`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify(payload),
+        signal: AbortSignal.timeout(this.timeoutMs),
+      });
+    } catch (err) {
+      throw new TelegramError(
+        `Telegram ${method} network error: ${err instanceof Error ? err.message : String(err)}`,
+      );
+    }
+    let data: { ok?: boolean; result?: unknown; description?: string } | null = null;
+    try {
+      data = (await resp.json()) as { ok?: boolean; result?: unknown; description?: string };
+    } catch {
+      // handled below
+    }
+    if (!resp.ok || !data?.ok) {
+      const desc = data?.description ? ` ${data.description}` : "";
+      throw new TelegramError(`Telegram ${method} failed: HTTP ${resp.status}${desc}`);
+    }
+    return data.result;
+  }
+
+  async sendAlert(ctx: AlertContext, chatId: string): Promise<number> {
+    const result = await this.call("sendMessage", buildAlertPayload(ctx, chatId));
+    const messageId = (result as { message_id?: unknown } | null)?.message_id;
+    return typeof messageId === "number" ? messageId : 0;
+  }
+
+  async sendText(chatId: string, text: string): Promise<void> {
+    await this.call("sendMessage", {
+      chat_id: chatId,
+      text,
+      disable_web_page_preview: true,
+    });
+  }
+
+  async answerCallbackQuery(callbackQueryId: string, text: string): Promise<void> {
+    await this.call("answerCallbackQuery", { callback_query_id: callbackQueryId, text });
+  }
+
+  async editAlertText(
+    chatId: string,
+    messageId: number,
+    ctx: AlertContext,
+    footer: string,
+  ): Promise<void> {
+    try {
+      await this.call("editMessageText", {
+        chat_id: chatId,
+        message_id: messageId,
+        text: formatAlertHtml(ctx) + footer,
+        parse_mode: "HTML",
+        disable_web_page_preview: true,
+        reply_markup: { inline_keyboard: [] },
+      });
+    } catch (err) {
+      // Editing is cosmetic: the feedback is already saved. Ignore "not modified" and
+      // old-message edit failures, but surface anything unexpected.
+      const message = err instanceof Error ? err.message : String(err);
+      if (/message is not modified|message to edit not found|can't be edited/i.test(message)) return;
+      throw err;
+    }
+  }
+}

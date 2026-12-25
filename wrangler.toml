@@ -1,0 +1,38 @@
+name = "ozb-deals"
+main = "src/index.ts"
+compatibility_date = "2026-12-23"
+workers_dev = true
+
+[triggers]
+# Cloudflare cron minimum granularity is one minute. Cron triggers run on UTC.
+crons = ["* * * * *"]
+
+[[d1_databases]]
+binding = "DB"
+database_name = "ozb-deals"
+# After `npx wrangler d1 create ozb-deals`, paste the returned database_id here.
+database_id = "REPLACE_WITH_YOUR_D1_DATABASE_ID"
+migrations_dir = "migrations"
+
+[ai]
+binding = "AI"
+
+[vars]
+# Classifier model. Free tier: 10,000 Neurons/day (resets 00:00 UTC).
+# gemma-4-26b-a4b-it is ~11 neurons per deal (~800+ deals/day); swap for
+# @cf/ibm-granite/granite-4.0-h-micro (~2 neurons/deal) if you want more headroom.
+CLASSIFIER_MODEL = "@cf/google/gemma-4-26b-a4b-it"
+
+ALERT_MIN_CONFIDENCE = "0.6"
+MAX_PUSHES_PER_DAY = "15"
+MAX_ALERT_AGE_SECONDS = "7200"
+INITIAL_LOOKBACK_SECONDS = "180"
+MAX_CLASSIFY_PER_CYCLE = "6"
+MAX_NOTIFY_PER_CYCLE = "8"
+MAX_PUSH_ATTEMPTS = "3"
+LIVE_URL = "https://www.ozbargain.com.au/api/live?disable=comments%2Cvotes%2Cwiki&types=Forum%2CComp%2CAd"
+
+# Base shopper profile. /want, /avoid, /mute and button feedback in Telegram add to this in D1.
+PROFILE_ABOUT = "I am in Australia and I like genuine bargains on tech, gadgets, home tech, tools and things I will actually use. I care about real discounts and good value, not marketing."
+PROFILE_WANT = "Computers, monitors, components, storage, networking and accessories; Phones, tablets, smart watches, audio, headphones, speakers and TVs; Cameras, lenses, drones and photography gear; Smart home, home automation, home improvement and kitchen appliances; Coffee gear and kitchen gadgets; Power tools, hand tools, 3D printing, electronics and maker gear; PC and console gaming deals and PC/console free games (not mobile app freebies)"
+PROFILE_AVOID = "Groceries, food and drinks (unless a very notable household staple deal); Fashion, clothing, shoes, bags and jewellery; Beauty, health supplements and fitness memberships; Credit cards, insurance, banking, investments and gift-card-only promos; Competitions, ads, surveys, spend-to-get promotions and referral spam; Mobile app freebies and generic app-store rewards"
