@@ -8,6 +8,8 @@ export interface Env {
   // Vars (wrangler.toml [vars])
   LIVE_URL?: string;
   CLASSIFIER_MODEL?: string;
+  CLASSIFY_CONCURRENCY?: string;
+  FALLBACK_CLASSIFIER_MODEL?: string;
   ALERT_MIN_CONFIDENCE?: string;
   MAX_PUSHES_PER_DAY?: string;
   COLD_START_MAX_PUSHES_PER_DAY?: string;

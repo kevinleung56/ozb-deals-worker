@@ -1,6 +1,6 @@
 /** Cron pipeline: live feed -> classify -> notification queue -> Telegram. */
 import type { AiRunner } from "./classifier";
-import { classifyDeal, shouldPush } from "./classifier";
+import { classifyWithFallback, shouldPush } from "./classifier";
 import { loadConfig, type AppConfig } from "./config";
 import { findDuplicateAlert, type AlertRef } from "./dedupe";
 import { fetchLive, FeedError } from "./ozbargain";
@@ -10,7 +10,7 @@ import { priceCents, productKey } from "./pricing";
 import { fetchDealsFeed, type CommunityContext } from "./rss";
 import { Repo, type ProductPrice } from "./repo";
 import { TelegramClient } from "./telegram";
-import type { ClassificationResult, CycleSummary, Env } from "./types";
+import type { ClassificationResult, CycleSummary, DealRow, Env } from "./types";
 import { extractMerchant, merchantKey } from "./util";
 
 export type LogLevel = "info" | "warn" | "error";
@@ -35,6 +35,7 @@ export const defaultLogger: Logger = (level, message, extra = {}) => {
 // (likely an outage, quota exhaustion or rejected schema), so one broken
 // cycle does not burn every subrequest in the budget.
 export const MAX_CONSECUTIVE_CLASSIFIER_ERRORS = 2;
+export const MAX_PRIMARY_FAILURES = 2;
 
 function emptySummary(feed = "ok"): CycleSummary {
   return {
@@ -165,14 +166,14 @@ async function refreshDealMetadata(
 ): Promise<void> {
   if (!config.rssUrl) return;
   let state: RssSyncState = {};
-  try {
-    const raw = await repo.getKV("rss_sync_state");
-    if (raw) state = JSON.parse(raw) as RssSyncState;
-  } catch {
-    state = {};
-  }
   const newDeals = summary.new_deals > 0;
   if (!newDeals) {
+    try {
+      const raw = await repo.getKV("rss_sync_state");
+      if (raw) state = JSON.parse(raw) as RssSyncState;
+    } catch {
+      state = {};
+    }
     if (state.checkedAt && now - state.checkedAt < config.metaRefreshMinSeconds) return;
     const needed = await repo.needsDealMetaRefresh(now, config.metaMaxAgeSeconds);
     if (!needed) return;
@@ -181,8 +182,8 @@ async function refreshDealMetadata(
     const res = await fetchDealsFeed(config.rssUrl, {
       fetchImpl: deps.fetchImpl,
       timeoutMs: config.feedTimeoutMs,
-      etag: state.etag ?? null,
-      lastModified: state.lastModified ?? null,
+      etag: newDeals ? null : (state.etag ?? null),
+      lastModified: newDeals ? null : (state.lastModified ?? null),
     });
     await repo.setKV(
       "rss_sync_state",
@@ -278,66 +279,20 @@ async function classifyPending(
     return alertRefs;
   };
 
-  try {
-    for (const row of rowsToProcess) {
-    const nodeId = Number(row.node_id);
-    const postedTs = Number(row.posted_ts ?? row.first_seen_at ?? now);
-    if (now - postedTs > config.maxAlertAgeSeconds) {
-      await repo.markStale(nodeId, now);
-      summary.stale += 1;
-      continue;
-    }
-    const merchant = (row.merchant || extractMerchant(row.title)).trim();
-    if (merchant && inputs.mutedKeys.has(merchantKey(merchant))) {
-      await repo.saveClassification(nodeId, mutedClassification(), now);
-      summary.skipped_muted += 1;
-      log("info", "skipped muted store", { node_id: nodeId, merchant });
-      continue;
-    }
+  const fallbackAvailable =
+    config.fallbackClassifierModel !== "" &&
+    config.fallbackClassifierModel !== config.classifierModel;
+  const concurrency = Math.max(1, Math.min(3, config.classifyConcurrency));
+  let primaryFailures = 0;
 
-    let community: CommunityContext | null = null;
-    if (row.meta_fetched_at !== null && row.meta_fetched_at !== undefined) {
-      const fetchedAt = Number(row.meta_fetched_at);
-      if (now - fetchedAt <= config.metaMaxAgeSeconds) {
-        community = {
-          votesUp: Number(row.votes_up ?? 0),
-          votesDown: Number(row.votes_down ?? 0),
-          commentCount: Number(row.comment_count ?? 0),
-          expiresAt:
-            row.expires_at !== null && row.expires_at !== undefined ? Number(row.expires_at) : null,
-          fetchedAt,
-        };
-      }
-    }
-
-    let result: ClassificationResult;
-    try {
-      result = await classifyDeal({
-        ai,
-        model: config.classifierModel,
-        shopperState,
-        deal: { title: row.title, merchant, postedTs },
-        now,
-        learningMode,
-        community,
-      });
-    } catch (err) {
-      const message = errorMessage(err);
-      await repo.recordClassifierCall(nodeId, now, false, null, null, null, message);
-      summary.classifier_errors += 1;
-      consecutiveErrors += 1;
-      log("warn", "classifier failed; deal stays queued", {
-        node_id: nodeId,
-        error: message,
-        consecutive_errors: consecutiveErrors,
-      });
-      // A bad deal falls to the back of the queue on the next cycle; stop the
-      // cycle entirely only when failures look systemic (AI down / quota out).
-      if (consecutiveErrors >= MAX_CONSECUTIVE_CLASSIFIER_ERRORS) break;
-      continue;
-    }
-    consecutiveErrors = 0;
-
+  const processSuccess = async (
+    row: DealRow,
+    nodeId: number,
+    merchant: string,
+    result: ClassificationResult,
+    usedFallback: boolean,
+    primaryError: string | null,
+  ): Promise<void> => {
     const push = shouldPush(result, config.alertMinConfidence);
     let suppressedReason: string | null = null;
     let priceGated = false;
@@ -420,6 +375,13 @@ async function classifyPending(
         touchedPrices.add(info.key);
       }
     }
+    if (usedFallback) {
+      log("warn", "primary classifier failed; used fallback model", {
+        node_id: nodeId,
+        fallback_model: result.model,
+        primary_error: primaryError ? primaryError.slice(0, 200) : "skipped after repeated failures",
+      });
+    }
     log("info", "classified", {
       node_id: nodeId,
       verdict: result.verdict,
@@ -430,10 +392,113 @@ async function classifyPending(
       learning_mode: learningMode,
       duplicate_suppressed: Boolean(suppressedReason) && !priceGated,
       price_gated: priceGated,
+      used_fallback: usedFallback,
       latency_ms: result.latencyMs,
       title: row.title.slice(0, 120),
     });
-  }
+  };
+
+  try {
+    for (let i = 0; i < rowsToProcess.length; i += concurrency) {
+      const chunk = rowsToProcess.slice(i, i + concurrency);
+      const work: Array<{
+        row: DealRow;
+        nodeId: number;
+        merchant: string;
+        postedTs: number;
+        community: CommunityContext | null;
+      }> = [];
+      for (const row of chunk) {
+        const nodeId = Number(row.node_id);
+        const postedTs = Number(row.posted_ts ?? row.first_seen_at ?? now);
+        if (now - postedTs > config.maxAlertAgeSeconds) {
+          await repo.markStale(nodeId, now);
+          summary.stale += 1;
+          continue;
+        }
+        const merchant = (row.merchant || extractMerchant(row.title)).trim();
+        if (merchant && inputs.mutedKeys.has(merchantKey(merchant))) {
+          await repo.saveClassification(nodeId, mutedClassification(), now);
+          summary.skipped_muted += 1;
+          log("info", "skipped muted store", { node_id: nodeId, merchant });
+          continue;
+        }
+        let community: CommunityContext | null = null;
+        if (row.meta_fetched_at !== null && row.meta_fetched_at !== undefined) {
+          const fetchedAt = Number(row.meta_fetched_at);
+          if (now - fetchedAt <= config.metaMaxAgeSeconds) {
+            community = {
+              votesUp: Number(row.votes_up ?? 0),
+              votesDown: Number(row.votes_down ?? 0),
+              commentCount: Number(row.comment_count ?? 0),
+              expiresAt:
+                row.expires_at !== null && row.expires_at !== undefined
+                  ? Number(row.expires_at)
+                  : null,
+              fetchedAt,
+            };
+          }
+        }
+        work.push({ row, nodeId, merchant, postedTs, community });
+      }
+      if (work.length === 0) continue;
+
+      const skipPrimary = fallbackAvailable && primaryFailures >= MAX_PRIMARY_FAILURES;
+      const outcomes = await Promise.all(
+        work.map(async (item) => {
+          try {
+            const out = await classifyWithFallback(
+              {
+                ai,
+                model: config.classifierModel,
+                shopperState,
+                deal: { title: item.row.title, merchant: item.merchant, postedTs: item.postedTs },
+                now,
+                learningMode,
+                community: item.community,
+              },
+              config.fallbackClassifierModel,
+              skipPrimary,
+            );
+            return { ok: true as const, item, ...out };
+          } catch (err) {
+            return { ok: false as const, item, error: errorMessage(err) };
+          }
+        }),
+      );
+
+      for (const outcome of outcomes) {
+        const { item } = outcome;
+        if (!outcome.ok) {
+          await repo.recordClassifierCall(item.nodeId, now, false, null, null, null, outcome.error);
+          summary.classifier_errors += 1;
+          consecutiveErrors += 1;
+          if (fallbackAvailable && !skipPrimary) primaryFailures += 1;
+          log("warn", "classifier failed; deal stays queued", {
+            node_id: item.nodeId,
+            error: outcome.error,
+            consecutive_errors: consecutiveErrors,
+          });
+          if (consecutiveErrors >= MAX_CONSECUTIVE_CLASSIFIER_ERRORS) break;
+          continue;
+        }
+        consecutiveErrors = 0;
+        if (outcome.usedFallback) {
+          if (!skipPrimary && outcome.primaryError) primaryFailures += 1;
+        } else {
+          primaryFailures = 0;
+        }
+        await processSuccess(
+          item.row,
+          item.nodeId,
+          item.merchant,
+          outcome.result,
+          outcome.usedFallback,
+          outcome.primaryError,
+        );
+      }
+      if (consecutiveErrors >= MAX_CONSECUTIVE_CLASSIFIER_ERRORS) break;
+    }
   } finally {
     if (touchedPrices.size > 0) {
       await repo.savePriceUpdates(
@@ -441,6 +506,7 @@ async function classifyPending(
       );
     }
   }
+
 }
 
 async function flushNotifications(

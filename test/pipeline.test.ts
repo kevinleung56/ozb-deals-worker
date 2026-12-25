@@ -788,7 +788,7 @@ describe("runCycle", () => {
       return { response: JSON.stringify({ verdict: "alert", confidence: 0.9, match: 3, category: "electronics" }) };
     };
     const telegram = new FakeTelegram();
-    const deps = depsWith(impl, ai, telegram);
+    const deps = depsWith(impl, ai, telegram, makeConfig({ fallbackClassifierModel: "" }));
 
     const s1 = await runCycle(env, now, deps);
     expect(s1).toMatchObject({ new_deals: 1, classified: 0, alerts_queued: 0, classifier_errors: 1, notifications_sent: 0 });
@@ -972,13 +972,108 @@ describe("runCycle", () => {
       calls += 1;
       throw new Error("Workers AI daily neuron limit exceeded");
     };
-    const summary = await runCycle(env, now, depsWith(impl, ai, new FakeTelegram()));
+    const summary = await runCycle(
+      env,
+      now,
+      depsWith(impl, ai, new FakeTelegram(), makeConfig({ fallbackClassifierModel: "", classifyConcurrency: 1 })),
+    );
     expect(summary).toMatchObject({ new_deals: 3, classified: 0, classifier_errors: 2, alerts_queued: 0 });
     expect(calls).toBe(2);
     const failed = await db
       .prepare("SELECT COUNT(*) AS n FROM classifier_calls WHERE ok = 0")
       .first<{ n: number }>();
     expect(failed?.n).toBe(2);
+  });
+
+  it("classifies up to 3 deals concurrently while applying results in row order", async () => {
+    const { db, env } = setup();
+    const now = 1_800_000_000;
+    const titles = [
+      "Samsung 990 Pro SSD 2TB $149 @ Amazon AU",
+      "Samsung 990 Pro SSD 1TB $129 @ Amazon AU",
+      "Dell 27-inch 4K Monitor $399 @ JB Hi-Fi",
+      "Dell 32-inch 4K Monitor $499 @ JB Hi-Fi",
+      "LG UltraGear 27-inch Monitor $299 @ Mwave",
+      "Anker 65W USB-C Charger $29 @ Amazon AU",
+    ];
+    const { impl } = feedFetch({
+      timestamp: now - 5,
+      records: titles.map((title, i) => rawDeal(9980 + i, title, now - 40 + i)),
+    });
+    let active = 0;
+    let maxActive = 0;
+    const ai: AiRunner = async () => {
+      active += 1;
+      maxActive = Math.max(maxActive, active);
+      await new Promise((resolve) => setTimeout(resolve, 15));
+      active -= 1;
+      return {
+        response: JSON.stringify({ verdict: "alert", confidence: 0.9, match: 4, category: "electronics" }),
+      };
+    };
+    const telegram = new FakeTelegram();
+    const summary = await runCycle(
+      env,
+      now,
+      depsWith(impl, ai, telegram, makeConfig({ classifyConcurrency: 3 })),
+    );
+    expect(summary).toMatchObject({
+      new_deals: 6,
+      classified: 6,
+      alerts_queued: 6,
+      notifications_sent: 6,
+    });
+    expect(maxActive).toBe(3);
+    expect(telegram.sentAlerts.map((s) => s.ctx.nodeId)).toEqual([9980, 9981, 9982, 9983, 9984, 9985]);
+    const cls = await db
+      .prepare("SELECT node_id FROM classifications ORDER BY node_id")
+      .all<{ node_id: number }>();
+    expect(cls.results.map((r) => r.node_id)).toEqual([9980, 9981, 9982, 9983, 9984, 9985]);
+  });
+
+  it("falls back to the fallback model and skips a failing primary after two failures", async () => {
+    const { db, env } = setup();
+    const now = 1_800_000_000;
+    const config = makeConfig({
+      classifyConcurrency: 1,
+      fallbackClassifierModel: "@cf/ibm-granite/granite-4.0-h-micro",
+    });
+    const titles = [
+      "Samsung 990 Pro SSD 2TB $149 @ Amazon AU",
+      "Samsung 990 Pro SSD 1TB $129 @ Amazon AU",
+      "Dell 27-inch 4K Monitor $399 @ JB Hi-Fi",
+    ];
+    const { impl } = feedFetch({
+      timestamp: now - 5,
+      records: titles.map((title, i) => rawDeal(9990 + i, title, now - 40 + i)),
+    });
+    const models: string[] = [];
+    const ai: AiRunner = async (model) => {
+      models.push(model);
+      if (model === config.classifierModel) throw new Error("primary down");
+      return {
+        response: JSON.stringify({ verdict: "alert", confidence: 0.9, match: 4, category: "electronics" }),
+      };
+    };
+    const telegram = new FakeTelegram();
+    const summary = await runCycle(env, now, depsWith(impl, ai, telegram, config));
+    expect(summary).toMatchObject({
+      classified: 3,
+      classifier_errors: 0,
+      alerts_queued: 3,
+      notifications_sent: 3,
+    });
+    expect(models).toEqual([
+      config.classifierModel,
+      "@cf/ibm-granite/granite-4.0-h-micro",
+      config.classifierModel,
+      "@cf/ibm-granite/granite-4.0-h-micro",
+      "@cf/ibm-granite/granite-4.0-h-micro",
+    ]);
+    const rows = await db
+      .prepare("SELECT DISTINCT model FROM classifications ORDER BY model")
+      .all<{ model: string }>();
+    expect(rows.results).toEqual([{ model: "@cf/ibm-granite/granite-4.0-h-micro" }]);
   });
 
   it("keeps a worst-case cycle within the Workers Free 50-subrequest budget", async () => {

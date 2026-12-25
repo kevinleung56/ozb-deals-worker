@@ -344,3 +344,44 @@ export async function classifyDeal(opts: ClassifyOptions): Promise<Classificatio
 export function shouldPush(result: Pick<ClassificationResult, "verdict" | "confidence">, minConfidence: number): boolean {
   return result.verdict === "alert" && result.confidence >= minConfidence;
 }
+
+export interface FallbackResult {
+  result: ClassificationResult;
+  usedFallback: boolean;
+  primaryError: string | null;
+}
+
+/**
+ * Classify with the primary model, falling back once to `fallbackModel` on any
+ * error. `skipPrimary` is used by the pipeline circuit breaker after repeated
+ * primary failures in one cycle.
+ */
+export async function classifyWithFallback(
+  opts: ClassifyOptions,
+  fallbackModel: string,
+  skipPrimary = false,
+): Promise<FallbackResult> {
+  const fallback = fallbackModel.trim();
+  let primaryError: string | null = null;
+  if (!skipPrimary) {
+    try {
+      const result = await classifyDeal(opts);
+      return { result, usedFallback: false, primaryError: null };
+    } catch (err) {
+      primaryError = err instanceof Error ? err.message : String(err);
+      if (!fallback || fallback === opts.model) throw new ClassifierError(primaryError);
+    }
+  } else if (!fallback || fallback === opts.model) {
+    throw new ClassifierError("primary model skipped and no fallback configured");
+  }
+  try {
+    const result = await classifyDeal({ ...opts, model: fallback });
+    return { result, usedFallback: true, primaryError };
+  } catch (err) {
+    const fallbackError = err instanceof Error ? err.message : String(err);
+    const combined = primaryError
+      ? `primary (${opts.model}): ${primaryError}; fallback (${fallback}): ${fallbackError}`
+      : `fallback (${fallback}): ${fallbackError}`;
+    throw new ClassifierError(combined);
+  }
+}

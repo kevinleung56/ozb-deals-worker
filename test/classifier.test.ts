@@ -300,6 +300,8 @@ describe("config defaults", () => {
     expect(config.retentionNotificationsDays).toBe(90);
     expect(config.retentionMetaDays).toBe(30);
     expect(config.priceHistoryDays).toBe(90);
+    expect(config.classifyConcurrency).toBe(3);
+    expect(config.fallbackClassifierModel).toBe("@cf/ibm-granite/granite-4.0-h-micro");
     expect(config.profile).toEqual({ about: "", want: [], avoid: [] });
     expect(config.dryRun).toBe(false);
   });

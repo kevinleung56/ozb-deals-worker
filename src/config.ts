@@ -8,6 +8,7 @@ export const DEFAULT_LIVE_URL =
 export const DEFAULT_RSS_URL = "https://www.ozbargain.com.au/deals/feed";
 
 export const DEFAULT_CLASSIFIER_MODEL = "@cf/mistralai/mistral-small-3.1-24b-instruct";
+export const DEFAULT_FALLBACK_CLASSIFIER_MODEL = "@cf/ibm-granite/granite-4.0-h-micro";
 
 // No baked-in taste: the profile starts blank and is learned from 👍/👎 taps,
 // /want, /avoid and mutes. Optional PROFILE_* env vars can seed a base profile.
@@ -17,6 +18,8 @@ export interface AppConfig {
   liveUrl: string;
   feedTimeoutMs: number;
   classifierModel: string;
+  classifyConcurrency: number;
+  fallbackClassifierModel: string;
   aiTimeoutMs: number;
   alertMinConfidence: number;
   maxPushesPerDay: number;
@@ -97,6 +100,11 @@ export function loadConfig(env: Env): AppConfig {
     liveUrl: env.LIVE_URL?.trim() || DEFAULT_LIVE_URL,
     feedTimeoutMs: 15_000,
     classifierModel: env.CLASSIFIER_MODEL?.trim() || DEFAULT_CLASSIFIER_MODEL,
+    classifyConcurrency: clamp(Math.floor(num(env.CLASSIFY_CONCURRENCY, 3)), 1, 3),
+    fallbackClassifierModel:
+      env.FALLBACK_CLASSIFIER_MODEL === undefined
+        ? DEFAULT_FALLBACK_CLASSIFIER_MODEL
+        : env.FALLBACK_CLASSIFIER_MODEL.trim(),
     aiTimeoutMs: 25_000,
     alertMinConfidence: clamp(num(env.ALERT_MIN_CONFIDENCE, 0.6), 0, 1),
     maxPushesPerDay: Math.max(1, Math.floor(num(env.MAX_PUSHES_PER_DAY, 15))),
