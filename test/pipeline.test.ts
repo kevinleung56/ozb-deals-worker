@@ -34,6 +34,11 @@ function feedFetch(payload: unknown, status = 200) {
   return { impl, urls };
 }
 
+const alwaysAlertAi: AiRunner = async () => ({
+  response: JSON.stringify({ verdict: "alert", confidence: 0.9, match: 4, category: "electronics" }),
+  usage: { prompt_tokens: 600, completion_tokens: 22 },
+});
+
 function keywordAi() {
   const prompts: string[] = [];
   const ai: AiRunner = async (_model, inputs) => {
@@ -130,6 +135,7 @@ describe("runCycle", () => {
       notifications_retrying: 0,
       notifications_failed: 0,
       notifications_suppressed: 0,
+      duplicates_suppressed: 0,
     });
     expect(prompts).toHaveLength(2);
     expect(telegram.sentAlerts).toHaveLength(1);
@@ -253,7 +259,12 @@ describe("runCycle", () => {
   it("starts in learning mode, caps starter pushes, then personalizes after feedback", async () => {
     const { repo, env } = setup();
     const now = 1_800_000_000;
-    const titles = [1, 2, 3, 4].map((n) => `Samsung 990 Pro SSD 2TB #${n} $149 @ Amazon AU`);
+    const titles = [
+      "Samsung 990 Pro SSD 2TB $149 @ Amazon AU",
+      "Samsung 990 Pro SSD 1TB $129 @ Amazon AU",
+      "Dell 27-inch 4K Monitor $399 @ JB Hi-Fi",
+      "LG UltraGear 27-inch Monitor $299 @ Mwave",
+    ];
     const records = titles.map((title, i) => rawDeal(9101 + i, title, now - 60 + i));
     const { impl } = feedFetch({ timestamp: now - 10, records });
     const { ai, prompts } = keywordAi();
@@ -278,14 +289,14 @@ describe("runCycle", () => {
     await repo.upsertFeedback(9101, "like", now + 10);
     const feed2 = feedFetch({
       timestamp: now + 70,
-      records: [rawDeal(9105, "Samsung 990 Pro SSD 2TB #5 $149 @ Amazon AU", now + 40)],
+      records: [rawDeal(9105, "Samsung 990 Pro SSD 4TB $299 @ Amazon AU", now + 40)],
     });
     const s2 = await runCycle(env, now + 60, depsWith(feed2.impl, ai, telegram, config));
     expect(s2).toMatchObject({ new_deals: 1, classified: 1, alerts_queued: 1, notifications_sent: 1 });
     const latestPrompt = prompts[prompts.length - 1];
     expect(latestPrompt).not.toContain("Learning mode");
     expect(latestPrompt).toContain("Liked deals");
-    expect(latestPrompt).toContain("Samsung 990 Pro SSD 2TB #1");
+    expect(latestPrompt).toContain("Samsung 990 Pro SSD 2TB");
     expect(telegram.sentAlerts).toHaveLength(3);
     expect(telegram.sentAlerts[2].learningMode).toBe(false);
   });
@@ -306,6 +317,110 @@ describe("runCycle", () => {
     expect(prompts[0]).not.toContain("Learning mode");
     expect(prompts[0]).toContain("Wants: Espresso machines");
     expect(telegram.sentAlerts[0]?.learningMode).toBe(false);
+  });
+
+  it("suppresses a near-duplicate of a recent alert instead of queueing it", async () => {
+    const { db, env } = setup();
+    const now = 1_800_000_000;
+    const telegram = new FakeTelegram();
+
+    const feed1 = feedFetch({
+      timestamp: now - 10,
+      records: [
+        rawDeal(
+          9301,
+          "SanDisk Extreme Pro 512gb microSDXC U3 V30 A2 UHS-I + Delivery @ PLE",
+          now - 30,
+        ),
+      ],
+    });
+    const s1 = await runCycle(env, now, depsWith(feed1.impl, alwaysAlertAi, telegram));
+    expect(s1).toMatchObject({
+      new_deals: 1,
+      classified: 1,
+      alerts_queued: 1,
+      duplicates_suppressed: 0,
+      notifications_sent: 1,
+    });
+
+    const feed2 = feedFetch({
+      timestamp: now + 50,
+      records: [
+        rawDeal(
+          9302,
+          "SanDisk Extreme PRO microSDXC U3 512GB $99 + Delivery via PLE Computers",
+          now + 20,
+        ),
+        rawDeal(9303, "Dell 27-inch 4K Monitor $399 @ JB Hi-Fi", now + 25),
+      ],
+    });
+    const s2 = await runCycle(env, now + 60, depsWith(feed2.impl, alwaysAlertAi, telegram));
+    expect(s2).toMatchObject({
+      new_deals: 2,
+      classified: 2,
+      alerts_queued: 1,
+      duplicates_suppressed: 1,
+      notifications_sent: 1,
+    });
+    expect(telegram.sentAlerts.map((s) => s.ctx.nodeId)).toEqual([9301, 9303]);
+
+    const suppressed = await db
+      .prepare("SELECT status, error FROM notifications WHERE node_id = ?")
+      .bind(9302)
+      .first<{ status: string; error: string }>();
+    expect(suppressed?.status).toBe("suppressed");
+    expect(suppressed?.error).toContain("near-duplicate of #9301");
+  });
+
+  it("suppresses duplicates queued within the same cycle", async () => {
+    const { env } = setup();
+    const now = 1_800_000_000;
+    const { impl } = feedFetch({
+      timestamp: now - 10,
+      records: [
+        rawDeal(9311, "Samsung 990 Pro 2TB SSD $149 @ Amazon AU", now - 40),
+        rawDeal(9312, "Samsung 990 Pro 2TB SSD $139 + Delivery @ Amazon AU", now - 30),
+      ],
+    });
+    const telegram = new FakeTelegram();
+
+    const summary = await runCycle(env, now, depsWith(impl, alwaysAlertAi, telegram));
+    expect(summary).toMatchObject({
+      new_deals: 2,
+      classified: 2,
+      alerts_queued: 1,
+      duplicates_suppressed: 1,
+      notifications_sent: 1,
+    });
+    expect(telegram.sentAlerts.map((s) => s.ctx.nodeId)).toEqual([9311]);
+  });
+
+  it("allows a near-duplicate again once the duplicate window has passed", async () => {
+    const { env } = setup();
+    const now = 1_800_000_000;
+    const telegram = new FakeTelegram();
+    const config = makeConfig({ duplicateWindowHours: 1 });
+
+    const feed1 = feedFetch({
+      timestamp: now - 10,
+      records: [rawDeal(9321, "Samsung 990 Pro 2TB SSD $149 @ Amazon AU", now - 30)],
+    });
+    await runCycle(env, now, depsWith(feed1.impl, alwaysAlertAi, telegram, config));
+
+    const later = now + 4000;
+    const feed2 = feedFetch({
+      timestamp: later,
+      records: [rawDeal(9322, "Samsung 990 Pro 2TB SSD $139 @ Amazon AU", later - 20)],
+    });
+    const s2 = await runCycle(env, later, depsWith(feed2.impl, alwaysAlertAi, telegram, config));
+    expect(s2).toMatchObject({
+      new_deals: 1,
+      classified: 1,
+      alerts_queued: 1,
+      duplicates_suppressed: 0,
+      notifications_sent: 1,
+    });
+    expect(telegram.sentAlerts.map((s) => s.ctx.nodeId)).toEqual([9321, 9322]);
   });
 
   it("retries failed pushes with exponential backoff and succeeds later", async () => {
@@ -583,10 +698,16 @@ describe("runCycle", () => {
       await seedDeal(repo, id, `Seed SSD ${id} $149 @ Amazon AU`, now - 3000);
       await repo.enqueueNotification(id, now - 2900);
     }
-    // Six new alert-worthy deals from the feed: the default per-cycle maximum.
-    const records = Array.from({ length: 6 }, (_, i) =>
-      rawDeal(1100 + i, `Samsung 990 Pro SSD 2TB #${i} $149 @ Amazon AU`, now - 50 + i),
-    );
+    // Six new alert-worthy, distinct deals from the feed: the default per-cycle maximum.
+    const distinctTitles = [
+      "Samsung 990 Pro SSD 2TB $149 @ Amazon AU",
+      "Samsung 990 Pro SSD 1TB $129 @ Amazon AU",
+      "Samsung 980 Pro SSD 2TB $139 @ Amazon AU",
+      "Dell 27-inch 4K Monitor $399 @ JB Hi-Fi",
+      "Dell 32-inch 4K Monitor $499 @ JB Hi-Fi",
+      "LG UltraGear 27-inch Monitor $299 @ Mwave",
+    ];
+    const records = distinctTitles.map((title, i) => rawDeal(1100 + i, title, now - 50 + i));
     const { impl } = feedFetch({ timestamp: now - 10, records });
     const { ai } = keywordAi();
     const telegram = new FakeTelegram();

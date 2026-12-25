@@ -10,6 +10,7 @@ import type {
   Verdict,
 } from "./types";
 import { extractMerchant, merchantKey } from "./util";
+import type { AlertRef } from "./dedupe";
 import {
   formatCategoryNotes,
   formatMerchantNotes,
@@ -281,6 +282,20 @@ export class Repo {
       .bind(nodeId, now, now);
   }
 
+  private suppressedNotificationStatement(
+    nodeId: number,
+    now: number,
+    reason: string,
+  ): D1PreparedStatement {
+    return this.db
+      .prepare(
+        `INSERT INTO notifications (node_id, status, attempts, created_at, next_attempt_ts, error)
+         VALUES (?, 'suppressed', 0, ?, ?, ?)
+         ON CONFLICT(node_id) DO NOTHING`,
+      )
+      .bind(nodeId, now, now, reason.slice(0, 200));
+  }
+
   /**
    * Persist one successful classification (call log + verdict + optional queue
    * entry) in a single D1 batch, so each deal costs one subrequest here.
@@ -291,6 +306,7 @@ export class Repo {
     now: number,
     call: { latencyMs: number | null; inputTokens: number | null; outputTokens: number | null },
     queueNotification: boolean,
+    suppressedReason?: string | null,
   ): Promise<void> {
     const statements = [
       this.classifierCallStatement(
@@ -305,12 +321,36 @@ export class Repo {
       this.classificationStatement(nodeId, result, now),
     ];
     if (queueNotification) statements.push(this.enqueueNotificationStatement(nodeId, now));
+    else if (suppressedReason) statements.push(this.suppressedNotificationStatement(nodeId, now, suppressedReason));
     await this.db.batch(statements);
   }
 
   // ---------------------------------------------------------- notifications
   async enqueueNotification(nodeId: number, now: number): Promise<void> {
     await this.enqueueNotificationStatement(nodeId, now).run();
+  }
+
+  /**
+   * Sent alerts within the dedupe window plus all still-pending alerts (which
+   * may be from this cycle or waiting on retries), newest first.
+   */
+  async loadRecentAlerts(sinceTs: number, limit = 100): Promise<AlertRef[]> {
+    const res = await this.db
+      .prepare(
+        `SELECT n.node_id AS node_id, d.title AS title, d.merchant AS merchant
+         FROM notifications n
+         JOIN deals d ON d.node_id = n.node_id
+         WHERE n.status = 'pending' OR (n.status = 'sent' AND n.sent_at >= ?)
+         ORDER BY n.node_id DESC
+         LIMIT ?`,
+      )
+      .bind(sinceTs, limit)
+      .all<{ node_id: number; title: string; merchant: string }>();
+    return rowsOf(res).map((row) => ({
+      nodeId: Number(row.node_id),
+      title: row.title ?? "",
+      merchant: row.merchant ?? "",
+    }));
   }
 
   /**

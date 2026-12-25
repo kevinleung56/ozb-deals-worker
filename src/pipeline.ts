@@ -2,6 +2,7 @@
 import type { AiRunner } from "./classifier";
 import { classifyDeal, shouldPush } from "./classifier";
 import { loadConfig, type AppConfig } from "./config";
+import { findDuplicateAlert, type AlertRef } from "./dedupe";
 import { fetchLive, FeedError } from "./ozbargain";
 import { buildShopperState, isLearningMode } from "./learning";
 import { Repo } from "./repo";
@@ -45,6 +46,7 @@ function emptySummary(feed = "ok"): CycleSummary {
     notifications_retrying: 0,
     notifications_failed: 0,
     notifications_suppressed: 0,
+    duplicates_suppressed: 0,
   };
 }
 
@@ -169,6 +171,19 @@ async function classifyPending(
   const ai = resolveAi(env, deps);
   let consecutiveErrors = 0;
 
+  // Loaded lazily on the first alert-worthy deal; grows with alerts queued in
+  // this cycle so same-cycle duplicates are caught too.
+  let alertRefs: AlertRef[] | null = null;
+  const recentAlerts = async (): Promise<AlertRef[]> => {
+    if (alertRefs === null) {
+      alertRefs =
+        config.duplicateWindowHours > 0
+          ? await repo.loadRecentAlerts(now - config.duplicateWindowHours * 3600)
+          : [];
+    }
+    return alertRefs;
+  };
+
   for (const row of rows) {
     const nodeId = Number(row.node_id);
     const postedTs = Number(row.posted_ts ?? row.first_seen_at ?? now);
@@ -213,15 +228,35 @@ async function classifyPending(
     consecutiveErrors = 0;
 
     const push = shouldPush(result, config.alertMinConfidence);
+    let suppressedReason: string | null = null;
+    if (push && !config.dryRun) {
+      const refs = await recentAlerts();
+      const duplicate = findDuplicateAlert({ nodeId, title: row.title, merchant }, refs);
+      if (duplicate) {
+        suppressedReason = `near-duplicate of #${duplicate.nodeId} (${Math.round(duplicate.score * 100)}% similar)`;
+      } else {
+        refs.push({ nodeId, title: row.title, merchant });
+      }
+    }
     await repo.saveClassificationOutcome(
       nodeId,
       result,
       now,
       { latencyMs: result.latencyMs, inputTokens: result.inputTokens, outputTokens: result.outputTokens },
-      push && !config.dryRun,
+      push && !config.dryRun && !suppressedReason,
+      suppressedReason,
     );
     summary.classified += 1;
-    if (push) summary.alerts_queued += 1;
+    if (suppressedReason) {
+      summary.duplicates_suppressed += 1;
+      log("info", "duplicate alert suppressed", {
+        node_id: nodeId,
+        title: row.title.slice(0, 120),
+        reason: suppressedReason,
+      });
+    } else if (push) {
+      summary.alerts_queued += 1;
+    }
     log("info", "classified", {
       node_id: nodeId,
       verdict: result.verdict,
@@ -230,6 +265,7 @@ async function classifyPending(
       match: result.matchScore,
       push,
       learning_mode: learningMode,
+      duplicate_suppressed: Boolean(suppressedReason),
       latency_ms: result.latencyMs,
       title: row.title.slice(0, 120),
     });

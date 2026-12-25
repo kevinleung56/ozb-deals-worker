@@ -25,7 +25,7 @@ Telegram webhook ──► Worker ──► D1 (feedback/mutes/prefs) + editMess
 | --- | --- | --- |
 | Workers requests | 100,000/day | ~1,440 cron + a few webhook/admin calls |
 | Workers CPU | 10 ms/invocation | I/O-bound; parsing is tiny |
-| Workers subrequests | 50/invocation (D1 queries count too) | ≤ ~40 on a worst-case cycle (see below) |
+| Workers subrequests | 50/invocation (D1 queries count too) | ≤ ~41 on a worst-case cycle (see below) |
 | Workers AI | 10,000 neurons/day (resets 00:00 UTC) | ~25 neurons/deal with `mistral-small-3.1-24b-instruct` (≈400 deals/day); real feed volume is ~75/day |
 | D1 | 500 MB, 100k writes/day | Tiny tables, ≤ ~20 rows/min |
 | Durable Objects | 100,000 requests/day, 13,000 GB-s/day, 100k rows written/day (SQLite-backed, free) | 20 s alarm = 4,320 alarms/day + a few admin calls; each cycle runs ~1–3 s (~600–1,700 GB-s/day) |
@@ -39,9 +39,9 @@ are retried on the next cycle; the feed keeps advancing and nothing breaks. Swap
 **Subrequest budget:** Workers Free allows 50 subrequests per invocation (D1 queries, `fetch`, Workers AI and
 Telegram calls each count). The pipeline batches D1 writes (`deals` upserts, learning reads, per-deal outcome writes)
 and joins notification context into one query, so a worst-case cycle with defaults costs about
-`11 + 2 × classified + 2 × notified` ≈ 39 subrequests (6 classified, 8 pushed), plus at most one signal check when
-flushing while no base profile is set. Raising both limits together can push a cycle over 50; the unit tests assert
-the default ceiling stays under budget.
+`11 + 2 × classified + 2 × notified` ≈ 39 subrequests (6 classified, 8 pushed), plus at most one recent-alert lookup
+when an alert is classified and one signal check when flushing with no base profile. Raising both limits together can
+push a cycle over 50; the unit tests assert the default ceiling stays under budget.
 
 **Latency:** the Durable Object alarm polls every `POLL_INTERVAL_SECONDS` (default 20 s, min 10, max 60), so a new
 deal is typically classified and pushed within ~20–25 s of appearing. A cycle that starts late or overlaps is skipped by
@@ -192,6 +192,7 @@ Edit `[vars]` in `wrangler.toml` (re-deploy with `npx wrangler deploy` after cha
 | `ALERT_MIN_CONFIDENCE` | `0.6` | Push only `verdict=alert` at or above this confidence |
 | `MAX_PUSHES_PER_DAY` | `15` | Rolling 24 h cap on Telegram pushes (normal personalized mode) |
 | `COLD_START_MAX_PUSHES_PER_DAY` | `3` | Rolling 24 h starter-push cap while learning mode has no signals yet (min 1, max 25) |
+| `DUPLICATE_WINDOW_HOURS` | `24` | Suppress a near-duplicate of an alert sent/queued in this many hours (0 disables, max 168) |
 | `MAX_ALERT_AGE_SECONDS` | `7200` | Deals older than this are marked `stale` and never alerted |
 | `INITIAL_LOOKBACK_SECONDS` | `180` | First-run lookback before a `live_last_ts` cursor exists |
 | `MAX_CLASSIFY_PER_CYCLE` | `6` | Per-minute classification spend guard (min 1, max 20) |
@@ -223,7 +224,8 @@ cycle:
    mode (neutral broad-appeal prompt); the first signal switches to the personalized prompt. If a deal fails
    classification it stays unclassified but moves behind fresh deals for the next cycle (`classifier_calls` failure
    count orders the queue), so one bad title cannot block other deals. After 2 consecutive AI failures the cycle stops
-   classifying early (likely outage/quota), and retries next cycle.
+   classifying early (likely outage/quota), and retries next cycle. Alert-worthy deals are checked against near-duplicate
+   suppression (see below) before being queued.
 4. Flushes due `notifications` using one joined query for context: enforces the rolling-24 h push cap (over-cap alerts
    are marked `suppressed`), re-checks deal expiry, sends via Telegram, retries failures with backoff, and marks
    permanently failed after `MAX_PUSH_ATTEMPTS`. While learning mode is on, the effective cap is
@@ -231,7 +233,24 @@ cycle:
 5. Releases the lock.
 
 Every cycle logs one JSON summary (visible with `npx wrangler tail`) such as
-`{"msg":"cycle complete","source":"poller","feed":"ok","new_deals":3,"classified":3,"alerts_queued":1,...,"notifications_sent":1}`.
+`{"msg":"cycle complete","source":"poller","feed":"ok","new_deals":3,"classified":3,"alerts_queued":1,"duplicates_suppressed":0,...,"notifications_sent":1}`.
+
+### Duplicate suppression
+
+Two layers keep repeats off Telegram:
+
+1. **Same post (`node_id`)** is never processed or alert twice: `deals` and `notifications` are keyed by `node_id`, feed
+   upserts ignore conflicts, and sent rows are never re-sent.
+2. **Near-duplicate new posts** are suppressed before queueing: an alert-worthy deal is compared with alerts sent within
+   `DUPLICATE_WINDOW_HOURS` (default 24 h, 0 disables) plus any still-pending notifications and alerts already queued
+   earlier in the same cycle. Titles are normalised (lowercase, prices/percentages and `@ store` / `via store` suffixes
+   stripped, delivery/filler words removed, size units joined, optional speed-class specs like U3/V30/A2 ignored). A
+   match needs title Jaccard similarity ≥ 0.85, equal capacity/pack-size tokens (so 512GB vs 1TB and 2-pack vs 1-pack
+   differ) and equal pure model numbers (990 vs 980 differ); known different stores also block the match, while an
+   unknown store (`via Store` titles) still compares. The duplicate's classification is stored as `alert`, a
+   `notifications` row is saved as `suppressed` with `error = "near-duplicate of #<node> (<n>% similar)"`, and the cycle
+   reports `duplicates_suppressed`. Alerts older than the window are eligible again, and pending alerts (queued or
+   retrying) are part of the reference set, so a second near-identical post is suppressed while the first is delivered.
 A poller cycle that throws is caught, recorded in the poller state (`last_error`, `consecutive_errors`) and still
 re-arms the next alarm so the chain cannot die. `/admin/poller` returns the poller snapshot (`enabled`, `interval_seconds`,
 `alarm_at`, `runs`, `last_run_at`, `last_summary`, `last_error`, `consecutive_errors`).
@@ -245,7 +264,7 @@ re-arms the next alarm so the chain cannot die. `/admin/poller` returns the poll
 cp .dev.vars.example .dev.vars      # fill in test values
 npm run db:migrate:local            # applies migrations to .wrangler/state
 npm run dev                         # http://localhost:8787
-npm test                            # 91 unit/integration tests (vitest + in-memory D1 shim)
+npm test                            # 102 unit/integration tests (vitest + in-memory D1 shim)
 npm run typecheck
 ```
 
@@ -295,6 +314,7 @@ src/pipeline.ts            runCycle: lock → poll → classify → flush notifi
 src/ozbargain.ts           Live feed fetch + parsing
 src/classifier.ts          Prompt, JSON schema, Workers AI call, parsing, shouldPush
 src/learning.ts            Learned notes, learning-mode detection + prompt shopper state
+src/dedupe.ts              Near-duplicate alert detection (title fingerprint + store check)
 src/repo.ts                D1 data access
 src/telegram.ts            Alert HTML/keyboard, callback parsing, Bot API client
 src/bot.ts                 Webhook update handling: owner check, feedback buttons, commands

@@ -11,6 +11,7 @@ export interface Env {
   ALERT_MIN_CONFIDENCE?: string;
   MAX_PUSHES_PER_DAY?: string;
   COLD_START_MAX_PUSHES_PER_DAY?: string;
+  DUPLICATE_WINDOW_HOURS?: string;
   MAX_ALERT_AGE_SECONDS?: string;
   INITIAL_LOOKBACK_SECONDS?: string;
   MAX_CLASSIFY_PER_CYCLE?: string;
@@ -115,6 +116,7 @@ export interface CycleSummary {
   notifications_retrying: number;
   notifications_failed: number;
   notifications_suppressed: number;
+  duplicates_suppressed: number;
 }
 
 export interface TelegramUser {

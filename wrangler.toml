@@ -41,6 +41,9 @@ MAX_PUSHES_PER_DAY = "15"
 # Learning mode (no profile/preferences/feedback yet) sends at most this many
 # starter alerts per rolling 24 h so there is something to rate.
 COLD_START_MAX_PUSHES_PER_DAY = "3"
+# Suppress near-duplicate alert pushes against alerts sent (or queued) in this
+# many hours. 0 disables duplicate suppression.
+DUPLICATE_WINDOW_HOURS = "24"
 MAX_ALERT_AGE_SECONDS = "7200"
 INITIAL_LOOKBACK_SECONDS = "180"
 MAX_CLASSIFY_PER_CYCLE = "6"

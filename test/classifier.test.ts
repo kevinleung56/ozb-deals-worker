@@ -254,6 +254,7 @@ describe("config defaults", () => {
     expect(config.maxClassifyPerCycle).toBe(6);
     expect(config.maxNotifyPerCycle).toBe(8);
     expect(config.coldStartMaxPushesPerDay).toBe(3);
+    expect(config.duplicateWindowHours).toBe(24);
     expect(config.profile).toEqual({ about: "", want: [], avoid: [] });
     expect(config.dryRun).toBe(false);
   });
@@ -265,6 +266,7 @@ describe("config defaults", () => {
       MAX_CLASSIFY_PER_CYCLE: "999",
       MAX_PUSHES_PER_DAY: "0",
       COLD_START_MAX_PUSHES_PER_DAY: "0",
+      DUPLICATE_WINDOW_HOURS: "0",
       PROFILE_WANT: "Monitors; Cameras\nCoffee gear",
       PROFILE_AVOID: "",
       DRY_RUN: "true",
@@ -274,6 +276,7 @@ describe("config defaults", () => {
     expect(config.maxClassifyPerCycle).toBe(20);
     expect(config.maxPushesPerDay).toBe(1);
     expect(config.coldStartMaxPushesPerDay).toBe(1);
+    expect(config.duplicateWindowHours).toBe(0);
     expect(config.profile.about).toBe("");
     expect(config.profile.want).toEqual(["Monitors", "Cameras", "Coffee gear"]);
     expect(config.profile.avoid).toEqual([]);
