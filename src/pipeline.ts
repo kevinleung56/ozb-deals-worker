@@ -80,7 +80,11 @@ function resolveAi(env: Env, deps: PipelineDeps): AiRunner {
     (env.AI as unknown as { run(m: string, i: unknown): Promise<unknown> }).run(model, inputs);
 }
 
-export async function runCycle(env: Env, now: number, deps: PipelineDeps = {}): Promise<CycleSummary> {
+export async function runCycle(
+  env: Env,
+  now: number,
+  deps: PipelineDeps = {},
+): Promise<CycleSummary> {
   const config = deps.config ?? loadConfig(env);
   const log = deps.logger ?? defaultLogger;
   const repo = new Repo(env.DB);
@@ -132,7 +136,9 @@ async function pollLive(
   }
 
   let newest = Math.max(last, response.timestamp);
-  const records = [...response.records].sort((a, b) => a.postedTs - b.postedTs || a.nodeId - b.nodeId);
+  const records = [...response.records].sort(
+    (a, b) => a.postedTs - b.postedTs || a.nodeId - b.nodeId,
+  );
   const dealRecords = [];
   for (const rec of records) {
     if (rec.postedTs) newest = Math.max(newest, rec.postedTs);
@@ -317,7 +323,11 @@ async function classifyPending(
       nodeId,
       result,
       now,
-      { latencyMs: result.latencyMs, inputTokens: result.inputTokens, outputTokens: result.outputTokens },
+      {
+        latencyMs: result.latencyMs,
+        inputTokens: result.inputTokens,
+        outputTokens: result.outputTokens,
+      },
       push && !config.dryRun && !suppressedReason,
       suppressedReason,
     );
@@ -379,7 +389,9 @@ async function classifyPending(
       log("warn", "primary classifier failed; used fallback model", {
         node_id: nodeId,
         fallback_model: result.model,
-        primary_error: primaryError ? primaryError.slice(0, 200) : "skipped after repeated failures",
+        primary_error: primaryError
+          ? primaryError.slice(0, 200)
+          : "skipped after repeated failures",
       });
     }
     log("info", "classified", {
@@ -506,7 +518,6 @@ async function classifyPending(
       );
     }
   }
-
 }
 
 async function flushNotifications(
@@ -522,9 +533,13 @@ async function flushNotifications(
 
   const telegram =
     deps.telegram ??
-    (config.telegramBotToken ? new TelegramClient(config.telegramBotToken, { fetchImpl: deps.fetchImpl }) : null);
+    (config.telegramBotToken
+      ? new TelegramClient(config.telegramBotToken, { fetchImpl: deps.fetchImpl })
+      : null);
   if (!telegram || !config.telegramChatId) {
-    log("warn", "Telegram is not configured; notifications stay queued", { pending: pending.length });
+    log("warn", "Telegram is not configured; notifications stay queued", {
+      pending: pending.length,
+    });
     return;
   }
   if (config.dryRun) {
@@ -597,7 +612,12 @@ async function flushNotifications(
         const delay = Math.min(60 * 2 ** (attempts - 1), 900);
         await repo.markNotificationRetry(nodeId, attempts, now + delay, message);
         summary.notifications_retrying += 1;
-        log("warn", "push failed; will retry", { node_id: nodeId, attempts, retry_in_s: delay, error: message });
+        log("warn", "push failed; will retry", {
+          node_id: nodeId,
+          attempts,
+          retry_in_s: delay,
+          error: message,
+        });
       }
     }
   }

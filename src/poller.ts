@@ -165,8 +165,14 @@ export class DealPoller {
       }
     } catch (err) {
       const message = errorMessage(err);
-      next = { ...next, lastError: message, consecutiveErrors: (stored.consecutiveErrors ?? 0) + 1 };
-      cycleIssues = [{ key: "poller_cycle_crashed", message: `poller cycle crashed: ${message}`, at: now }];
+      next = {
+        ...next,
+        lastError: message,
+        consecutiveErrors: (stored.consecutiveErrors ?? 0) + 1,
+      };
+      cycleIssues = [
+        { key: "poller_cycle_crashed", message: `poller cycle crashed: ${message}`, at: now },
+      ];
       this.logger("error", "poller cycle crashed", {
         error: message,
         consecutive_errors: next.consecutiveErrors,

@@ -107,7 +107,10 @@ export class Repo {
 
   // -------------------------------------------------------------------- kv
   async getKV(key: string): Promise<string | null> {
-    const row = await this.db.prepare("SELECT value FROM kv WHERE key = ?").bind(key).first<{ value: string }>();
+    const row = await this.db
+      .prepare("SELECT value FROM kv WHERE key = ?")
+      .bind(key)
+      .first<{ value: string }>();
     return row ? row.value : null;
   }
 
@@ -213,7 +216,10 @@ export class Repo {
    * a classifier call move behind fresh deals so one bad title cannot block the
    * queue (they are still retried and age out via maxAlertAgeSeconds).
    */
-  async unclassifiedDeals(limit: number, now: number = Math.floor(Date.now() / 1000)): Promise<DealRow[]> {
+  async unclassifiedDeals(
+    limit: number,
+    now: number = Math.floor(Date.now() / 1000),
+  ): Promise<DealRow[]> {
     const res = await this.db
       .prepare(
         `SELECT d.*, m.votes_up AS votes_up, m.votes_down AS votes_down,
@@ -443,7 +449,11 @@ export class Repo {
       );
   }
 
-  async saveClassification(nodeId: number, result: ClassificationResult, now: number): Promise<void> {
+  async saveClassification(
+    nodeId: number,
+    result: ClassificationResult,
+    now: number,
+  ): Promise<void> {
     await this.classificationStatement(nodeId, result, now).run();
   }
 
@@ -501,7 +511,15 @@ export class Repo {
     outputTokens: number | null = null,
     error: string | null = null,
   ): Promise<void> {
-    await this.classifierCallStatement(nodeId, calledAt, ok, latencyMs, inputTokens, outputTokens, error).run();
+    await this.classifierCallStatement(
+      nodeId,
+      calledAt,
+      ok,
+      latencyMs,
+      inputTokens,
+      outputTokens,
+      error,
+    ).run();
   }
 
   private enqueueNotificationStatement(nodeId: number, now: number): D1PreparedStatement {
@@ -553,7 +571,8 @@ export class Repo {
       this.classificationStatement(nodeId, result, now),
     ];
     if (queueNotification) statements.push(this.enqueueNotificationStatement(nodeId, now));
-    else if (suppressedReason) statements.push(this.suppressedNotificationStatement(nodeId, now, suppressedReason));
+    else if (suppressedReason)
+      statements.push(this.suppressedNotificationStatement(nodeId, now, suppressedReason));
     await this.db.batch(statements);
   }
 
@@ -640,7 +659,9 @@ export class Repo {
         attempts: Number(row.attempts ?? 0),
         expired:
           Number(row.expired) === 1 ||
-          (row.expires_at !== null && row.expires_at !== undefined && Number(row.expires_at) <= now),
+          (row.expires_at !== null &&
+            row.expires_at !== undefined &&
+            Number(row.expires_at) <= now),
         ctx,
       };
     });
@@ -700,16 +721,25 @@ export class Repo {
       .run();
   }
 
-  async markNotificationRetry(nodeId: number, attempts: number, nextAttemptTs: number, error: string): Promise<void> {
+  async markNotificationRetry(
+    nodeId: number,
+    attempts: number,
+    nextAttemptTs: number,
+    error: string,
+  ): Promise<void> {
     await this.db
-      .prepare("UPDATE notifications SET attempts = ?, next_attempt_ts = ?, error = ? WHERE node_id = ?")
+      .prepare(
+        "UPDATE notifications SET attempts = ?, next_attempt_ts = ?, error = ? WHERE node_id = ?",
+      )
       .bind(attempts, nextAttemptTs, error.slice(0, 500), nodeId)
       .run();
   }
 
   async markNotificationFailed(nodeId: number, attempts: number, error: string): Promise<void> {
     await this.db
-      .prepare("UPDATE notifications SET status = 'failed', attempts = ?, error = ? WHERE node_id = ?")
+      .prepare(
+        "UPDATE notifications SET status = 'failed', attempts = ?, error = ? WHERE node_id = ?",
+      )
       .bind(attempts, error.slice(0, 500), nodeId)
       .run();
   }
@@ -852,29 +882,34 @@ export class Repo {
    * Everything the classifier prompt needs (prefs, feedback examples, learned
    * notes, muted keys) loaded in one D1 batch = one subrequest.
    */
-  async loadClassifierInputs(now: number, exampleLimit = 4, notesLimit = 3): Promise<ClassifierInputs> {
+  async loadClassifierInputs(
+    now: number,
+    exampleLimit = 4,
+    notesLimit = 3,
+  ): Promise<ClassifierInputs> {
     const since = now - 30 * 86400;
-    const [prefsRes, likesRes, dislikesRes, merchantsRes, categoriesRes, mutesRes] = await this.db.batch([
-      this.db.prepare("SELECT kind, text FROM preferences ORDER BY created_at ASC, id ASC"),
-      this.db
-        .prepare(
-          `SELECT d.title AS title FROM feedback f
+    const [prefsRes, likesRes, dislikesRes, merchantsRes, categoriesRes, mutesRes] =
+      await this.db.batch([
+        this.db.prepare("SELECT kind, text FROM preferences ORDER BY created_at ASC, id ASC"),
+        this.db
+          .prepare(
+            `SELECT d.title AS title FROM feedback f
            JOIN deals d ON d.node_id = f.node_id
            WHERE f.signal = 'like'
            ORDER BY f.created_at DESC, f.id DESC LIMIT ?`,
-        )
-        .bind(exampleLimit),
-      this.db
-        .prepare(
-          `SELECT d.title AS title FROM feedback f
+          )
+          .bind(exampleLimit),
+        this.db
+          .prepare(
+            `SELECT d.title AS title FROM feedback f
            JOIN deals d ON d.node_id = f.node_id
            WHERE f.signal IN ('nope', 'mute')
            ORDER BY f.created_at DESC, f.id DESC LIMIT ?`,
-        )
-        .bind(exampleLimit),
-      this.db
-        .prepare(
-          `SELECT d.merchant AS merchant, COUNT(*) AS n,
+          )
+          .bind(exampleLimit),
+        this.db
+          .prepare(
+            `SELECT d.merchant AS merchant, COUNT(*) AS n,
                   SUM(CASE WHEN f.signal = 'like' THEN 1 ELSE 0 END) AS likes
            FROM feedback f
            JOIN deals d ON d.node_id = f.node_id
@@ -883,11 +918,11 @@ export class Repo {
            HAVING COUNT(*) >= 2
            ORDER BY n DESC
            LIMIT 10`,
-        )
-        .bind(since),
-      this.db
-        .prepare(
-          `SELECT c.category AS category, COUNT(*) AS n,
+          )
+          .bind(since),
+        this.db
+          .prepare(
+            `SELECT c.category AS category, COUNT(*) AS n,
                   SUM(CASE WHEN f.signal = 'like' THEN 1 ELSE 0 END) AS likes
            FROM feedback f
            JOIN classifications c ON c.node_id = f.node_id
@@ -896,10 +931,10 @@ export class Repo {
            HAVING COUNT(*) >= 2
            ORDER BY n DESC
            LIMIT 10`,
-        )
-        .bind(since),
-      this.db.prepare("SELECT merchant_key, expires_at FROM mutes"),
-    ]);
+          )
+          .bind(since),
+        this.db.prepare("SELECT merchant_key, expires_at FROM mutes"),
+      ]);
 
     const want: string[] = [];
     const avoid: string[] = [];
@@ -1055,14 +1090,20 @@ export class Repo {
     const key = merchantKey(merchant);
     if (!key) return false;
     const row = await this.db
-      .prepare("SELECT 1 AS x FROM mutes WHERE merchant_key = ? AND (expires_at IS NULL OR expires_at > ?)")
+      .prepare(
+        "SELECT 1 AS x FROM mutes WHERE merchant_key = ? AND (expires_at IS NULL OR expires_at > ?)",
+      )
       .bind(key, now)
       .first<{ x: number }>();
     return row !== null;
   }
 
   // ------------------------------------------------------------ preferences
-  async addPreference(kind: "want" | "avoid", text: string, now: number): Promise<"added" | "exists" | "limit"> {
+  async addPreference(
+    kind: "want" | "avoid",
+    text: string,
+    now: number,
+  ): Promise<"added" | "exists" | "limit"> {
     const clean = text.replace(/\s+/g, " ").trim().slice(0, 200);
     if (!clean) return "exists";
     const existing = await this.db
@@ -1112,7 +1153,9 @@ export class Repo {
         .prepare("SELECT COUNT(*) AS n FROM deals WHERE first_seen_at >= ? AND first_seen_at <= ?")
         .bind(sinceTs, untilTs),
       this.db
-        .prepare("SELECT COUNT(*) AS n FROM notifications WHERE status = 'sent' AND sent_at >= ? AND sent_at <= ?")
+        .prepare(
+          "SELECT COUNT(*) AS n FROM notifications WHERE status = 'sent' AND sent_at >= ? AND sent_at <= ?",
+        )
         .bind(sinceTs, untilTs),
       this.db
         .prepare(
@@ -1164,7 +1207,10 @@ export class Repo {
 
   async stats(now: number): Promise<Record<string, unknown>> {
     const scalar = async (sql: string, params: unknown[] = []): Promise<number> => {
-      const row = await this.db.prepare(sql).bind(...params).first<{ n: number }>();
+      const row = await this.db
+        .prepare(sql)
+        .bind(...params)
+        .first<{ n: number }>();
       return Number(row?.n ?? 0);
     };
     const verdicts: Record<string, number> = {};

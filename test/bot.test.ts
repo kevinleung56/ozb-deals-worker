@@ -2,11 +2,24 @@ import { describe, expect, it } from "vitest";
 import { handleTelegramUpdate, HELP_TEXT, isOwnerUpdate, type BotContext } from "../src/bot";
 import { Repo } from "../src/repo";
 import type { TelegramClient } from "../src/telegram";
-import { callbackUpdate, commandUpdate, EMPTY_PROFILE, FakeTelegram, makeConfig, MemoryD1 } from "./helpers";
+import {
+  callbackUpdate,
+  commandUpdate,
+  EMPTY_PROFILE,
+  FakeTelegram,
+  makeConfig,
+  MemoryD1,
+} from "./helpers";
 
 const NOW = 1_800_000_000;
 
-async function seedAlert(repo: Repo, nodeId: number, title: string, now = NOW, category = "electronics") {
+async function seedAlert(
+  repo: Repo,
+  nodeId: number,
+  title: string,
+  now = NOW,
+  category = "electronics",
+) {
   await repo.upsertLiveDeal(
     {
       nodeId,
@@ -87,11 +100,19 @@ describe("feedback buttons", () => {
     await seedAlert(repo, 1002, "Sony A7C II Camera $2,388 @ Harvey Norman");
 
     await handleTelegramUpdate(callbackUpdate("fb:nope:1002", { callbackId: "cb-1" }), ctxFor());
-    await handleTelegramUpdate(callbackUpdate("fb:like:1002", { callbackId: "cb-2" }), ctxFor(NOW + 5));
+    await handleTelegramUpdate(
+      callbackUpdate("fb:like:1002", { callbackId: "cb-2" }),
+      ctxFor(NOW + 5),
+    );
 
-    const rows = await db.prepare("SELECT node_id, signal, created_at FROM feedback").all<Record<string, unknown>>();
+    const rows = await db
+      .prepare("SELECT node_id, signal, created_at FROM feedback")
+      .all<Record<string, unknown>>();
     expect(rows.results).toEqual([{ node_id: 1002, signal: "like", created_at: NOW + 5 }]);
-    expect(telegram.answers.map((a) => a.text)).toEqual(["Saved: not for me 👎", "Saved: more like this 👍"]);
+    expect(telegram.answers.map((a) => a.text)).toEqual([
+      "Saved: not for me 👎",
+      "Saved: more like this 👍",
+    ]);
     const learned = await repo.getLearnedContext(NOW + 10);
     expect(learned.likedExamples).toEqual(["Sony A7C II Camera $2,388 @ Harvey Norman"]);
     expect(learned.dislikedExamples).toEqual([]);
@@ -108,16 +129,24 @@ describe("feedback buttons", () => {
     expect(await repo.isMuted("Harvey Norman")).toBe(true);
     expect((await repo.listMutes()).map((m) => m.merchant)).toEqual(["Harvey Norman"]);
     expect((await repo.getFeedback(1003))?.signal).toBe("mute");
-    expect((await repo.getLearnedContext(NOW)).dislikedExamples).toEqual(["Dyson V15 Vacuum $899 @ Harvey Norman"]);
+    expect((await repo.getLearnedContext(NOW)).dislikedExamples).toEqual([
+      "Dyson V15 Vacuum $899 @ Harvey Norman",
+    ]);
   });
 
   it("rejects bad callback data, missing deals and mute-without-store", async () => {
     const { repo, telegram, ctxFor } = await setup();
     await seedAlert(repo, 1004, "Free sample with no store");
 
-    expect(await handleTelegramUpdate(callbackUpdate("garbage"), ctxFor())).toBe("callback:unknown");
-    expect(await handleTelegramUpdate(callbackUpdate("fb:like:999999"), ctxFor())).toBe("callback:missing_deal");
-    expect(await handleTelegramUpdate(callbackUpdate("fb:mute:1004"), ctxFor())).toBe("callback:no_merchant");
+    expect(await handleTelegramUpdate(callbackUpdate("garbage"), ctxFor())).toBe(
+      "callback:unknown",
+    );
+    expect(await handleTelegramUpdate(callbackUpdate("fb:like:999999"), ctxFor())).toBe(
+      "callback:missing_deal",
+    );
+    expect(await handleTelegramUpdate(callbackUpdate("fb:mute:1004"), ctxFor())).toBe(
+      "callback:no_merchant",
+    );
 
     expect(telegram.answers.map((a) => a.text)).toEqual([
       "Unsupported action",
@@ -138,7 +167,10 @@ describe("feedback buttons", () => {
       ctxFor(),
     );
     expect(cb).toBe("ignored:not_owner");
-    const cmd = await handleTelegramUpdate(commandUpdate("/mute Amazon", { fromId: 999, chatId: 999 }), ctxFor());
+    const cmd = await handleTelegramUpdate(
+      commandUpdate("/mute Amazon", { fromId: 999, chatId: 999 }),
+      ctxFor(),
+    );
     expect(cmd).toBe("ignored:not_owner");
 
     expect(telegram.answers).toHaveLength(0);
@@ -153,7 +185,9 @@ describe("Telegram commands", () => {
   it("handles /help and /start", async () => {
     const { telegram, ctxFor } = await setup();
     expect(await handleTelegramUpdate(commandUpdate("/help"), ctxFor())).toBe("command:help");
-    expect(await handleTelegramUpdate(commandUpdate("/start@ozb_deals_bot"), ctxFor())).toBe("command:start");
+    expect(await handleTelegramUpdate(commandUpdate("/start@ozb_deals_bot"), ctxFor())).toBe(
+      "command:start",
+    );
     expect(telegram.texts).toHaveLength(2);
     expect(telegram.texts[0].text).toBe(HELP_TEXT);
     expect(telegram.texts[0].text).toContain("/want <text>");

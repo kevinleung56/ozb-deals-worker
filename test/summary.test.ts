@@ -51,11 +51,12 @@ async function seedDeal(
 }
 
 function mockTelegram() {
-  const fetchMock = vi.fn(async () =>
-    new Response(JSON.stringify({ ok: true, result: { message_id: 1 } }), {
-      status: 200,
-      headers: { "content-type": "application/json" },
-    }),
+  const fetchMock = vi.fn(
+    async () =>
+      new Response(JSON.stringify({ ok: true, result: { message_id: 1 } }), {
+        status: 200,
+        headers: { "content-type": "application/json" },
+      }),
   );
   vi.stubGlobal("fetch", fetchMock);
   return fetchMock;
@@ -77,7 +78,11 @@ describe("scheduled summaries", () => {
     await seedDeal(repo, 9502, "Generic biscuits", now, { verdict: "ignore" });
 
     const fetchMock = mockTelegram();
-    const config = makeConfig({ digestHour: 8, weeklySummaryWeekday: null, weeklySummaryHour: null });
+    const config = makeConfig({
+      digestHour: 8,
+      weeklySummaryWeekday: null,
+      weeklySummaryHour: null,
+    });
     const env = { DB: db.asD1() } as unknown as Env;
 
     expect(await maybeSendSummaries(env, config, now)).toEqual(["daily"]);
@@ -106,10 +111,16 @@ describe("scheduled summaries", () => {
   it("skips a daily digest with no activity and marks the day handled", async () => {
     const db = new MemoryD1();
     const fetchMock = mockTelegram();
-    const config = makeConfig({ digestHour: 8, weeklySummaryWeekday: null, weeklySummaryHour: null });
+    const config = makeConfig({
+      digestHour: 8,
+      weeklySummaryWeekday: null,
+      weeklySummaryHour: null,
+    });
     const env = { DB: db.asD1() } as unknown as Env;
 
-    expect(await maybeSendSummaries(env, config, Date.UTC(2026, 11, 25, 21, 0, 0) / 1000)).toEqual([]);
+    expect(await maybeSendSummaries(env, config, Date.UTC(2026, 11, 25, 21, 0, 0) / 1000)).toEqual(
+      [],
+    );
     expect(fetchMock).not.toHaveBeenCalled();
     expect(await new Repo(db.asD1()).getKV("digest_sent_date")).toBe("2026-12-26");
   });
@@ -150,7 +161,11 @@ describe("scheduled summaries", () => {
       sentAt: now - 3000,
     });
     const fetchMock = mockTelegram();
-    const config = makeConfig({ digestHour: 8, weeklySummaryWeekday: null, weeklySummaryHour: null });
+    const config = makeConfig({
+      digestHour: 8,
+      weeklySummaryWeekday: null,
+      weeklySummaryHour: null,
+    });
     await maybeSendSummaries({ DB: db.asD1() } as unknown as Env, config, now);
     const [, init] = fetchMock.mock.calls[0] as unknown as [string, RequestInit];
     const body = JSON.parse(String(init.body)) as { text: string; parse_mode?: string };

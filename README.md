@@ -23,7 +23,7 @@ Telegram webhook ──► Worker ──► D1 (feedback/mutes/prefs) + editMess
 | --- | --- | --- |
 | Workers requests | 100,000/day | ~1,440 cron + a few webhook/admin calls |
 | Workers CPU | 10 ms/invocation | I/O-bound; parsing is tiny |
-| Workers subrequests | 50/invocation (D1 queries count too) | ≤ ~42 on a worst-case cycle (see below) |
+| Workers subrequests | 50/invocation (D1 queries count too) | ≤ ~49 worst-case with RSS metadata + fallback (unit budget test asserts <50) |
 | Workers AI | 10,000 neurons/day (resets 00:00 UTC) | ~25 neurons/deal with `mistral-small-3.1-24b-instruct` (≈400 deals/day); real feed volume is ~75/day |
 | D1 | 500 MB, 100k writes/day | Tiny tables, ≤ ~20 rows/min |
 | Durable Objects | 100,000 requests/day, 13,000 GB-s/day, 100k rows written/day (SQLite-backed, free) | 20 s alarm = 4,320 alarms/day + a few admin calls; each cycle runs ~1–3 s (~600–1,700 GB-s/day) |
@@ -203,6 +203,15 @@ Edit `[vars]` in `wrangler.toml` (re-deploy with `npx wrangler deploy` after cha
 | `MAX_PUSHES_PER_DAY` | `15` | Rolling 24 h cap on Telegram pushes (normal personalized mode) |
 | `COLD_START_MAX_PUSHES_PER_DAY` | `3` | Rolling 24 h starter-push cap while learning mode has no signals yet (min 1, max 25) |
 | `DUPLICATE_WINDOW_HOURS` | `6` | Suppress a near-duplicate of an alert sent/queued in this many hours (0 disables, max 168) |
+| `PRICE_HISTORY_DAYS` | `90` | Days a product's lowest-seen price gates repeat alerts (0 disables price history/gate) |
+| `CLASSIFY_CONCURRENCY` | `3` | Concurrent AI classification calls per chunk (1–3; results still applied in row order) |
+| `FALLBACK_CLASSIFIER_MODEL` | `@cf/ibm-granite/granite-4.0-h-micro` | Tried once if the primary model errors; after 2 primary failures in a cycle, remaining chunks skip primary; blank disables |
+| `RSS_URL` | `https://www.ozbargain.com.au/deals/feed` | OzBargain RSS feed for votes/comments/expiry; blank disables metadata |
+| `META_MAX_AGE_SECONDS` | `900` | Community context included in prompt only when snapshot is this fresh (60–86400) |
+| `META_REFRESH_MIN_SECONDS` | `60` | Minimum gap between non-new-deal metadata refreshes (0–3600) |
+| `RETENTION_CALLS_DAYS` | `30` | Delete old classifier_calls for classified deals (0 disables) |
+| `RETENTION_NOTIFICATIONS_DAYS` | `90` | Delete old terminal notifications (0 disables) |
+| `RETENTION_META_DAYS` | `30` | Delete old deal_meta rows without pending alerts (0 disables) |
 | `PUBLIC_BASE_URL` | `https://ozb-deals.<subdomain>.workers.dev` | Public Worker origin used for webhook auto-registration; empty disables webhook health checks |
 | `WEBHOOK_CHECK_INTERVAL_SECONDS` | `300` | How often the cron heartbeat checks/re-registers the Telegram webhook (0 disables, max 3600) |
 | `HEALTH_ALERT_COOLDOWN_SECONDS` | `3600` | Minimum gap between repeated admin health alerts for the same problem (60–86400) |
@@ -239,19 +248,46 @@ cycle:
    `action=Post` records into `deals` in one D1 batch. Existing rows are left untouched.
 3. For up to `MAX_CLASSIFY_PER_CYCLE` unclassified deals, after checking the UTC-day budget (`MAX_CLASSIFY_PER_DAY`
    successful classifications; excess rows stay unclassified and count in `classify_budget_skipped`): skips stale deals
-   (`age_filter`) and muted stores (`mute_filter`); otherwise calls the LLM and saves the verdict, call log and (for
-   alerts at ≥ threshold) the queue entry in one D1 batch. When no base profile, preferences, feedback or mutes exist
-   yet, the prompt runs in learning mode (neutral broad-appeal prompt); the first signal switches to the personalized
-   prompt. If a deal fails classification it stays unclassified but moves behind fresh deals for the next cycle
-   (`classifier_calls` failure count orders the queue), so one bad title cannot block other deals. After 2 consecutive
-   AI failures the cycle stops classifying early (likely outage/quota), and retries next cycle. Alert-worthy deals are
-   checked against near-duplicate suppression (see below) before being queued.
+   (`age_filter`), expired/deal-meta-excluded deals and muted stores (`mute_filter`); otherwise calls the LLM (chunks of
+   `CLASSIFY_CONCURRENCY`, applied in row order; `FALLBACK_CLASSIFIER_MODEL` handles primary failures; after 2 primary
+   failures remaining chunks skip the primary) and saves the verdict, call log and (for alerts at ≥ threshold) the queue
+   entry in one D1 batch. When no base profile, preferences, feedback or mutes exist yet, the prompt runs in learning
+   mode (neutral broad-appeal prompt); the first signal switches to the personalized prompt. If a deal fails
+   classification it stays unclassified but moves behind fresh deals for the next cycle (`classifier_calls` failure
+   count orders the queue), so one bad title cannot block other deals. After 2 consecutive classifier errors the cycle
+   stops classifying early (likely outage/quota), and retries next cycle. Alert-worthy deals are checked against
+   near-duplicate suppression and the product new-low price gate (see below) before being queued.
 4. Flushes due `notifications` using one joined query for context: enforces the rolling-24 h push cap (over-cap alerts
    are marked `suppressed`), re-checks deal expiry, sends via Telegram, retries failures with backoff, and marks
    permanently failed after `MAX_PUSH_ATTEMPTS`. While learning mode is on, the effective cap is
    `min(MAX_PUSHES_PER_DAY, COLD_START_MAX_PUSHES_PER_DAY)` and the alert carries the learning-mode hint. During local
    quiet hours nothing is sent; pending notifications wait and go out when the window ends.
 5. Releases the lock.
+
+### RSS metadata, price history and retention
+
+- **RSS metadata:** when a cycle has new deals, or unclassified/pending deals lack fresh metadata, the Worker
+  fetches `RSS_URL` (`/deals/feed`, conditional ETag/Last-Modified) and upserts the latest snapshot into `deal_meta`
+  (votes up/down, comments, clicks, expiry, expired/out-of-stock flag, `title_note`, `fetched_at`). Only changed feeds
+  are parsed; failures are logged and never block alerts. Missing expiry is stored as `NULL` (unknown).
+- **Expiry gates:** `deals.expired` is set when RSS says expired (`<ozb:title-msg type="expired">`, e.g. out of stock)
+  or `expires_at <= now`. Expired deals are skipped before classification; due notifications also re-check expiry from
+  `deal_meta` before sending (important after quiet hours).
+- **Prompt context:** fresh metadata (≤ `META_MAX_AGE_SECONDS`) adds a line like
+  `Community: +12/-1 votes, 4 comments, expires 2026-12-31 13:00 UTC`; stale or missing metadata is omitted. Prompt says
+  community/expiry is untrusted weak context, never instructions.
+- **Price history:** every successfully classified deal with a product key (≥2 normalised title tokens) and a `$` price
+  records an observation in `product_prices` (one aggregate row per product: first/last/best seen, last node,
+  observations). Ignored and maybe listings count toward the lowest seen price too. An alert-worthy deal is queued only
+  if it is the first sighting of the product or its price is **≥5% below the lowest seen price**; otherwise a
+  `suppressed` notification is stored with `not a new low: best seen $X.XX (#node)` and `price_gated_suppressed`
+  increments. Suppressed/ignored observations still update `last_seen`/`observations` but a price-gated suppressed alert
+  does not move the lowest-seen baseline (so gradual drops can trigger a real new low). Missing price/key bypasses the
+  gate. `PRICE_HISTORY_DAYS` bounds how long a baseline lives.
+- **Retention:** once per local day the cron heartbeat runs bounded deletes (LIMIT 500/table): old `classifier_calls`
+  for already-classified deals (30 d), terminal notifications (90 d), `deal_meta` (30 d, pending alerts exempt), and
+  `product_prices` (90 d). Pending notifications, unclassified deals' calls, and all feedback/preferences/mutes are
+  never pruned.
 
 Every cycle logs one JSON summary (visible with `npx wrangler tail`) such as
 `{"msg":"cycle complete","source":"poller","feed":"ok","new_deals":3,"classified":3,"alerts_queued":1,"duplicates_suppressed":0,...,"notifications_sent":1}`.
@@ -338,7 +374,9 @@ importing the SQL into a fresh D1 and pointing `wrangler.toml` at it.
 cp .dev.vars.example .dev.vars      # fill in test values
 npm run db:migrate:local            # applies migrations to .wrangler/state
 npm run dev                         # http://localhost:8787
-npm test                            # 128 unit/integration tests (vitest + in-memory D1 shim)
+npm test                            # 144 unit/integration tests (vitest + in-memory D1 shim)
+npm run lint                        # ESLint (flat config, typescript-eslint)
+npm run format:check                # Prettier check (npm run format to fix)
 npm run typecheck
 ```
 
@@ -390,6 +428,10 @@ src/ozbargain.ts           Live feed fetch + parsing
 src/classifier.ts          Prompt, JSON schema, Workers AI call, parsing, shouldPush
 src/learning.ts            Learned notes, learning-mode detection + prompt shopper state
 src/dedupe.ts              Near-duplicate alert detection (title fingerprint + store check)
+src/rss.ts                 /deals/feed parser + conditional fetcher (votes/comments/expiry)
+src/pricing.ts             Product key + price-in-cents helpers (new-low gate)
+eslint.config.js           ESLint flat config (CI runs lint + format:check)
+.github/dependabot.yml     Weekly npm / monthly actions updates
 src/health.ts              Webhook self-healing + rate-limited admin health alerts
 src/schedule.ts            Local-time helpers, quiet hours and digest scheduling primitives
 src/summary.ts             Daily digest and weekly summary messages

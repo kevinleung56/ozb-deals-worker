@@ -1,12 +1,24 @@
 import { describe, expect, it } from "vitest";
 import { fetchLive, FeedError, liveUrlWithLast, parseLivePayload } from "../src/ozbargain";
-import { extractMerchant, fitLabel, htmlEscape, merchantKey, nodeIdFromLink, safeEqual, truncate } from "../src/util";
+import {
+  extractMerchant,
+  fitLabel,
+  htmlEscape,
+  merchantKey,
+  nodeIdFromLink,
+  safeEqual,
+  truncate,
+} from "../src/util";
 
 describe("util helpers", () => {
   it("extracts merchant from OzBargain titles", () => {
-    expect(extractMerchant("Samsung 990 Pro 2TB NVMe SSD $149 Delivered @ Amazon AU")).toBe("Amazon AU");
+    expect(extractMerchant("Samsung 990 Pro 2TB NVMe SSD $149 Delivered @ Amazon AU")).toBe(
+      "Amazon AU",
+    );
     expect(
-      extractMerchant("Sony A7C II (Body Only) $2,388 & 10% Bonus Gift Card @ Harvey Norman | eBay Plus"),
+      extractMerchant(
+        "Sony A7C II (Body Only) $2,388 & 10% Bonus Gift Card @ Harvey Norman | eBay Plus",
+      ),
     ).toBe("Harvey Norman");
     expect(
       extractMerchant("SanDisk Extreme PRO microSDXC U3 512GB $99 + Delivery via PLE Computers"),
@@ -15,7 +27,9 @@ describe("util helpers", () => {
     expect(extractMerchant("Sony Camera $999 with Delivery via JB Hi-Fi | eBay")).toBe("JB Hi-Fi");
     expect(extractMerchant("USB-C Cable 2m $10 via USB-C")).toBe("");
     expect(extractMerchant("No store mentioned here")).toBe("");
-    expect(extractMerchant(`${"x".repeat(200)} @ ${"Store".repeat(30)}`).length).toBeLessThanOrEqual(80);
+    expect(
+      extractMerchant(`${"x".repeat(200)} @ ${"Store".repeat(30)}`).length,
+    ).toBeLessThanOrEqual(80);
   });
 
   it("normalises merchant keys and node ids", () => {
@@ -63,10 +77,23 @@ describe("OzBargain live feed", () => {
     const payload = {
       timestamp: 1000,
       records: [
-        { action: "Post", type: "Deal", title: "SSD $99 @ Amazon AU", link: "/node/111", timestamp: 999, name: "alice" },
+        {
+          action: "Post",
+          type: "Deal",
+          title: "SSD $99 @ Amazon AU",
+          link: "/node/111",
+          timestamp: 999,
+          name: "alice",
+        },
         { action: "Post", type: "Deal", title: "  ", link: "/node/112" },
         { action: "Post", type: "Deal", title: "No link id", link: "/forum/1" },
-        { action: "Edit", type: "Deal", title: "Edited deal", link: "https://www.ozbargain.com.au/node/113", timestamp: 998 },
+        {
+          action: "Edit",
+          type: "Deal",
+          title: "Edited deal",
+          link: "https://www.ozbargain.com.au/node/113",
+          timestamp: 998,
+        },
         "junk",
       ],
     };
@@ -109,12 +136,16 @@ describe("OzBargain live feed", () => {
       return new Response(
         JSON.stringify({
           timestamp: 2000,
-          records: [{ action: "Post", type: "Deal", title: "Monitor $199 @ JB Hi-Fi", link: "/node/5" }],
+          records: [
+            { action: "Post", type: "Deal", title: "Monitor $199 @ JB Hi-Fi", link: "/node/5" },
+          ],
         }),
         { status: 200, headers: { "content-type": "application/json" } },
       );
     }) as typeof fetch;
-    const res = await fetchLive("https://www.ozbargain.com.au/api/live?types=Forum", 1500, { fetchImpl: fakeFetch });
+    const res = await fetchLive("https://www.ozbargain.com.au/api/live?types=Forum", 1500, {
+      fetchImpl: fakeFetch,
+    });
     expect(res.records[0].title).toBe("Monitor $199 @ JB Hi-Fi");
     expect(calls[0]).toContain("last=1500");
   });
@@ -132,13 +163,17 @@ describe("OzBargain live feed", () => {
 
   it("throws on non-200 and invalid JSON", async () => {
     const make = (body: string, status = 200) =>
-      (async () => new Response(body, { status, headers: { "content-type": "application/json" } })) as typeof fetch;
-    await expect(fetchLive("https://x.test/api/live", 1, { fetchImpl: make("{}", 503) })).rejects.toThrow(
-      /HTTP 503/,
-    );
-    await expect(fetchLive("https://x.test/api/live", 1, { fetchImpl: make("not json") })).rejects.toThrow(
-      /invalid JSON/,
-    );
+      (async () =>
+        new Response(body, {
+          status,
+          headers: { "content-type": "application/json" },
+        })) as typeof fetch;
+    await expect(
+      fetchLive("https://x.test/api/live", 1, { fetchImpl: make("{}", 503) }),
+    ).rejects.toThrow(/HTTP 503/);
+    await expect(
+      fetchLive("https://x.test/api/live", 1, { fetchImpl: make("not json") }),
+    ).rejects.toThrow(/invalid JSON/);
   });
 
   it("wraps network errors", async () => {

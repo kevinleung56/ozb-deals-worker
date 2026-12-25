@@ -50,13 +50,22 @@ describe("isLearningMode", () => {
     expect(isLearningMode(emptyProfile, { ...noSignals, extraWant: ["Monitors"] })).toBe(false);
     expect(isLearningMode(emptyProfile, { ...noSignals, extraAvoid: ["Groceries"] })).toBe(false);
     expect(
-      isLearningMode(emptyProfile, { ...noSignals, learned: { ...noSignals.learned, likedExamples: ["SSD"] } }),
+      isLearningMode(emptyProfile, {
+        ...noSignals,
+        learned: { ...noSignals.learned, likedExamples: ["SSD"] },
+      }),
     ).toBe(false);
     expect(
-      isLearningMode(emptyProfile, { ...noSignals, learned: { ...noSignals.learned, dislikedExamples: ["Ramen"] } }),
+      isLearningMode(emptyProfile, {
+        ...noSignals,
+        learned: { ...noSignals.learned, dislikedExamples: ["Ramen"] },
+      }),
     ).toBe(false);
     expect(
-      isLearningMode(emptyProfile, { ...noSignals, learned: { ...noSignals.learned, notes: ["Rejected 2 deals"] } }),
+      isLearningMode(emptyProfile, {
+        ...noSignals,
+        learned: { ...noSignals.learned, notes: ["Rejected 2 deals"] },
+      }),
     ).toBe(false);
     expect(isLearningMode(emptyProfile, { ...noSignals, mutedCount: 1 })).toBe(false);
   });
@@ -89,20 +98,27 @@ describe("buildShopperState", () => {
     expect(state).toContain("About: I like tech and tools.");
     expect(state).toContain("Wants: Monitors; SSDs; Coffee gear");
     expect(state).toContain("Avoids: Groceries; Mobile games");
-    expect(state).toContain("Liked deals (most recent first): Dell 27-inch 4K monitor $399 | Samsung SSD $149");
+    expect(state).toContain(
+      "Liked deals (most recent first): Dell 27-inch 4K monitor $399 | Samsung SSD $149",
+    );
     expect(state).toContain("Rejected deals (most recent first): Ottogi Ramen $4");
     expect(state).toContain("Learned notes: Rejected 2 groceries deals");
   });
 
   it("works with an empty profile and no learned context", () => {
     expect(buildShopperState({ profile: { about: "", want: [], avoid: [] } })).toBe("");
-    const onlyAbout = buildShopperState({ profile: { about: "  Bargains  ", want: [], avoid: [] } });
+    const onlyAbout = buildShopperState({
+      profile: { about: "  Bargains  ", want: [], avoid: [] },
+    });
     expect(onlyAbout).toBe("About: Bargains");
   });
 
   it("caps counts and lengths so prompts stay small", () => {
     const many = Array.from({ length: 40 }, (_, i) => `want item ${i} ${"x".repeat(300)}`);
-    const longExamples = Array.from({ length: 20 }, (_, i) => `Example deal ${i} ${"y".repeat(500)}`);
+    const longExamples = Array.from(
+      { length: 20 },
+      (_, i) => `Example deal ${i} ${"y".repeat(500)}`,
+    );
     const state = buildShopperState({
       profile: { about: "a".repeat(2000), want: many, avoid: many },
       learned: {

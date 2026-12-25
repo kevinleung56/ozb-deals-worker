@@ -195,7 +195,10 @@ async function handleCallback(update: TelegramUpdate, ctx: BotContext): Promise<
         feedbackFooter(signal, merchant),
       );
     } catch (err) {
-      ctx.log("warn", "feedback saved but message edit failed", { node_id: nodeId, error: errorMessage(err) });
+      ctx.log("warn", "feedback saved but message edit failed", {
+        node_id: nodeId,
+        error: errorMessage(err),
+      });
     }
   }
   return `feedback:${signal}:${nodeId}`;
@@ -230,7 +233,8 @@ async function handleCommand(update: TelegramUpdate, ctx: BotContext): Promise<s
         break;
       }
       const result = await ctx.repo.addPreference("want", args, ctx.now);
-      if (result === "limit") reply = "Your wants list is full (30). Remove one with /unwant <text>.";
+      if (result === "limit")
+        reply = "Your wants list is full (30). Remove one with /unwant <text>.";
       else if (result === "exists") reply = `Already in wants: ${truncate(args, 200)}`;
       else reply = `Added to wants: ${truncate(args, 200)}`;
       break;
@@ -241,7 +245,8 @@ async function handleCommand(update: TelegramUpdate, ctx: BotContext): Promise<s
         break;
       }
       const result = await ctx.repo.addPreference("avoid", args, ctx.now);
-      if (result === "limit") reply = "Your avoids list is full (30). Remove one with /unavoid <text>.";
+      if (result === "limit")
+        reply = "Your avoids list is full (30). Remove one with /unavoid <text>.";
       else if (result === "exists") reply = `Already in avoids: ${truncate(args, 200)}`;
       else reply = `Added to avoids: ${truncate(args, 200)}`;
       break;
@@ -278,8 +283,7 @@ async function handleCommand(update: TelegramUpdate, ctx: BotContext): Promise<s
           "Usage: /mute <store name> [duration]  (e.g. /mute Harvey Norman or /mute Amazon AU 7d)";
         break;
       }
-      const expiresAt =
-        parsed.durationSeconds !== null ? ctx.now + parsed.durationSeconds : null;
+      const expiresAt = parsed.durationSeconds !== null ? ctx.now + parsed.durationSeconds : null;
       await ctx.repo.addMute(parsed.merchant, ctx.now, expiresAt);
       const store = truncate(parsed.merchant, 80);
       reply =
@@ -294,7 +298,9 @@ async function handleCommand(update: TelegramUpdate, ctx: BotContext): Promise<s
         break;
       }
       const removed = await ctx.repo.removeMute(args);
-      reply = removed ? `Unmuted store: ${truncate(args, 80)}` : `Not in the mute list: ${truncate(args, 80)}`;
+      reply = removed
+        ? `Unmuted store: ${truncate(args, 80)}`
+        : `Not in the mute list: ${truncate(args, 80)}`;
       break;
     }
     case "mutes": {
@@ -304,7 +310,9 @@ async function handleCommand(update: TelegramUpdate, ctx: BotContext): Promise<s
           mutes
             .slice(0, 40)
             .map((m) =>
-              m.expires_at ? `• ${m.merchant} (until ${formatUtc(m.expires_at)})` : `• ${m.merchant}`,
+              m.expires_at
+                ? `• ${m.merchant} (until ${formatUtc(m.expires_at)})`
+                : `• ${m.merchant}`,
             )
             .join("\n")
         : "No muted stores.";
@@ -365,7 +373,8 @@ async function handleCommand(update: TelegramUpdate, ctx: BotContext): Promise<s
     }
     case "clear": {
       if (args.trim().toLowerCase() !== "confirm") {
-        reply = "This deletes ALL feedback, wants/avoids and muted stores.\nSend /clear confirm to proceed.";
+        reply =
+          "This deletes ALL feedback, wants/avoids and muted stores.\nSend /clear confirm to proceed.";
         break;
       }
       const cleared = await ctx.repo.clearShopperSignals();
@@ -395,13 +404,20 @@ async function handleCommand(update: TelegramUpdate, ctx: BotContext): Promise<s
 }
 
 /** Handle one Telegram update. Caller has already verified the webhook secret. */
-export async function handleTelegramUpdate(update: TelegramUpdate, ctx: BotContext): Promise<string> {
+export async function handleTelegramUpdate(
+  update: TelegramUpdate,
+  ctx: BotContext,
+): Promise<string> {
   if (!isOwnerUpdate(update, ctx.config.telegramChatId)) {
     ctx.log("warn", "ignored Telegram update from non-owner", { update_id: update.update_id });
     return "ignored:not_owner";
   }
   if (update.callback_query) return handleCallback(update, ctx);
-  if (update.message && typeof update.message.text === "string" && update.message.text.startsWith("/")) {
+  if (
+    update.message &&
+    typeof update.message.text === "string" &&
+    update.message.text.startsWith("/")
+  ) {
     return handleCommand(update, ctx);
   }
   return "ignored";

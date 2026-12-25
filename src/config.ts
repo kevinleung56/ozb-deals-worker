@@ -116,7 +116,11 @@ export function loadConfig(env: Env): AppConfig {
     duplicateWindowHours: clamp(Math.floor(num(env.DUPLICATE_WINDOW_HOURS, 6)), 0, 168),
     publicBaseUrl: (env.PUBLIC_BASE_URL ?? "").trim().replace(/\/+$/, ""),
     // How often the cron heartbeat checks/re-registers the Telegram webhook (0 disables).
-    webhookCheckIntervalSeconds: clamp(Math.floor(num(env.WEBHOOK_CHECK_INTERVAL_SECONDS, 300)), 0, 3600),
+    webhookCheckIntervalSeconds: clamp(
+      Math.floor(num(env.WEBHOOK_CHECK_INTERVAL_SECONDS, 300)),
+      0,
+      3600,
+    ),
     // Minimum gap between repeated admin health alerts for the same problem.
     healthAlertCooldownSeconds: clamp(
       Math.floor(num(env.HEALTH_ALERT_COOLDOWN_SECONDS, 3600)),
@@ -138,7 +142,11 @@ export function loadConfig(env: Env): AppConfig {
     metaRefreshMinSeconds: clamp(Math.floor(num(env.META_REFRESH_MIN_SECONDS, 60)), 0, 3600),
     // Operational retention (days; 0 disables that cleanup).
     retentionCallsDays: clamp(Math.floor(num(env.RETENTION_CALLS_DAYS, 30)), 0, 3650),
-    retentionNotificationsDays: clamp(Math.floor(num(env.RETENTION_NOTIFICATIONS_DAYS, 90)), 0, 3650),
+    retentionNotificationsDays: clamp(
+      Math.floor(num(env.RETENTION_NOTIFICATIONS_DAYS, 90)),
+      0,
+      3650,
+    ),
     retentionMetaDays: clamp(Math.floor(num(env.RETENTION_META_DAYS, 30)), 0, 3650),
     // Days a product's price baseline is kept (0 disables the price gate/history).
     priceHistoryDays: clamp(Math.floor(num(env.PRICE_HISTORY_DAYS, 90)), 0, 3650),

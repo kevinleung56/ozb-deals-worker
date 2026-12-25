@@ -9,7 +9,12 @@ function makeEnv(db: MemoryD1, overrides: Record<string, unknown> = {}): Env {
     DB: db.asD1(),
     AI: {
       run: async () => ({
-        response: JSON.stringify({ verdict: "alert", confidence: 0.9, match: 4, category: "electronics" }),
+        response: JSON.stringify({
+          verdict: "alert",
+          confidence: 0.9,
+          match: 4,
+          category: "electronics",
+        }),
         usage: { prompt_tokens: 500, completion_tokens: 20 },
       }),
     },
@@ -131,7 +136,10 @@ describe("worker HTTP routes", () => {
       "https://api.telegram.org/bot123:test-token/answerCallbackQuery",
       "https://api.telegram.org/bot123:test-token/editMessageText",
     ]);
-    expect(calls[0].body).toMatchObject({ callback_query_id: "cb-1", text: "Saved: more like this 👍" });
+    expect(calls[0].body).toMatchObject({
+      callback_query_id: "cb-1",
+      text: "Saved: more like this 👍",
+    });
     expect(calls[1].body).toMatchObject({ chat_id: "12345", message_id: 77, parse_mode: "HTML" });
     expect(String(calls[1].body.text)).toContain("Recorded: more deals like this");
     expect(calls[1].body.reply_markup).toEqual({ inline_keyboard: [] });
@@ -198,22 +206,23 @@ describe("admin routes", () => {
     const env = makeEnv(new MemoryD1());
     vi.stubGlobal(
       "fetch",
-      vi.fn(async () =>
-        new Response(
-          JSON.stringify({
-            timestamp: now - 10,
-            records: [
-              {
-                action: "Post",
-                type: "Deal",
-                title: "Samsung 990 Pro 2TB SSD $149 @ Amazon AU",
-                link: "/node/2001",
-                timestamp: now - 20,
-              },
-            ],
-          }),
-          { status: 200, headers: { "content-type": "application/json" } },
-        ),
+      vi.fn(
+        async () =>
+          new Response(
+            JSON.stringify({
+              timestamp: now - 10,
+              records: [
+                {
+                  action: "Post",
+                  type: "Deal",
+                  title: "Samsung 990 Pro 2TB SSD $149 @ Amazon AU",
+                  link: "/node/2001",
+                  timestamp: now - 20,
+                },
+              ],
+            }),
+            { status: 200, headers: { "content-type": "application/json" } },
+          ),
       ),
     );
     const res = await worker.fetch(adminRequest("/admin/run", "admin-key", "POST"), env);
@@ -233,32 +242,42 @@ describe("admin routes", () => {
     const now = Math.floor(Date.now() / 1000);
     const db = new MemoryD1();
     const aiRun = vi.fn(async () => ({
-      response: JSON.stringify({ verdict: "alert", confidence: 0.88, match: 4, category: "electronics" }),
+      response: JSON.stringify({
+        verdict: "alert",
+        confidence: 0.88,
+        match: 4,
+        category: "electronics",
+      }),
       usage: { prompt_tokens: 640, completion_tokens: 24 },
     }));
     const env = makeEnv(db, { AI: { run: aiRun } });
-    const fetchMock = vi.fn(async () =>
-      new Response(
-        JSON.stringify({
-          timestamp: now,
-          records: [
-            {
-              action: "Post",
-              type: "Deal",
-              title: "Dell 27-inch 4K Monitor $399 @ JB Hi-Fi",
-              link: "/node/3001",
-              timestamp: now - 30,
-            },
-          ],
-        }),
-        { status: 200, headers: { "content-type": "application/json" } },
-      ),
+    const fetchMock = vi.fn(
+      async () =>
+        new Response(
+          JSON.stringify({
+            timestamp: now,
+            records: [
+              {
+                action: "Post",
+                type: "Deal",
+                title: "Dell 27-inch 4K Monitor $399 @ JB Hi-Fi",
+                link: "/node/3001",
+                timestamp: now - 30,
+              },
+            ],
+          }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        ),
     );
     vi.stubGlobal("fetch", fetchMock);
 
     const res = await worker.fetch(adminRequest("/admin/smoke", "admin-key"), env);
     expect(res.status).toBe(200);
-    const body = (await res.json()) as Record<string, any>;
+    const body = (await res.json()) as {
+      ok: boolean;
+      feed: Record<string, unknown>;
+      ai: Record<string, unknown>;
+    };
     expect(body.ok).toBe(true);
     expect(body.feed).toMatchObject({ ok: true, records: 1, deals: 1 });
     expect(body.ai).toMatchObject({
@@ -289,7 +308,11 @@ describe("admin routes", () => {
     );
     const res = await worker.fetch(adminRequest("/admin/smoke", "admin-key"), env);
     expect(res.status).toBe(502);
-    const body = (await res.json()) as Record<string, any>;
+    const body = (await res.json()) as {
+      ok: boolean;
+      feed: { ok: boolean; error?: string };
+      ai: { ok: boolean };
+    };
     expect(body.ok).toBe(false);
     expect(body.feed.ok).toBe(false);
     expect(body.feed.error).toContain("HTML instead of JSON");
@@ -298,11 +321,12 @@ describe("admin routes", () => {
 
   it("sends a plain test message via /admin/test-telegram", async () => {
     const env = makeEnv(new MemoryD1());
-    const fetchMock = vi.fn(async () =>
-      new Response(JSON.stringify({ ok: true, result: { message_id: 42 } }), {
-        status: 200,
-        headers: { "content-type": "application/json" },
-      }),
+    const fetchMock = vi.fn(
+      async () =>
+        new Response(JSON.stringify({ ok: true, result: { message_id: 42 } }), {
+          status: 200,
+          headers: { "content-type": "application/json" },
+        }),
     );
     vi.stubGlobal("fetch", fetchMock);
     const res = await worker.fetch(adminRequest("/admin/test-telegram", "admin-key", "POST"), env);
@@ -326,7 +350,10 @@ describe("admin routes", () => {
           return new Response(
             JSON.stringify({
               ok: true,
-              result: { url: "https://ozb-deals.example/telegram/webhook", pending_update_count: 0 },
+              result: {
+                url: "https://ozb-deals.example/telegram/webhook",
+                pending_update_count: 0,
+              },
             }),
             { status: 200, headers: { "content-type": "application/json" } },
           );
@@ -338,7 +365,10 @@ describe("admin routes", () => {
       }),
     );
 
-    const unauth = await worker.fetch(new Request("https://ozb-deals.example/admin/telegram-webhook"), env);
+    const unauth = await worker.fetch(
+      new Request("https://ozb-deals.example/admin/telegram-webhook"),
+      env,
+    );
     expect(unauth.status).toBe(401);
 
     const get = await worker.fetch(adminRequest("/admin/telegram-webhook", "admin-key"), env);
@@ -350,7 +380,10 @@ describe("admin routes", () => {
     expect(calls[0].url).toBe("https://api.telegram.org/bot123:test-token/getWebhookInfo");
 
     calls.length = 0;
-    const post = await worker.fetch(adminRequest("/admin/telegram-webhook", "admin-key", "POST"), env);
+    const post = await worker.fetch(
+      adminRequest("/admin/telegram-webhook", "admin-key", "POST"),
+      env,
+    );
     expect(post.status).toBe(200);
     expect(calls[0].url).toBe("https://api.telegram.org/bot123:test-token/setWebhook");
     expect(calls[0].body).toMatchObject({
@@ -384,17 +417,31 @@ describe("admin routes", () => {
     );
     expect(unauth.status).toBe(401);
 
-    const res = await worker.fetch(adminRequest("/admin/telegram-commands", "admin-key", "POST"), env);
+    const res = await worker.fetch(
+      adminRequest("/admin/telegram-commands", "admin-key", "POST"),
+      env,
+    );
     expect(res.status).toBe(200);
     expect(await res.json()).toEqual({ ok: true });
     expect(calls).toHaveLength(1);
     expect(calls[0].url).toBe("https://api.telegram.org/bot123:test-token/setMyCommands");
     const commands = calls[0].body.commands as Array<{ command: string; description: string }>;
     expect(commands.map((c) => c.command)).toEqual(
-      expect.arrayContaining(["help", "want", "avoid", "mute", "feedback", "clear", "why", "stats"]),
+      expect.arrayContaining([
+        "help",
+        "want",
+        "avoid",
+        "mute",
+        "feedback",
+        "clear",
+        "why",
+        "stats",
+      ]),
     );
     expect(commands.length).toBeLessThanOrEqual(100);
-    expect(commands.every((c) => c.description.length > 0 && c.description.length <= 256)).toBe(true);
+    expect(commands.every((c) => c.description.length > 0 && c.description.length <= 256)).toBe(
+      true,
+    );
   });
 
   it("returns 400 for test-telegram when Telegram is not configured", async () => {
@@ -404,7 +451,10 @@ describe("admin routes", () => {
   });
 });
 
-function fakePollerNamespace(calls: string[], respond?: (url: string, init?: RequestInit) => Response) {
+function fakePollerNamespace(
+  calls: string[],
+  respond?: (url: string, init?: RequestInit) => Response,
+) {
   const stub = {
     fetch: vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
       const url = String(input);
@@ -441,7 +491,11 @@ function waitUntilContext(): { ctx: ExecutionContext; flush: () => Promise<void>
 }
 
 function scheduledController(ms: number): ScheduledController {
-  return { scheduledTime: ms, cron: "* * * * *", noRetry: () => undefined } as unknown as ScheduledController;
+  return {
+    scheduledTime: ms,
+    cron: "* * * * *",
+    noRetry: () => undefined,
+  } as unknown as ScheduledController;
 }
 
 describe("scheduled heartbeat and poller admin", () => {
@@ -505,8 +559,9 @@ describe("scheduled heartbeat and poller admin", () => {
 
   it("does nothing in cron when the poller is disabled by admin", async () => {
     const db = new MemoryD1();
-    const { namespace } = fakePollerNamespace([], () =>
-      new Response(JSON.stringify({ enabled: false }), { status: 200 }),
+    const { namespace } = fakePollerNamespace(
+      [],
+      () => new Response(JSON.stringify({ enabled: false }), { status: 200 }),
     );
     const env = makeEnv(db, { POLLER: namespace });
     const fetchMock = vi.fn(async () => new Response("{}", { status: 200 }));
@@ -527,11 +582,18 @@ describe("scheduled heartbeat and poller admin", () => {
       message: "Workers AI classification failed 2 times in one cycle",
       at: 1_800_000_000,
     };
-    const { namespace } = fakePollerNamespace([], () =>
-      new Response(
-        JSON.stringify({ enabled: true, interval_seconds: 20, alarm_at: 123, recent_issues: [issue] }),
-        { status: 200, headers: { "content-type": "application/json" } },
-      ),
+    const { namespace } = fakePollerNamespace(
+      [],
+      () =>
+        new Response(
+          JSON.stringify({
+            enabled: true,
+            interval_seconds: 20,
+            alarm_at: 123,
+            recent_issues: [issue],
+          }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        ),
     );
     const env = makeEnv(db, { POLLER: namespace });
     const calls: Array<{ url: string; body: Record<string, unknown> }> = [];
@@ -568,11 +630,13 @@ describe("scheduled heartbeat and poller admin", () => {
 
   it("auto-registers a missing Telegram webhook on the cron heartbeat", async () => {
     const db = new MemoryD1();
-    const poller = fakePollerNamespace([], () =>
-      new Response(JSON.stringify({ enabled: true, interval_seconds: 20, alarm_at: 123 }), {
-        status: 200,
-        headers: { "content-type": "application/json" },
-      }),
+    const poller = fakePollerNamespace(
+      [],
+      () =>
+        new Response(JSON.stringify({ enabled: true, interval_seconds: 20, alarm_at: 123 }), {
+          status: 200,
+          headers: { "content-type": "application/json" },
+        }),
     );
     const env = makeEnv(db, {
       POLLER: poller.namespace,
@@ -669,11 +733,13 @@ describe("scheduled heartbeat and poller admin", () => {
     );
     await repo.enqueueNotification(9801, now - 3400);
     await repo.markNotificationSent(9801, now - 3000, 501);
-    const poller = fakePollerNamespace([], () =>
-      new Response(JSON.stringify({ enabled: true, interval_seconds: 20, alarm_at: 123 }), {
-        status: 200,
-        headers: { "content-type": "application/json" },
-      }),
+    const poller = fakePollerNamespace(
+      [],
+      () =>
+        new Response(JSON.stringify({ enabled: true, interval_seconds: 20, alarm_at: 123 }), {
+          status: 200,
+          headers: { "content-type": "application/json" },
+        }),
     );
     const env = makeEnv(db, {
       POLLER: poller.namespace,
@@ -685,11 +751,12 @@ describe("scheduled heartbeat and poller admin", () => {
     });
     vi.stubGlobal(
       "fetch",
-      vi.fn(async () =>
-        new Response(JSON.stringify({ ok: true, result: { message_id: 1 } }), {
-          status: 200,
-          headers: { "content-type": "application/json" },
-        }),
+      vi.fn(
+        async () =>
+          new Response(JSON.stringify({ ok: true, result: { message_id: 1 } }), {
+            status: 200,
+            headers: { "content-type": "application/json" },
+          }),
       ),
     );
     const { ctx, flush } = waitUntilContext();
@@ -728,18 +795,30 @@ describe("scheduled heartbeat and poller admin", () => {
     expect(status.status).toBe(200);
     expect(await status.json()).toMatchObject({ ok: true, poller: { enabled: true } });
 
-    const stop = await worker.fetch(adminRequest("/admin/poller?action=stop", "admin-key", "POST"), env);
+    const stop = await worker.fetch(
+      adminRequest("/admin/poller?action=stop", "admin-key", "POST"),
+      env,
+    );
     expect(stop.status).toBe(200);
-    expect(await stop.json()).toMatchObject({ ok: true, poller: { enabled: false, alarm_at: null } });
+    expect(await stop.json()).toMatchObject({
+      ok: true,
+      poller: { enabled: false, alarm_at: null },
+    });
 
     expect(calls).toContain("https://poller/status");
     expect(calls).toContain("https://poller/stop");
     expect(stub.fetch).toHaveBeenCalledTimes(2);
 
-    const bad = await worker.fetch(adminRequest("/admin/poller?action=boom", "admin-key", "POST"), env);
+    const bad = await worker.fetch(
+      adminRequest("/admin/poller?action=boom", "admin-key", "POST"),
+      env,
+    );
     expect(bad.status).toBe(400);
 
-    const missing = await worker.fetch(adminRequest("/admin/poller", "admin-key"), makeEnv(new MemoryD1()));
+    const missing = await worker.fetch(
+      adminRequest("/admin/poller", "admin-key"),
+      makeEnv(new MemoryD1()),
+    );
     expect(missing.status).toBe(503);
   });
 });

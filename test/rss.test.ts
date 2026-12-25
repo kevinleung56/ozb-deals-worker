@@ -80,7 +80,9 @@ describe("parseDealsFeed", () => {
 
 describe("fetchDealsFeed", () => {
   it("sends conditional headers and returns notModified on 304", async () => {
-    const fetchImpl = vi.fn(async () => new Response(null, { status: 304, headers: { etag: "e1" } }));
+    const fetchImpl = vi.fn(
+      async () => new Response(null, { status: 304, headers: { etag: "e1" } }),
+    );
     const res = await fetchDealsFeed("https://www.ozbargain.com.au/deals/feed", {
       fetchImpl: fetchImpl as unknown as typeof fetch,
       etag: "e0",
@@ -88,13 +90,18 @@ describe("fetchDealsFeed", () => {
     });
     expect(res.notModified).toBe(true);
     const init = fetchImpl.mock.calls[0][1] as RequestInit;
-    expect(init.headers).toMatchObject({ "if-none-match": "e0", "if-modified-since": "Fri, 25 Dec 2026 07:59:32 GMT" });
+    expect(init.headers).toMatchObject({
+      "if-none-match": "e0",
+      "if-modified-since": "Fri, 25 Dec 2026 07:59:32 GMT",
+    });
   });
 
   it("rejects non-feed responses", async () => {
     const fetchImpl = vi.fn(async () => new Response("<html>challenge</html>", { status: 200 }));
     await expect(
-      fetchDealsFeed("https://www.ozbargain.com.au/deals/feed", { fetchImpl: fetchImpl as unknown as typeof fetch }),
+      fetchDealsFeed("https://www.ozbargain.com.au/deals/feed", {
+        fetchImpl: fetchImpl as unknown as typeof fetch,
+      }),
     ).rejects.toThrow(/not a feed/);
   });
 });

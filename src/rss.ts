@@ -118,7 +118,8 @@ export async function fetchDealsFeed(
     lastModified?: string | null;
   } = {},
 ): Promise<DealsFeedResult> {
-  const fetchImpl = opts.fetchImpl ?? ((input: RequestInfo | URL, init?: RequestInit) => fetch(input, init));
+  const fetchImpl =
+    opts.fetchImpl ?? ((input: RequestInfo | URL, init?: RequestInit) => fetch(input, init));
   const headers: Record<string, string> = { "user-agent": "ozb-deals-worker/0.1" };
   if (opts.etag) headers["if-none-match"] = opts.etag;
   if (opts.lastModified) headers["if-modified-since"] = opts.lastModified;

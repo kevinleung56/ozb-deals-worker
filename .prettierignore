@@ -1,0 +1,10 @@
+node_modules/
+.wrangler/
+backups/
+dist/
+docs/
+package-lock.json
+README.md
+*.sql
+*.toml
+.dev.vars*

@@ -45,7 +45,12 @@ function pollerEnv(db: MemoryD1, overrides: Record<string, unknown> = {}): Env {
     DB: db.asD1(),
     AI: {
       run: async () => ({
-        response: JSON.stringify({ verdict: "alert", confidence: 0.9, match: 4, category: "electronics" }),
+        response: JSON.stringify({
+          verdict: "alert",
+          confidence: 0.9,
+          match: 4,
+          category: "electronics",
+        }),
         usage: { prompt_tokens: 600, completion_tokens: 24 },
       }),
     },
@@ -150,7 +155,10 @@ describe("DealPoller alarm", () => {
     expect(String(state.lastError)).toContain("D1 unavailable");
     expect(storage.alarm).not.toBeNull();
     expect(state.issues).toEqual([
-      expect.objectContaining({ key: "poller_cycle_crashed", message: expect.stringContaining("D1 unavailable") }),
+      expect.objectContaining({
+        key: "poller_cycle_crashed",
+        message: expect.stringContaining("D1 unavailable"),
+      }),
     ]);
     const status = await poller.fetch(new Request("https://poller/status"));
     const body = (await status.json()) as { recent_issues: Array<{ key: string }> };
@@ -167,7 +175,9 @@ describe("DealPoller alarm", () => {
       "fetch",
       vi.fn(async (input: RequestInfo | URL) => {
         if (String(input).includes("api.telegram.org")) {
-          return new Response(JSON.stringify({ ok: false, description: "chat not found" }), { status: 400 });
+          return new Response(JSON.stringify({ ok: false, description: "chat not found" }), {
+            status: 400,
+          });
         }
         return new Response(
           JSON.stringify({
@@ -190,9 +200,14 @@ describe("DealPoller alarm", () => {
     await poller.alarm();
 
     const status = await poller.fetch(new Request("https://poller/status"));
-    const body = (await status.json()) as { recent_issues: Array<{ key: string; message: string }> };
+    const body = (await status.json()) as {
+      recent_issues: Array<{ key: string; message: string }>;
+    };
     expect(body.recent_issues).toEqual([
-      expect.objectContaining({ key: "notification_failed", message: expect.stringContaining("failed permanently") }),
+      expect.objectContaining({
+        key: "notification_failed",
+        message: expect.stringContaining("failed permanently"),
+      }),
     ]);
   });
 

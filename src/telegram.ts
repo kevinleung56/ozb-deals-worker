@@ -38,7 +38,9 @@ export interface InlineKeyboardButton {
   callback_data?: string;
 }
 
-export function buildAlertKeyboard(ctx: AlertContext): { inline_keyboard: InlineKeyboardButton[][] } {
+export function buildAlertKeyboard(ctx: AlertContext): {
+  inline_keyboard: InlineKeyboardButton[][];
+} {
   const rows: InlineKeyboardButton[][] = [
     [{ text: "Open deal ↗", url: permalinkFor(ctx) }],
     [
@@ -72,7 +74,9 @@ export function buildAlertPayload(
   };
 }
 
-export function parseCallbackData(data: string | undefined): { signal: FeedbackSignal; nodeId: number } | null {
+export function parseCallbackData(
+  data: string | undefined,
+): { signal: FeedbackSignal; nodeId: number } | null {
   if (!data) return null;
   const match = /^fb:(like|nope|mute):(\d+)$/.exec(data.trim());
   if (!match) return null;
@@ -111,7 +115,9 @@ export class TelegramClient {
     // Wrap the global fetch so it is never invoked as a method on this instance
     // (workerd throws "Illegal invocation" when `this` is not the global object).
     const customFetch = opts.fetchImpl;
-    this.fetchImpl = customFetch ? (input, init) => customFetch(input, init) : (input, init) => fetch(input, init);
+    this.fetchImpl = customFetch
+      ? (input, init) => customFetch(input, init)
+      : (input, init) => fetch(input, init);
     this.timeoutMs = opts.timeoutMs ?? 10_000;
   }
 
@@ -143,7 +149,11 @@ export class TelegramClient {
     return data.result;
   }
 
-  async sendAlert(ctx: AlertContext, chatId: string, opts: AlertRenderOptions = {}): Promise<number> {
+  async sendAlert(
+    ctx: AlertContext,
+    chatId: string,
+    opts: AlertRenderOptions = {},
+  ): Promise<number> {
     const result = await this.call("sendMessage", buildAlertPayload(ctx, chatId, opts));
     const messageId = (result as { message_id?: unknown } | null)?.message_id;
     return typeof messageId === "number" ? messageId : 0;
@@ -207,7 +217,8 @@ export class TelegramClient {
       // Editing is cosmetic: the feedback is already saved. Ignore "not modified" and
       // old-message edit failures, but surface anything unexpected.
       const message = err instanceof Error ? err.message : String(err);
-      if (/message is not modified|message to edit not found|can't be edited/i.test(message)) return;
+      if (/message is not modified|message to edit not found|can't be edited/i.test(message))
+        return;
       throw err;
     }
   }

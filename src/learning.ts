@@ -23,7 +23,10 @@ export function formatMerchantNotes(stats: MerchantStat[], max = 3): string[] {
   return stats
     .filter((s) => s.n >= 2 && s.likes === 0)
     .slice(0, max)
-    .map((s) => `Rejected ${plural(s.n, "deal")} from ${s.merchant} and liked none in the last 30 days.`);
+    .map(
+      (s) =>
+        `Rejected ${plural(s.n, "deal")} from ${s.merchant} and liked none in the last 30 days.`,
+    );
 }
 
 /** Turn repeated category feedback into short note lines (both negative and positive). */
@@ -32,7 +35,9 @@ export function formatCategoryNotes(stats: CategoryStat[], max = 3): string[] {
   for (const s of stats) {
     if (notes.length >= max) break;
     if (s.likes === 0 && s.n >= 2) {
-      notes.push(`Rejected ${plural(s.n, s.category + " deal")} and liked none in the last 30 days.`);
+      notes.push(
+        `Rejected ${plural(s.n, s.category + " deal")} and liked none in the last 30 days.`,
+      );
     } else if (s.likes >= 2 && s.likes >= s.n * 0.6) {
       notes.push(`Liked ${s.likes} of ${s.n} recent ${s.category} deals.`);
     }

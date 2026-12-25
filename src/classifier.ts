@@ -81,7 +81,13 @@ export function buildClassifierMessages(
 ): ChatMessage[] {
   const title = truncate(deal.title.replace(/\s+/g, " ").trim(), 400);
   const state = truncate(shopperState.trim(), MAX_SHOPPER_STATE_CHARS);
-  const lines: string[] = ["SHOPPER PROFILE", state || "(no profile provided)", "", "DEAL TO EVALUATE", `Title: ${title}`];
+  const lines: string[] = [
+    "SHOPPER PROFILE",
+    state || "(no profile provided)",
+    "",
+    "DEAL TO EVALUATE",
+    `Title: ${title}`,
+  ];
   const merchant = (deal.merchant ?? "").replace(/\s+/g, " ").trim();
   if (merchant) lines.push(`Store: ${truncate(merchant, 80)}`);
   if (deal.now !== undefined && deal.postedTs) {
@@ -172,7 +178,9 @@ export function parseClassificationPayload(input: unknown): ParsedClassification
     try {
       data = JSON.parse(jsonText);
     } catch (err) {
-      throw new ClassifierError(`classifier returned invalid JSON: ${err instanceof Error ? err.message : String(err)}`);
+      throw new ClassifierError(
+        `classifier returned invalid JSON: ${err instanceof Error ? err.message : String(err)}`,
+      );
     }
   }
   if (typeof data !== "object" || data === null || Array.isArray(data)) {
@@ -181,16 +189,23 @@ export function parseClassificationPayload(input: unknown): ParsedClassification
   const obj = data as Record<string, unknown>;
   // Some models wrap the object under "classification" or "result".
   const nested =
-    (typeof obj.classification === "object" && obj.classification !== null ? obj.classification : null) ??
-    (typeof obj.result === "object" && obj.result !== null && !Array.isArray(obj.result) ? obj.result : null);
+    (typeof obj.classification === "object" && obj.classification !== null
+      ? obj.classification
+      : null) ??
+    (typeof obj.result === "object" && obj.result !== null && !Array.isArray(obj.result)
+      ? obj.result
+      : null);
   const fields = nested ? (nested as Record<string, unknown>) : obj;
 
-  const verdictRaw = String(fields.verdict ?? "").trim().toLowerCase();
+  const verdictRaw = String(fields.verdict ?? "")
+    .trim()
+    .toLowerCase();
   if (verdictRaw !== "alert" && verdictRaw !== "maybe" && verdictRaw !== "ignore") {
     throw new ClassifierError(`unexpected verdict: ${JSON.stringify(fields.verdict)}`);
   }
   let confidence = toNumber(fields.confidence);
-  if (confidence === null) throw new ClassifierError("classifier response has no numeric confidence");
+  if (confidence === null)
+    throw new ClassifierError("classifier response has no numeric confidence");
   if (confidence > 1 && confidence <= 100) confidence /= 100;
   confidence = Math.min(1, Math.max(0, confidence));
 
@@ -198,7 +213,9 @@ export function parseClassificationPayload(input: unknown): ParsedClassification
   if (match === null) match = 0;
   match = Math.min(4, Math.max(0, match));
 
-  let category = String(fields.category ?? "other").trim().toLowerCase();
+  let category = String(fields.category ?? "other")
+    .trim()
+    .toLowerCase();
   if (!CATEGORY_NAMES.includes(category)) category = CATEGORY_ALIASES[category] ?? "other";
 
   const reason =
@@ -215,7 +232,11 @@ export function parseClassificationPayload(input: unknown): ParsedClassification
 }
 
 /** Pull the text/object payload and usage out of whatever Workers AI returned. */
-export function extractAiOutput(output: unknown): { content: unknown; inputTokens: number; outputTokens: number } {
+export function extractAiOutput(output: unknown): {
+  content: unknown;
+  inputTokens: number;
+  outputTokens: number;
+} {
   let inputTokens = 0;
   let outputTokens = 0;
   let content: unknown = undefined;
@@ -253,7 +274,10 @@ export function extractAiOutput(output: unknown): { content: unknown; inputToken
         return;
       }
     }
-    if (obj.result !== undefined && (typeof obj.result === "string" || typeof obj.result === "object")) {
+    if (
+      obj.result !== undefined &&
+      (typeof obj.result === "string" || typeof obj.result === "object")
+    ) {
       visit(obj.result, depth + 1);
       return;
     }
@@ -301,11 +325,17 @@ export async function classifyDeal(opts: ClassifyOptions): Promise<Classificatio
   } catch (err) {
     const message = err instanceof Error ? err.message : String(err);
     // Some models reject response_format. Retry once without it; the prompt still asks for JSON.
-    if (/response_format|json.?schema|json mode|structured|schema|invalid input|unsupported|not supported/i.test(message)) {
+    if (
+      /response_format|json.?schema|json mode|structured|schema|invalid input|unsupported|not supported/i.test(
+        message,
+      )
+    ) {
       try {
         output = await opts.ai(opts.model, baseInputs);
       } catch (err2) {
-        throw new ClassifierError(`Workers AI error: ${err2 instanceof Error ? err2.message : String(err2)}`);
+        throw new ClassifierError(
+          `Workers AI error: ${err2 instanceof Error ? err2.message : String(err2)}`,
+        );
       }
     } else {
       throw new ClassifierError(`Workers AI error: ${message}`);
@@ -341,7 +371,10 @@ export async function classifyDeal(opts: ClassifyOptions): Promise<Classificatio
   };
 }
 
-export function shouldPush(result: Pick<ClassificationResult, "verdict" | "confidence">, minConfidence: number): boolean {
+export function shouldPush(
+  result: Pick<ClassificationResult, "verdict" | "confidence">,
+  minConfidence: number,
+): boolean {
   return result.verdict === "alert" && result.confidence >= minConfidence;
 }
 

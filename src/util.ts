@@ -12,7 +12,10 @@ export function nodeIdFromLink(link: string | null | undefined): number | null {
 // otherwise accept a trailing "via Store Name" with 2+ capitalised words.
 // Single capitalised words (e.g. "via USB-C") are too ambiguous to treat as a store.
 function cleanMerchantTail(tail: string): string {
-  const cut = tail.split("|", 1)[0].trim().replace(/^[-–—\s]+|[-–—\s]+$/g, "");
+  const cut = tail
+    .split("|", 1)[0]
+    .trim()
+    .replace(/^[-–—\s]+|[-–—\s]+$/g, "");
   return cut.slice(0, 80);
 }
 
@@ -20,11 +23,12 @@ export function extractMerchant(title: string): string {
   const trimmed = title.trim();
   const at = trimmed.lastIndexOf("@");
   if (at >= 0) return cleanMerchantTail(trimmed.slice(at + 1));
-  const deliveryVia = /\b(?:delivery|delivered|shipping|shipped)\s+via\s+([^|]+?)(?:\s*\|.*)?$/i.exec(
+  const deliveryVia =
+    /\b(?:delivery|delivered|shipping|shipped)\s+via\s+([^|]+?)(?:\s*\|.*)?$/i.exec(trimmed);
+  if (deliveryVia) return cleanMerchantTail(deliveryVia[1]);
+  const namedVia = /\s+via\s+([A-Z][A-Za-z0-9&'.-]*(?:\s+[A-Z][A-Za-z0-9&'.-]*)+)\s*$/.exec(
     trimmed,
   );
-  if (deliveryVia) return cleanMerchantTail(deliveryVia[1]);
-  const namedVia = /\s+via\s+([A-Z][A-Za-z0-9&'.-]*(?:\s+[A-Z][A-Za-z0-9&'.-]*)+)\s*$/.exec(trimmed);
   if (namedVia) return cleanMerchantTail(namedVia[1]);
   return "";
 }

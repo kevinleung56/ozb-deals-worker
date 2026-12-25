@@ -8,6 +8,9 @@
     "deploy": "wrangler deploy",
     "test": "vitest run",
     "test:watch": "vitest",
+    "lint": "eslint .",
+    "format": "prettier --write .",
+    "format:check": "prettier --check .",
     "typecheck": "tsc --noEmit",
     "db:migrate:local": "wrangler d1 migrations apply ozb-deals --local",
     "db:migrate:remote": "wrangler d1 migrations apply ozb-deals --remote",
@@ -16,7 +19,12 @@
   },
   "devDependencies": {
     "@cloudflare/workers-types": "^5.20261223.1",
-    "typescript": "^7.1.2",
+    "@eslint/js": "^10.0.1",
+    "eslint": "^10.17.0",
+    "eslint-config-prettier": "^10.2.0",
+    "prettier": "^3.10.3",
+    "typescript": "^6.0.3",
+    "typescript-eslint": "^8.77.0",
     "vitest": "^5.1.2",
     "wrangler": "^4.177.0"
   }

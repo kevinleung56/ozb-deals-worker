@@ -79,7 +79,20 @@ const NOISE_WORDS = new Set([
 ]);
 
 // Speed classes and other specs that listings often include or omit inconsistently.
-const SPEC_WORDS = new Set(["u1", "u2", "u3", "v10", "v30", "v60", "v90", "a1", "a2", "uhs", "hs", "c10"]);
+const SPEC_WORDS = new Set([
+  "u1",
+  "u2",
+  "u3",
+  "v10",
+  "v30",
+  "v60",
+  "v90",
+  "a1",
+  "a2",
+  "uhs",
+  "hs",
+  "c10",
+]);
 
 const UNIT_ALIASES: Record<string, string> = {
   gb: "gb",
@@ -120,15 +133,14 @@ function titleCore(title: string): string {
 }
 
 function stripPrices(text: string): string {
-  return text
-    .replace(/\$\s*\d[\d,]*(?:\.\d+)?/g, " ")
-    .replace(/\b\d+(?:\.\d+)?\s*%/g, " ");
+  return text.replace(/\$\s*\d[\d,]*(?:\.\d+)?/g, " ").replace(/\b\d+(?:\.\d+)?\s*%/g, " ");
 }
 
 function normalizeUnits(text: string): string {
   return text.replace(
     /(\d+(?:\.\d+)?)\s*-?\s*(gb|tb|mb|kb|ml|kg|mah|wh|kw|w|l|v|g|packs?|pk|pcs?|pc|ct|inches|inch|mm|cm)\b/gi,
-    (_match, num: string, unit: string) => `${num}${UNIT_ALIASES[unit.toLowerCase()] ?? unit.toLowerCase()}`,
+    (_match, num: string, unit: string) =>
+      `${num}${UNIT_ALIASES[unit.toLowerCase()] ?? unit.toLowerCase()}`,
   );
 }
 
@@ -211,7 +223,10 @@ export function titlePrice(title: string): number | null {
 }
 
 /** Find the strongest already-sent/in-flight alert that the candidate duplicates. */
-export function findDuplicateAlert(candidate: AlertRef, existing: AlertRef[]): DuplicateMatch | null {
+export function findDuplicateAlert(
+  candidate: AlertRef,
+  existing: AlertRef[],
+): DuplicateMatch | null {
   const candidatePrice = titlePrice(candidate.title);
   let best: DuplicateMatch | null = null;
   for (const alert of existing) {

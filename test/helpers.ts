@@ -167,7 +167,11 @@ export class FakeTelegram {
   sendAttempts = 0;
   nextMessageId = 500;
 
-  async sendAlert(ctx: AlertContext, chatId: string, opts: { learningMode?: boolean } = {}): Promise<number> {
+  async sendAlert(
+    ctx: AlertContext,
+    chatId: string,
+    opts: { learningMode?: boolean } = {},
+  ): Promise<number> {
     this.sendAttempts += 1;
     if (this.failSendAlert) throw this.failSendAlert;
     this.sentAlerts.push({ ctx, chatId, learningMode: opts.learningMode === true });
@@ -182,7 +186,12 @@ export class FakeTelegram {
     this.answers.push({ id, text });
   }
 
-  async editAlertText(chatId: string, messageId: number, ctx: AlertContext, footer: string): Promise<void> {
+  async editAlertText(
+    chatId: string,
+    messageId: number,
+    ctx: AlertContext,
+    footer: string,
+  ): Promise<void> {
     this.edits.push({ chatId, messageId, ctx, footer });
   }
 }
@@ -204,7 +213,10 @@ export function callbackUpdate(
   };
 }
 
-export function commandUpdate(text: string, opts: { fromId?: number; chatId?: number } = {}): TelegramUpdate {
+export function commandUpdate(
+  text: string,
+  opts: { fromId?: number; chatId?: number } = {},
+): TelegramUpdate {
   const fromId = opts.fromId ?? 12345;
   const chatId = opts.chatId ?? 12345;
   return {

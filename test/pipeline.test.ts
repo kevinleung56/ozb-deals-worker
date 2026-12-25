@@ -35,7 +35,12 @@ function feedFetch(payload: unknown, status = 200) {
 }
 
 const alwaysAlertAi: AiRunner = async () => ({
-  response: JSON.stringify({ verdict: "alert", confidence: 0.9, match: 4, category: "electronics" }),
+  response: JSON.stringify({
+    verdict: "alert",
+    confidence: 0.9,
+    match: 4,
+    category: "electronics",
+  }),
   usage: { prompt_tokens: 600, completion_tokens: 22 },
 });
 
@@ -47,18 +52,34 @@ function keywordAi() {
     prompts.push(user);
     const title = (user.split("Title: ")[1] ?? "").split("\n")[0];
     if (/credit card/i.test(title)) {
-      return { response: JSON.stringify({ verdict: "ignore", confidence: 0.99, match: 0, category: "finance" }) };
+      return {
+        response: JSON.stringify({
+          verdict: "ignore",
+          confidence: 0.99,
+          match: 0,
+          category: "finance",
+        }),
+      };
     }
     if (/coffee/i.test(title)) {
-      return { response: JSON.stringify({ verdict: "alert", confidence: 0.5, match: 3, category: "home" }) };
+      return {
+        response: JSON.stringify({ verdict: "alert", confidence: 0.5, match: 3, category: "home" }),
+      };
     }
     if (/ssd|monitor/i.test(title)) {
       return {
-        response: JSON.stringify({ verdict: "alert", confidence: 0.93, match: 4, category: "electronics" }),
+        response: JSON.stringify({
+          verdict: "alert",
+          confidence: 0.93,
+          match: 4,
+          category: "electronics",
+        }),
         usage: { prompt_tokens: 600, completion_tokens: 22 },
       };
     }
-    return { response: JSON.stringify({ verdict: "maybe", confidence: 0.8, match: 2, category: "other" }) };
+    return {
+      response: JSON.stringify({ verdict: "maybe", confidence: 0.8, match: 2, category: "other" }),
+    };
   };
   return { ai, prompts };
 }
@@ -77,13 +98,15 @@ function okResult(verdict: string, confidence: number, matchScore: number, categ
   };
 }
 
-async function seedDeal(repo: Repo, nodeId: number, title: string, now: number, category = "electronics") {
+async function seedDeal(
+  repo: Repo,
+  nodeId: number,
+  title: string,
+  now: number,
+  category = "electronics",
+) {
   await repo.upsertLiveDeal(liveRecord(nodeId, title, now - 100), now - 100);
-  await repo.saveClassification(
-    nodeId,
-    okResult("alert", 0.9, 4, category) as never,
-    now - 100,
-  );
+  await repo.saveClassification(nodeId, okResult("alert", 0.9, 4, category) as never, now - 100);
 }
 
 function setup() {
@@ -99,7 +122,12 @@ function depsWith(
   telegram = new FakeTelegram(),
   config = makeConfig(),
 ): PipelineDeps & { telegram: FakeTelegram } {
-  return { config, fetchImpl, ai, telegram: telegram as unknown as TelegramClient } as PipelineDeps & {
+  return {
+    config,
+    fetchImpl,
+    ai,
+    telegram: telegram as unknown as TelegramClient,
+  } as PipelineDeps & {
     telegram: FakeTelegram;
   };
 }
@@ -171,7 +199,9 @@ describe("runCycle", () => {
       .bind(101)
       .first<Record<string, unknown>>();
     expect(note).toMatchObject({ status: "sent", attempts: 1, sent_at: now, message_id: 500 });
-    expect(await db.prepare("SELECT COUNT(*) AS n FROM notifications").first<{ n: number }>()).toEqual({ n: 1 });
+    expect(
+      await db.prepare("SELECT COUNT(*) AS n FROM notifications").first<{ n: number }>(),
+    ).toEqual({ n: 1 });
 
     expect(urls[0]).toContain(`last=${now - 180}`);
     expect(await repo.getIntKV("live_last_ts")).toBe(now - 50);
@@ -221,11 +251,23 @@ describe("runCycle", () => {
     expect(telegram.sentAlerts).toHaveLength(0);
 
     const rows = await db
-      .prepare("SELECT node_id, verdict, verdict_confidence, model FROM classifications ORDER BY node_id")
+      .prepare(
+        "SELECT node_id, verdict, verdict_confidence, model FROM classifications ORDER BY node_id",
+      )
       .all<Record<string, unknown>>();
     expect(rows.results).toEqual([
-      { node_id: 201, verdict: "alert", verdict_confidence: 0.5, model: "@cf/mistralai/mistral-small-3.1-24b-instruct" },
-      { node_id: 202, verdict: "maybe", verdict_confidence: 0.8, model: "@cf/mistralai/mistral-small-3.1-24b-instruct" },
+      {
+        node_id: 201,
+        verdict: "alert",
+        verdict_confidence: 0.5,
+        model: "@cf/mistralai/mistral-small-3.1-24b-instruct",
+      },
+      {
+        node_id: 202,
+        verdict: "maybe",
+        verdict_confidence: 0.8,
+        model: "@cf/mistralai/mistral-small-3.1-24b-instruct",
+      },
       { node_id: 203, verdict: "stale", verdict_confidence: 0, model: "age_filter" },
       { node_id: 204, verdict: "ignore", verdict_confidence: 0, model: "mute_filter" },
     ]);
@@ -247,7 +289,11 @@ describe("runCycle", () => {
     const deps = depsWith(impl, ai, telegram, makeConfig({ maxPushesPerDay: 1 }));
 
     const summary = await runCycle(env, now, deps);
-    expect(summary).toMatchObject({ alerts_queued: 2, notifications_sent: 1, notifications_suppressed: 1 });
+    expect(summary).toMatchObject({
+      alerts_queued: 2,
+      notifications_sent: 1,
+      notifications_suppressed: 1,
+    });
     expect(telegram.sentAlerts.map((s) => s.ctx.nodeId)).toEqual([301]);
     const rows = await db
       .prepare("SELECT node_id, status, error FROM notifications ORDER BY node_id")
@@ -294,7 +340,12 @@ describe("runCycle", () => {
       records: [rawDeal(9105, "Samsung 990 Pro SSD 4TB $299 @ Amazon AU", now + 40)],
     });
     const s2 = await runCycle(env, now + 60, depsWith(feed2.impl, ai, telegram, config));
-    expect(s2).toMatchObject({ new_deals: 1, classified: 1, alerts_queued: 1, notifications_sent: 1 });
+    expect(s2).toMatchObject({
+      new_deals: 1,
+      classified: 1,
+      alerts_queued: 1,
+      notifications_sent: 1,
+    });
     const latestPrompt = prompts[prompts.length - 1];
     expect(latestPrompt).not.toContain("Learning mode");
     expect(latestPrompt).toContain("Liked deals");
@@ -332,21 +383,30 @@ describe("runCycle", () => {
       return runCycle(env, t, depsWith(impl, alwaysAlertAi, telegram, config));
     };
 
-    expect(
-      await run(9951, "Samsung 990 Pro 2TB SSD $149 @ Amazon AU", 0),
-    ).toMatchObject({ alerts_queued: 1, price_gated_suppressed: 0, notifications_sent: 1 });
-    expect(
-      await run(9952, "Samsung 990 Pro 2TB SSD $159 @ Amazon AU", 60),
-    ).toMatchObject({ alerts_queued: 0, price_gated_suppressed: 1, notifications_sent: 0 });
-    expect(
-      await run(9953, "Samsung 990 Pro 2TB SSD $145 @ Amazon AU", 120),
-    ).toMatchObject({ alerts_queued: 0, price_gated_suppressed: 1, notifications_sent: 0 });
-    expect(
-      await run(9954, "Samsung 990 Pro 2TB SSD $140 @ Amazon AU", 180),
-    ).toMatchObject({ alerts_queued: 1, price_gated_suppressed: 0, notifications_sent: 1 });
-    expect(
-      await run(9955, "Samsung 990 Pro 2TB SSD $139 @ Amazon AU", 240),
-    ).toMatchObject({ alerts_queued: 0, price_gated_suppressed: 1 });
+    expect(await run(9951, "Samsung 990 Pro 2TB SSD $149 @ Amazon AU", 0)).toMatchObject({
+      alerts_queued: 1,
+      price_gated_suppressed: 0,
+      notifications_sent: 1,
+    });
+    expect(await run(9952, "Samsung 990 Pro 2TB SSD $159 @ Amazon AU", 60)).toMatchObject({
+      alerts_queued: 0,
+      price_gated_suppressed: 1,
+      notifications_sent: 0,
+    });
+    expect(await run(9953, "Samsung 990 Pro 2TB SSD $145 @ Amazon AU", 120)).toMatchObject({
+      alerts_queued: 0,
+      price_gated_suppressed: 1,
+      notifications_sent: 0,
+    });
+    expect(await run(9954, "Samsung 990 Pro 2TB SSD $140 @ Amazon AU", 180)).toMatchObject({
+      alerts_queued: 1,
+      price_gated_suppressed: 0,
+      notifications_sent: 1,
+    });
+    expect(await run(9955, "Samsung 990 Pro 2TB SSD $139 @ Amazon AU", 240)).toMatchObject({
+      alerts_queued: 0,
+      price_gated_suppressed: 1,
+    });
 
     const reason = await db
       .prepare("SELECT status, error FROM notifications WHERE node_id = ?")
@@ -359,7 +419,11 @@ describe("runCycle", () => {
     const price = await db
       .prepare("SELECT observations, best_seen_price_cents, last_price_cents FROM product_prices")
       .first<Record<string, number>>();
-    expect(price).toEqual({ observations: 5, best_seen_price_cents: 14000, last_price_cents: 13900 });
+    expect(price).toEqual({
+      observations: 5,
+      best_seen_price_cents: 14000,
+      last_price_cents: 13900,
+    });
   });
 
   it("uses ignored listings as the product price baseline", async () => {
@@ -649,7 +713,9 @@ describe("runCycle", () => {
       "Community: +12/-1 votes, 4 comments, expires 2027-01-31 13:00 UTC",
     );
     const meta = await db
-      .prepare("SELECT votes_up, votes_down, comment_count, expires_at FROM deal_meta WHERE node_id = 9901")
+      .prepare(
+        "SELECT votes_up, votes_down, comment_count, expires_at FROM deal_meta WHERE node_id = 9901",
+      )
       .first<Record<string, unknown>>();
     expect(meta).toMatchObject({
       votes_up: 12,
@@ -683,7 +749,9 @@ describe("runCycle", () => {
     );
     expect(summary).toMatchObject({ new_deals: 1, classified: 0, alerts_queued: 0 });
     expect(prompts).toHaveLength(0);
-    const deal = await db.prepare("SELECT expired FROM deals WHERE node_id = 9902").first<{ expired: number }>();
+    const deal = await db
+      .prepare("SELECT expired FROM deals WHERE node_id = 9902")
+      .first<{ expired: number }>();
     expect(deal).toEqual({ expired: 1 });
   });
 
@@ -717,7 +785,10 @@ describe("runCycle", () => {
   it("retries failed pushes with exponential backoff and succeeds later", async () => {
     const { db, env } = setup();
     const now = 1_800_000_000;
-    const payload = { timestamp: now - 10, records: [rawDeal(401, "Samsung 990 Pro SSD $149 @ Amazon AU", now - 30)] };
+    const payload = {
+      timestamp: now - 10,
+      records: [rawDeal(401, "Samsung 990 Pro SSD $149 @ Amazon AU", now - 30)],
+    };
     const { impl } = feedFetch(payload);
     const { ai } = keywordAi();
     const telegram = new FakeTelegram();
@@ -725,13 +796,23 @@ describe("runCycle", () => {
     const deps = depsWith(impl, ai, telegram, makeConfig({ maxPushAttempts: 3 }));
 
     const s1 = await runCycle(env, now, deps);
-    expect(s1).toMatchObject({ alerts_queued: 1, notifications_sent: 0, notifications_retrying: 1, notifications_failed: 0 });
+    expect(s1).toMatchObject({
+      alerts_queued: 1,
+      notifications_sent: 0,
+      notifications_retrying: 1,
+      notifications_failed: 0,
+    });
     expect(telegram.sendAttempts).toBe(1);
     const rowAfter1 = await db
       .prepare("SELECT * FROM notifications WHERE node_id = ?")
       .bind(401)
       .first<Record<string, unknown>>();
-    expect(rowAfter1).toMatchObject({ status: "pending", attempts: 1, next_attempt_ts: now + 60, error: "telegram down" });
+    expect(rowAfter1).toMatchObject({
+      status: "pending",
+      attempts: 1,
+      next_attempt_ts: now + 60,
+      error: "telegram down",
+    });
 
     // Not due yet: no new send attempt.
     const s2 = await runCycle(env, now + 30, deps);
@@ -762,13 +843,20 @@ describe("runCycle", () => {
   it("marks a push failed permanently after the last allowed attempt", async () => {
     const { db, env } = setup();
     const now = 1_800_000_000;
-    const { impl } = feedFetch({ timestamp: now - 10, records: [rawDeal(451, "Samsung SSD $149 @ Amazon AU", now - 30)] });
+    const { impl } = feedFetch({
+      timestamp: now - 10,
+      records: [rawDeal(451, "Samsung SSD $149 @ Amazon AU", now - 30)],
+    });
     const { ai } = keywordAi();
     const telegram = new FakeTelegram();
     telegram.failSendAlert = new Error("chat not found");
     const deps = depsWith(impl, ai, telegram, makeConfig({ maxPushAttempts: 1 }));
     const summary = await runCycle(env, now, deps);
-    expect(summary).toMatchObject({ notifications_failed: 1, notifications_retrying: 0, notifications_sent: 0 });
+    expect(summary).toMatchObject({
+      notifications_failed: 1,
+      notifications_retrying: 0,
+      notifications_sent: 0,
+    });
     const row = await db
       .prepare("SELECT status, attempts, error FROM notifications WHERE node_id = ?")
       .bind(451)
@@ -779,19 +867,35 @@ describe("runCycle", () => {
   it("leaves the deal unclassified after a classifier error and retries on the next cycle", async () => {
     const { db, repo, env } = setup();
     const now = 1_800_000_000;
-    const { impl } = feedFetch({ timestamp: now - 10, records: [rawDeal(501, "Samsung SSD $149 @ Amazon AU", now - 30)] });
+    const { impl } = feedFetch({
+      timestamp: now - 10,
+      records: [rawDeal(501, "Samsung SSD $149 @ Amazon AU", now - 30)],
+    });
     let broken = true;
     let calls = 0;
     const ai: AiRunner = async () => {
       calls += 1;
       if (broken) throw new Error("model down");
-      return { response: JSON.stringify({ verdict: "alert", confidence: 0.9, match: 3, category: "electronics" }) };
+      return {
+        response: JSON.stringify({
+          verdict: "alert",
+          confidence: 0.9,
+          match: 3,
+          category: "electronics",
+        }),
+      };
     };
     const telegram = new FakeTelegram();
     const deps = depsWith(impl, ai, telegram, makeConfig({ fallbackClassifierModel: "" }));
 
     const s1 = await runCycle(env, now, deps);
-    expect(s1).toMatchObject({ new_deals: 1, classified: 0, alerts_queued: 0, classifier_errors: 1, notifications_sent: 0 });
+    expect(s1).toMatchObject({
+      new_deals: 1,
+      classified: 0,
+      alerts_queued: 0,
+      classifier_errors: 1,
+      notifications_sent: 0,
+    });
     expect(calls).toBe(1);
     const failedCall = await db
       .prepare("SELECT ok, error FROM classifier_calls WHERE node_id = ?")
@@ -805,10 +909,18 @@ describe("runCycle", () => {
 
     broken = false;
     const s2 = await runCycle(env, now + 60, deps);
-    expect(s2).toMatchObject({ new_deals: 0, classified: 1, alerts_queued: 1, classifier_errors: 0, notifications_sent: 1 });
+    expect(s2).toMatchObject({
+      new_deals: 0,
+      classified: 1,
+      alerts_queued: 1,
+      classifier_errors: 0,
+      notifications_sent: 1,
+    });
     expect(calls).toBe(2);
     expect(telegram.sentAlerts).toHaveLength(1);
-    const callRows = await db.prepare("SELECT ok FROM classifier_calls ORDER BY id").all<{ ok: number }>();
+    const callRows = await db
+      .prepare("SELECT ok FROM classifier_calls ORDER BY id")
+      .all<{ ok: number }>();
     expect(callRows.results).toEqual([{ ok: 0 }, { ok: 1 }]);
   });
 
@@ -854,14 +966,23 @@ describe("runCycle", () => {
   it("dry run classifies and counts alerts without queuing or sending", async () => {
     const { db, env } = setup();
     const now = 1_800_000_000;
-    const { impl } = feedFetch({ timestamp: now - 10, records: [rawDeal(701, "Samsung SSD $149 @ Amazon AU", now - 30)] });
+    const { impl } = feedFetch({
+      timestamp: now - 10,
+      records: [rawDeal(701, "Samsung SSD $149 @ Amazon AU", now - 30)],
+    });
     const { ai } = keywordAi();
     const telegram = new FakeTelegram();
-    const summary = await runCycle(env, now, depsWith(impl, ai, telegram, makeConfig({ dryRun: true })));
+    const summary = await runCycle(
+      env,
+      now,
+      depsWith(impl, ai, telegram, makeConfig({ dryRun: true })),
+    );
     expect(summary).toMatchObject({ classified: 1, alerts_queued: 1, notifications_sent: 0 });
     expect(telegram.sentAlerts).toHaveLength(0);
     expect(telegram.sendAttempts).toBe(0);
-    const notes = await db.prepare("SELECT COUNT(*) AS n FROM notifications").first<{ n: number }>();
+    const notes = await db
+      .prepare("SELECT COUNT(*) AS n FROM notifications")
+      .first<{ n: number }>();
     expect(notes).toEqual({ n: 0 });
   });
 
@@ -870,13 +991,25 @@ describe("runCycle", () => {
     const now = 1_800_000_000;
     await seedDeal(repo, 801, "Dell 27-inch 4K Monitor $399 @ JB Hi-Fi", now - 5000, "electronics");
     await repo.upsertFeedback(801, "like", now - 4900);
-    await seedDeal(repo, 802, "Ottogi Ramen Noodle 5 Packets $4.04 @ Amazon AU", now - 4800, "groceries");
+    await seedDeal(
+      repo,
+      802,
+      "Ottogi Ramen Noodle 5 Packets $4.04 @ Amazon AU",
+      now - 4800,
+      "groceries",
+    );
     await repo.upsertFeedback(802, "nope", now - 4700);
     await seedDeal(repo, 803, "Instant Noodle Cup $2 @ Amazon AU", now - 4600, "groceries");
     await repo.upsertFeedback(803, "nope", now - 4500);
     await seedDeal(repo, 804, "Sony Camera $2000 @ Harvey Norman", now - 4400, "electronics");
     await repo.upsertFeedback(804, "nope", now - 4300);
-    await seedDeal(repo, 805, "Harvey Norman HDMI Cable $20 @ Harvey Norman", now - 4200, "electronics");
+    await seedDeal(
+      repo,
+      805,
+      "Harvey Norman HDMI Cable $20 @ Harvey Norman",
+      now - 4200,
+      "electronics",
+    );
     await repo.upsertFeedback(805, "mute", now - 4100);
     await repo.addMute("Harvey Norman", now - 4100);
     await repo.addPreference("want", "Espresso machines", now - 4000);
@@ -918,7 +1051,12 @@ describe("runCycle", () => {
       callTitles.push(title);
       if (/poison/i.test(title)) throw new Error("model cannot classify this title");
       return {
-        response: JSON.stringify({ verdict: "alert", confidence: 0.9, match: 4, category: "electronics" }),
+        response: JSON.stringify({
+          verdict: "alert",
+          confidence: 0.9,
+          match: 4,
+          category: "electronics",
+        }),
       };
     };
     const telegram = new FakeTelegram();
@@ -949,7 +1087,12 @@ describe("runCycle", () => {
     });
     callTitles.length = 0;
     const s2 = await runCycle(env, now + 60, depsWith(feed2.impl, ai, telegram));
-    expect(s2).toMatchObject({ new_deals: 1, classified: 1, alerts_queued: 1, notifications_sent: 1 });
+    expect(s2).toMatchObject({
+      new_deals: 1,
+      classified: 1,
+      alerts_queued: 1,
+      notifications_sent: 1,
+    });
     expect(telegram.sentAlerts.map((s) => s.ctx.nodeId)).toEqual([902, 903]);
     expect(callTitles[0]).toContain("Samsung 990 Pro 2TB SSD");
     expect(callTitles[1]).toBe(poisonTitle);
@@ -975,9 +1118,19 @@ describe("runCycle", () => {
     const summary = await runCycle(
       env,
       now,
-      depsWith(impl, ai, new FakeTelegram(), makeConfig({ fallbackClassifierModel: "", classifyConcurrency: 1 })),
+      depsWith(
+        impl,
+        ai,
+        new FakeTelegram(),
+        makeConfig({ fallbackClassifierModel: "", classifyConcurrency: 1 }),
+      ),
     );
-    expect(summary).toMatchObject({ new_deals: 3, classified: 0, classifier_errors: 2, alerts_queued: 0 });
+    expect(summary).toMatchObject({
+      new_deals: 3,
+      classified: 0,
+      classifier_errors: 2,
+      alerts_queued: 0,
+    });
     expect(calls).toBe(2);
     const failed = await db
       .prepare("SELECT COUNT(*) AS n FROM classifier_calls WHERE ok = 0")
@@ -1008,7 +1161,12 @@ describe("runCycle", () => {
       await new Promise((resolve) => setTimeout(resolve, 15));
       active -= 1;
       return {
-        response: JSON.stringify({ verdict: "alert", confidence: 0.9, match: 4, category: "electronics" }),
+        response: JSON.stringify({
+          verdict: "alert",
+          confidence: 0.9,
+          match: 4,
+          category: "electronics",
+        }),
       };
     };
     const telegram = new FakeTelegram();
@@ -1024,7 +1182,9 @@ describe("runCycle", () => {
       notifications_sent: 6,
     });
     expect(maxActive).toBe(3);
-    expect(telegram.sentAlerts.map((s) => s.ctx.nodeId)).toEqual([9980, 9981, 9982, 9983, 9984, 9985]);
+    expect(telegram.sentAlerts.map((s) => s.ctx.nodeId)).toEqual([
+      9980, 9981, 9982, 9983, 9984, 9985,
+    ]);
     const cls = await db
       .prepare("SELECT node_id FROM classifications ORDER BY node_id")
       .all<{ node_id: number }>();
@@ -1052,7 +1212,12 @@ describe("runCycle", () => {
       models.push(model);
       if (model === config.classifierModel) throw new Error("primary down");
       return {
-        response: JSON.stringify({ verdict: "alert", confidence: 0.9, match: 4, category: "electronics" }),
+        response: JSON.stringify({
+          verdict: "alert",
+          confidence: 0.9,
+          match: 4,
+          category: "electronics",
+        }),
       };
     };
     const telegram = new FakeTelegram();

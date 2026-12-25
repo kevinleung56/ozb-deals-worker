@@ -14,7 +14,9 @@ const SANDISK_PLE_REPOST = {
 
 describe("titleSimilarity", () => {
   it("matches the real near-duplicate microSD listings despite reordered specs and price", () => {
-    expect(titleSimilarity(SANDISK_PLE.title, SANDISK_PLE_REPOST.title)).toBeGreaterThanOrEqual(0.85);
+    expect(titleSimilarity(SANDISK_PLE.title, SANDISK_PLE_REPOST.title)).toBeGreaterThanOrEqual(
+      0.85,
+    );
   });
 
   it("ignores case, price, delivery wording, store suffix and hyphenation", () => {
@@ -62,7 +64,11 @@ describe("findDuplicateAlert", () => {
       title: "Samsung 990 Pro 2TB SSD $149 @ JB Hi-Fi",
       merchant: "JB Hi-Fi",
     };
-    const existing = { nodeId: 1, title: "Samsung 990 Pro 2TB SSD $149 @ Amazon AU", merchant: "Amazon AU" };
+    const existing = {
+      nodeId: 1,
+      title: "Samsung 990 Pro 2TB SSD $149 @ Amazon AU",
+      merchant: "Amazon AU",
+    };
     expect(findDuplicateAlert(elsewhere, [existing])).toBeNull();
   });
 
@@ -93,7 +99,11 @@ describe("findDuplicateAlert", () => {
       title: "Samsung 990 Pro 2TB SSD $149 @ Amazon AU",
       merchant: "Amazon AU",
     };
-    const cheaper = { nodeId: 2, title: "Samsung 990 Pro 2TB SSD $129 @ Amazon AU", merchant: "Amazon AU" };
+    const cheaper = {
+      nodeId: 2,
+      title: "Samsung 990 Pro 2TB SSD $129 @ Amazon AU",
+      merchant: "Amazon AU",
+    };
     expect(findDuplicateAlert(cheaper, [existing])).toBeNull();
   });
 
@@ -103,13 +113,21 @@ describe("findDuplicateAlert", () => {
       title: "Samsung 990 Pro 2TB SSD $149 @ Amazon AU",
       merchant: "Amazon AU",
     };
-    const higher = { nodeId: 2, title: "Samsung 990 Pro 2TB SSD $159 @ Amazon AU", merchant: "Amazon AU" };
+    const higher = {
+      nodeId: 2,
+      title: "Samsung 990 Pro 2TB SSD $159 @ Amazon AU",
+      merchant: "Amazon AU",
+    };
     const barelyCheaper = {
       nodeId: 3,
       title: "Samsung 990 Pro 2TB SSD $145 @ Amazon AU",
       merchant: "Amazon AU",
     };
-    const noPrice = { nodeId: 4, title: "Samsung 990 Pro 2TB SSD @ Amazon AU", merchant: "Amazon AU" };
+    const noPrice = {
+      nodeId: 4,
+      title: "Samsung 990 Pro 2TB SSD @ Amazon AU",
+      merchant: "Amazon AU",
+    };
     expect(findDuplicateAlert(higher, [existing])?.nodeId).toBe(1);
     expect(findDuplicateAlert(barelyCheaper, [existing])?.nodeId).toBe(1);
     expect(findDuplicateAlert(noPrice, [existing])?.nodeId).toBe(1);

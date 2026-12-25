@@ -19,7 +19,10 @@ function toInt(value: unknown, fallback = 0): number {
   return Number.isFinite(n) ? Math.floor(n) : fallback;
 }
 
-export function parseLivePayload(payload: unknown, now = Math.floor(Date.now() / 1000)): LiveResponse {
+export function parseLivePayload(
+  payload: unknown,
+  now = Math.floor(Date.now() / 1000),
+): LiveResponse {
   if (typeof payload !== "object" || payload === null || Array.isArray(payload)) {
     throw new FeedError("live API payload is not a JSON object");
   }
@@ -56,7 +59,11 @@ export interface FetchLiveOptions {
   fetchImpl?: typeof fetch;
 }
 
-export async function fetchLive(baseUrl: string, lastTs: number, opts: FetchLiveOptions = {}): Promise<LiveResponse> {
+export async function fetchLive(
+  baseUrl: string,
+  lastTs: number,
+  opts: FetchLiveOptions = {},
+): Promise<LiveResponse> {
   const doFetch = opts.fetchImpl ?? fetch;
   const url = liveUrlWithLast(baseUrl, lastTs);
   let resp: Response;
@@ -70,7 +77,9 @@ export async function fetchLive(baseUrl: string, lastTs: number, opts: FetchLive
       signal: AbortSignal.timeout(opts.timeoutMs ?? 15_000),
     });
   } catch (err) {
-    throw new FeedError(`live API request failed: ${err instanceof Error ? err.message : String(err)}`);
+    throw new FeedError(
+      `live API request failed: ${err instanceof Error ? err.message : String(err)}`,
+    );
   }
   if (resp.status !== 200) {
     throw new FeedError(`live API returned HTTP ${resp.status}`);
@@ -78,13 +87,17 @@ export async function fetchLive(baseUrl: string, lastTs: number, opts: FetchLive
   const contentType = resp.headers.get("content-type") ?? "";
   const text = await resp.text();
   if (contentType.toLowerCase().includes("html") || text.trimStart().startsWith("<")) {
-    throw new FeedError("live API returned HTML instead of JSON (Cloudflare challenge or maintenance page)");
+    throw new FeedError(
+      "live API returned HTML instead of JSON (Cloudflare challenge or maintenance page)",
+    );
   }
   let payload: unknown;
   try {
     payload = JSON.parse(text);
   } catch (err) {
-    throw new FeedError(`live API returned invalid JSON: ${err instanceof Error ? err.message : String(err)}`);
+    throw new FeedError(
+      `live API returned invalid JSON: ${err instanceof Error ? err.message : String(err)}`,
+    );
   }
   return parseLivePayload(payload);
 }

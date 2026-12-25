@@ -1,5 +1,10 @@
 /** Worker entry point: fetch routes + scheduled cron handler. */
-import { checkTelegramWebhook, sendHealthAlerts, syncTelegramCommands, type HealthProblem } from "./health";
+import {
+  checkTelegramWebhook,
+  sendHealthAlerts,
+  syncTelegramCommands,
+  type HealthProblem,
+} from "./health";
 import { handleTelegramUpdate } from "./bot";
 import { classifyDeal, type AiRunner } from "./classifier";
 import { loadConfig, type AppConfig } from "./config";
@@ -89,7 +94,9 @@ async function heartbeat(env: Env, now: number): Promise<void> {
         if (data.enabled === false) {
           defaultLogger("info", "cron heartbeat: poller disabled by admin");
         } else {
-          defaultLogger("info", "cron heartbeat: poller active", { alarm_at: data.alarm_at ?? null });
+          defaultLogger("info", "cron heartbeat: poller active", {
+            alarm_at: data.alarm_at ?? null,
+          });
         }
         for (const issue of data.recent_issues ?? []) {
           problems.push({ key: issue.key, message: issue.message });
@@ -147,7 +154,10 @@ async function heartbeat(env: Env, now: number): Promise<void> {
   } catch (err) {
     const message = errorMessage(err);
     defaultLogger("error", "scheduled cycle crashed", { error: message });
-    problems.push({ key: "cron_cycle_crashed", message: `cron fallback cycle crashed: ${message}` });
+    problems.push({
+      key: "cron_cycle_crashed",
+      message: `cron fallback cycle crashed: ${message}`,
+    });
   }
   await sendHealthAlerts(env, config, now, problems);
   await maybeSendSummaries(env, config, now);
@@ -200,7 +210,8 @@ async function runSmoke(
   const now = nowSeconds();
   const model = modelOverride || config.classifierModel;
   const feedStarted = Date.now();
-  let sampleTitle = (titleOverride || "").trim() || "Samsung 990 Pro 2TB NVMe SSD $149 Delivered @ Amazon AU";
+  let sampleTitle =
+    (titleOverride || "").trim() || "Samsung 990 Pro 2TB NVMe SSD $149 Delivered @ Amazon AU";
   let feed: Record<string, unknown>;
   try {
     const live = await fetchLive(config.liveUrl, now - 180, { timeoutMs: config.feedTimeoutMs });
@@ -246,7 +257,12 @@ async function runSmoke(
   return { ok: feed.ok === true && ai.ok === true, feed, ai };
 }
 
-async function handleAdmin(request: Request, env: Env, config: AppConfig, path: string): Promise<Response> {
+async function handleAdmin(
+  request: Request,
+  env: Env,
+  config: AppConfig,
+  path: string,
+): Promise<Response> {
   if (!config.adminKey) return json({ ok: false, error: "not found" }, 404);
   if (!adminAuthorized(request, config)) {
     return json({ ok: false, error: "unauthorized" }, 401);
@@ -273,7 +289,10 @@ async function handleAdmin(request: Request, env: Env, config: AppConfig, path: 
     }
     try {
       const tg = new TelegramClient(config.telegramBotToken);
-      await tg.sendText(config.telegramChatId, "ozb-deals test ✅ Telegram is wired up. Send /help for commands.");
+      await tg.sendText(
+        config.telegramChatId,
+        "ozb-deals test ✅ Telegram is wired up. Send /help for commands.",
+      );
       return json({ ok: true });
     } catch (err) {
       return json({ ok: false, error: errorMessage(err) }, 502);

@@ -68,7 +68,9 @@ export async function syncTelegramCommands(
     try {
       await repo.setKV("telegram_commands_synced_at", String(now));
     } catch (err) {
-      defaultLogger("warn", "could not record command menu sync time", { error: errorMessage(err) });
+      defaultLogger("warn", "could not record command menu sync time", {
+        error: errorMessage(err),
+      });
     }
     return true;
   } catch (err) {
@@ -134,6 +136,8 @@ export async function checkTelegramWebhook(
   } catch (err) {
     const message = errorMessage(err);
     defaultLogger("warn", "telegram webhook health check failed", { error: message });
-    return [{ key: "webhook_check_failed", message: `Telegram webhook health check failed: ${message}` }];
+    return [
+      { key: "webhook_check_failed", message: `Telegram webhook health check failed: ${message}` },
+    ];
   }
 }
