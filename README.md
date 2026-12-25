@@ -23,14 +23,14 @@ Telegram webhook ──► Worker ──► D1 (feedback/mutes/prefs) + editMess
 | Workers requests | 100,000/day | ~1,440 cron + a few webhook calls |
 | Workers CPU | 10 ms/invocation | I/O-bound; parsing is tiny |
 | Workers subrequests | 50/invocation (D1 queries count too) | ≤ ~39 on a worst-case cycle (see below) |
-| Workers AI | 10,000 neurons/day (resets 00:00 UTC) | ~11 neurons/deal with `gemma-4-26b-a4b-it`; defaults cap spend at 6 deals/min ≈ 8,640/day |
+| Workers AI | 10,000 neurons/day (resets 00:00 UTC) | ~25 neurons/deal with `mistral-small-3.1-24b-instruct` (≈400 deals/day); real feed volume is ~75/day |
 | D1 | 500 MB, 100k writes/day | Tiny tables, ≤ ~20 rows/min |
 | Cron Triggers | 5 per account, 1-minute minimum | 1 trigger (`* * * * *`) |
 | Telegram Bot API | Free | Your own bot |
 
 No credit card is needed for the Workers Free plan. If Workers AI runs out for the day, classifications fail and
 are retried on the next cycle; the feed keeps advancing and nothing breaks. Swap `CLASSIFIER_MODEL` to
-`@cf/ibm/granite/granite-4.0-h-micro` (~2 neurons/deal) if you want more daily headroom.
+`@cf/ibm-granite/granite-4.0-h-micro` (with the `ibm-granite` namespace; ~1.3 neurons/deal) if you want more daily headroom.
 
 **Subrequest budget:** Workers Free allows 50 subrequests per invocation (D1 queries, `fetch`, Workers AI and
 Telegram calls each count). The pipeline batches D1 writes (`deals` upserts, learning reads, per-deal outcome writes)
@@ -161,7 +161,7 @@ Edit `[vars]` in `wrangler.toml` (re-deploy with `npx wrangler deploy` after cha
 
 | Var | Default | Notes |
 | --- | --- | --- |
-| `CLASSIFIER_MODEL` | `@cf/google/gemma-4-26b-a4b-it` | Any Workers AI chat model; falls back to retry without `response_format` if the model rejects JSON schema |
+| `CLASSIFIER_MODEL` | `@cf/mistralai/mistral-small-3.1-24b-instruct` | Any Workers AI chat model; falls back to retry without `response_format` if the model rejects JSON schema. `GET /admin/smoke?model=...&title=...` tests a model/title without writing to D1 |
 | `ALERT_MIN_CONFIDENCE` | `0.6` | Push only `verdict=alert` at or above this confidence |
 | `MAX_PUSHES_PER_DAY` | `15` | Rolling 24 h cap on Telegram pushes |
 | `MAX_ALERT_AGE_SECONDS` | `7200` | Deals older than this are marked `stale` and never alerted |

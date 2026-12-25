@@ -155,7 +155,7 @@ describe("runCycle", () => {
       verdict_confidence: 0.93,
       category: "electronics",
       match_score: 4,
-      model: "@cf/google/gemma-4-26b-a4b-it",
+      model: "@cf/mistralai/mistral-small-3.1-24b-instruct",
       input_tokens: 600,
     });
     const note = await db
@@ -216,8 +216,8 @@ describe("runCycle", () => {
       .prepare("SELECT node_id, verdict, verdict_confidence, model FROM classifications ORDER BY node_id")
       .all<Record<string, unknown>>();
     expect(rows.results).toEqual([
-      { node_id: 201, verdict: "alert", verdict_confidence: 0.5, model: "@cf/google/gemma-4-26b-a4b-it" },
-      { node_id: 202, verdict: "maybe", verdict_confidence: 0.8, model: "@cf/google/gemma-4-26b-a4b-it" },
+      { node_id: 201, verdict: "alert", verdict_confidence: 0.5, model: "@cf/mistralai/mistral-small-3.1-24b-instruct" },
+      { node_id: 202, verdict: "maybe", verdict_confidence: 0.8, model: "@cf/mistralai/mistral-small-3.1-24b-instruct" },
       { node_id: 203, verdict: "stale", verdict_confidence: 0, model: "age_filter" },
       { node_id: 204, verdict: "ignore", verdict_confidence: 0, model: "mute_filter" },
     ]);

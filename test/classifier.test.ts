@@ -225,7 +225,7 @@ describe("shouldPush", () => {
 describe("config defaults", () => {
   it("loads sane worker defaults", () => {
     const config = loadConfig({} as Env);
-    expect(config.classifierModel).toBe("@cf/google/gemma-4-26b-a4b-it");
+    expect(config.classifierModel).toBe("@cf/mistralai/mistral-small-3.1-24b-instruct");
     expect(config.alertMinConfidence).toBe(0.6);
     expect(config.maxPushesPerDay).toBe(15);
     expect(config.maxClassifyPerCycle).toBe(6);

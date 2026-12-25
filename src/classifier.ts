@@ -232,7 +232,7 @@ export async function classifyDeal(opts: ClassifyOptions): Promise<Classificatio
   const started = Date.now();
   const baseInputs: Record<string, unknown> = {
     messages,
-    max_tokens: 160,
+    max_tokens: 512,
     temperature: 0,
   };
   const withSchema: Record<string, unknown> = {
@@ -259,7 +259,20 @@ export async function classifyDeal(opts: ClassifyOptions): Promise<Classificatio
   const latencyMs = Date.now() - started;
 
   const extracted = extractAiOutput(output);
-  const parsed = parseClassificationPayload(extracted.content);
+  let parsed: ParsedClassification;
+  try {
+    parsed = parseClassificationPayload(extracted.content);
+  } catch (err) {
+    // Log a bounded raw preview so a model-shape surprise can be diagnosed from `wrangler tail`.
+    console.error(
+      JSON.stringify({
+        msg: "classifier parse failed",
+        model: opts.model,
+        content: JSON.stringify(extracted.content).slice(0, 500),
+      }),
+    );
+    throw err;
+  }
   return {
     verdict: parsed.verdict,
     confidence: parsed.confidence,

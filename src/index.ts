@@ -75,15 +75,21 @@ async function handleWebhook(request: Request, env: Env, config: AppConfig): Pro
   }
 }
 
-async function runSmoke(env: Env, config: AppConfig): Promise<Record<string, unknown>> {
+async function runSmoke(
+  env: Env,
+  config: AppConfig,
+  modelOverride?: string,
+  titleOverride?: string,
+): Promise<Record<string, unknown>> {
   const now = nowSeconds();
+  const model = modelOverride || config.classifierModel;
   const feedStarted = Date.now();
-  let sampleTitle = "Samsung 990 Pro 2TB NVMe SSD $149 Delivered @ Amazon AU";
+  let sampleTitle = (titleOverride || "").trim() || "Samsung 990 Pro 2TB NVMe SSD $149 Delivered @ Amazon AU";
   let feed: Record<string, unknown>;
   try {
     const live = await fetchLive(config.liveUrl, now - 180, { timeoutMs: config.feedTimeoutMs });
     const deals = live.records.filter((r) => r.dealType === "Deal" && r.action === "Post");
-    if (deals.length > 0) sampleTitle = deals[deals.length - 1].title;
+    if (!titleOverride && deals.length > 0) sampleTitle = deals[deals.length - 1].title;
     feed = {
       ok: true,
       ms: Date.now() - feedStarted,
@@ -100,14 +106,14 @@ async function runSmoke(env: Env, config: AppConfig): Promise<Record<string, unk
   try {
     const result = await classifyDeal({
       ai: makeAi(env),
-      model: config.classifierModel,
+      model,
       shopperState: buildShopperState({ profile: config.profile }),
       deal: { title: sampleTitle, merchant: extractMerchant(sampleTitle) },
       now,
     });
     ai = {
       ok: true,
-      model: config.classifierModel,
+      model,
       latency_ms: result.latencyMs,
       input_tokens: result.inputTokens,
       output_tokens: result.outputTokens,
@@ -118,7 +124,7 @@ async function runSmoke(env: Env, config: AppConfig): Promise<Record<string, unk
       sample_title: sampleTitle,
     };
   } catch (err) {
-    ai = { ok: false, model: config.classifierModel, error: errorMessage(err), sample_title: sampleTitle };
+    ai = { ok: false, model, error: errorMessage(err), sample_title: sampleTitle };
   }
 
   return { ok: feed.ok === true && ai.ok === true, feed, ai };
@@ -139,7 +145,10 @@ async function handleAdmin(request: Request, env: Env, config: AppConfig, path: 
     return json({ ok: true, stats: await repo.stats(nowSeconds()) });
   }
   if (path === "/admin/smoke" && (request.method === "GET" || request.method === "POST")) {
-    const result = await runSmoke(env, config);
+    const params = new URL(request.url).searchParams;
+    const modelOverride = params.get("model") || undefined;
+    const titleOverride = params.get("title")?.slice(0, 400) || undefined;
+    const result = await runSmoke(env, config, modelOverride, titleOverride);
     return json(result, result.ok === true ? 200 : 502);
   }
   if (path === "/admin/test-telegram" && request.method === "POST") {

@@ -4,7 +4,7 @@ import type { Env, Profile } from "./types";
 export const DEFAULT_LIVE_URL =
   "https://www.ozbargain.com.au/api/live?disable=comments%2Cvotes%2Cwiki&types=Forum%2CComp%2CAd";
 
-export const DEFAULT_CLASSIFIER_MODEL = "@cf/google/gemma-4-26b-a4b-it";
+export const DEFAULT_CLASSIFIER_MODEL = "@cf/mistralai/mistral-small-3.1-24b-instruct";
 
 export const DEFAULT_PROFILE: Profile = {
   about:
