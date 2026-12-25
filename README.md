@@ -192,7 +192,7 @@ Edit `[vars]` in `wrangler.toml` (re-deploy with `npx wrangler deploy` after cha
 | `ALERT_MIN_CONFIDENCE` | `0.6` | Push only `verdict=alert` at or above this confidence |
 | `MAX_PUSHES_PER_DAY` | `15` | Rolling 24 h cap on Telegram pushes (normal personalized mode) |
 | `COLD_START_MAX_PUSHES_PER_DAY` | `3` | Rolling 24 h starter-push cap while learning mode has no signals yet (min 1, max 25) |
-| `DUPLICATE_WINDOW_HOURS` | `24` | Suppress a near-duplicate of an alert sent/queued in this many hours (0 disables, max 168) |
+| `DUPLICATE_WINDOW_HOURS` | `6` | Suppress a near-duplicate of an alert sent/queued in this many hours (0 disables, max 168) |
 | `MAX_ALERT_AGE_SECONDS` | `7200` | Deals older than this are marked `stale` and never alerted |
 | `INITIAL_LOOKBACK_SECONDS` | `180` | First-run lookback before a `live_last_ts` cursor exists |
 | `MAX_CLASSIFY_PER_CYCLE` | `6` | Per-minute classification spend guard (min 1, max 20) |
@@ -242,7 +242,7 @@ Two layers keep repeats off Telegram:
 1. **Same post (`node_id`)** is never processed or alert twice: `deals` and `notifications` are keyed by `node_id`, feed
    upserts ignore conflicts, and sent rows are never re-sent.
 2. **Near-duplicate new posts** are suppressed before queueing: an alert-worthy deal is compared with alerts sent within
-   `DUPLICATE_WINDOW_HOURS` (default 24 h, 0 disables) plus any still-pending notifications and alerts already queued
+   `DUPLICATE_WINDOW_HOURS` (default 6 h, 0 disables) plus any still-pending notifications and alerts already queued
    earlier in the same cycle. Titles are normalised (lowercase, prices/percentages and `@ store` / `via store` suffixes
    stripped, delivery/filler words removed, size units joined, optional speed-class specs like U3/V30/A2 ignored). A
    match needs title Jaccard similarity ≥ 0.85, equal capacity/pack-size tokens (so 512GB vs 1TB and 2-pack vs 1-pack

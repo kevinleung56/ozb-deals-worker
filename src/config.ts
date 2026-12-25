@@ -65,7 +65,7 @@ export function loadConfig(env: Env): AppConfig {
     coldStartMaxPushesPerDay: clamp(Math.floor(num(env.COLD_START_MAX_PUSHES_PER_DAY, 3)), 1, 25),
     // Suppress near-duplicate alert pushes against alerts sent (or still queued)
     // within this many hours. 0 disables duplicate suppression.
-    duplicateWindowHours: clamp(Math.floor(num(env.DUPLICATE_WINDOW_HOURS, 24)), 0, 168),
+    duplicateWindowHours: clamp(Math.floor(num(env.DUPLICATE_WINDOW_HOURS, 6)), 0, 168),
     maxAlertAgeSeconds: Math.max(0, Math.floor(num(env.MAX_ALERT_AGE_SECONDS, 7200))),
     initialLookbackSeconds: Math.max(60, Math.floor(num(env.INITIAL_LOOKBACK_SECONDS, 180))),
     // Workers Free allows 50 subrequests per invocation and D1 queries count as

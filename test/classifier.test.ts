@@ -254,7 +254,7 @@ describe("config defaults", () => {
     expect(config.maxClassifyPerCycle).toBe(6);
     expect(config.maxNotifyPerCycle).toBe(8);
     expect(config.coldStartMaxPushesPerDay).toBe(3);
-    expect(config.duplicateWindowHours).toBe(24);
+    expect(config.duplicateWindowHours).toBe(6);
     expect(config.profile).toEqual({ about: "", want: [], avoid: [] });
     expect(config.dryRun).toBe(false);
   });
