@@ -65,9 +65,9 @@ export async function syncTelegramCommands(
   config: AppConfig,
   now: number,
   force = false,
+  repo: Repo = new Repo(env.DB),
 ): Promise<boolean> {
   if (!config.telegramBotToken) return false;
-  const repo = new Repo(env.DB);
   try {
     if (!force) {
       const last = await repo.getIntKV("telegram_commands_synced_at");
@@ -94,12 +94,12 @@ export async function autoSyncTelegramCommands(
   env: Env,
   config: AppConfig,
   now: number,
+  repo: Repo = new Repo(env.DB),
 ): Promise<boolean> {
   if (!config.telegramBotToken || !config.publicBaseUrl) return false;
   try {
-    const repo = new Repo(env.DB);
     if ((await repo.getKV("telegram_commands_hash")) === commandsHash()) return false;
-    return await syncTelegramCommands(env, config, now, true);
+    return await syncTelegramCommands(env, config, now, true, repo);
   } catch {
     return false;
   }
@@ -114,6 +114,7 @@ export async function checkTelegramWebhook(
   env: Env,
   config: AppConfig,
   now: number,
+  repo: Repo = new Repo(env.DB),
 ): Promise<HealthProblem[]> {
   if (
     !config.publicBaseUrl ||
@@ -123,7 +124,6 @@ export async function checkTelegramWebhook(
   ) {
     return [];
   }
-  const repo = new Repo(env.DB);
   const lastChecked = await repo.getIntKV("webhook_checked_at");
   if (lastChecked !== null && now - lastChecked < config.webhookCheckIntervalSeconds) return [];
   try {
@@ -139,7 +139,7 @@ export async function checkTelegramWebhook(
     const url = typeof info.url === "string" ? info.url : "";
     if (url !== expected) {
       await tg.setWebhook(expected, config.telegramWebhookSecret);
-      await syncTelegramCommands(env, config, now, true);
+      await syncTelegramCommands(env, config, now, true, repo);
       defaultLogger("warn", "telegram webhook re-registered", {
         was: url || "(missing)",
         expected,

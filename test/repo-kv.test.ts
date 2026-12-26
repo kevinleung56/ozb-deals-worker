@@ -40,6 +40,34 @@ describe("cycle KV batching", () => {
     expect(db.subrequests).toBe(2);
   });
 
+  it("prefetches arbitrary KV keys in one query and merges them into the cache", async () => {
+    const db = new MemoryD1();
+    const seed = new Repo(db.asD1());
+    await seed.setKV("a", "1");
+    await seed.setKV("b", "2");
+    const repo = new Repo(db.asD1());
+    db.subrequests = 0;
+
+    await repo.prefetchKV(["a", "missing"]);
+    expect(db.subrequests).toBe(1);
+    expect(await repo.getKV("a")).toBe("1");
+    expect(await repo.getKV("missing")).toBeNull();
+    expect(db.subrequests).toBe(1);
+
+    // Merges into the existing cache and only fetches keys not present yet.
+    await repo.prefetchKV(["a", "b", "missing"]);
+    expect(db.subrequests).toBe(2);
+    expect(await repo.getKV("b")).toBe("2");
+    expect(db.subrequests).toBe(2);
+
+    // Fully cached keys avoid D1 entirely; writes keep the cache in sync.
+    await repo.prefetchKV(["a", "b", "missing"]);
+    expect(db.subrequests).toBe(2);
+    await repo.setKV("missing", "now-present");
+    expect(await repo.getKV("missing")).toBe("now-present");
+    expect(db.subrequests).toBe(3);
+  });
+
   it("reports unclassified, due maybe rechecks and due notifications in the start batch", async () => {
     const db = new MemoryD1();
     const repo = new Repo(db.asD1());
