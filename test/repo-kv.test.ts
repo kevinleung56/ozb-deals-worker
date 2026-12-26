@@ -1,0 +1,67 @@
+import { describe, expect, it } from "vitest";
+import { runCycle } from "../src/pipeline";
+import { Repo } from "../src/repo";
+import type { Env } from "../src/types";
+import { makeConfig, MemoryD1 } from "./helpers";
+
+describe("cycle KV batching", () => {
+  it("acquires the lock and prefetches hot KV keys in one subrequest", async () => {
+    const db = new MemoryD1();
+    const repo = new Repo(db.asD1());
+    const now = 1_800_000_000;
+    await repo.setKV("learning_started_at", "1700000000");
+    await repo.setKV("live_last_ts", "1799999999");
+    db.subrequests = 0;
+
+    const locked = await repo.beginCycle(now, 55, [
+      "learning_started_at",
+      "live_last_ts",
+      "rss_sync_state",
+      "meta_failure_count",
+    ]);
+    expect(locked).toBe(true);
+    expect(db.subrequests).toBe(1);
+
+    // Prefetched reads (including absent keys) do not hit D1 again.
+    expect(await repo.getKV("learning_started_at")).toBe("1700000000");
+    expect(await repo.getIntKV("live_last_ts")).toBe(1799999999);
+    expect(await repo.getKV("rss_sync_state")).toBeNull();
+    expect(await repo.getIntKV("meta_failure_count")).toBeNull();
+    expect(db.subrequests).toBe(1);
+
+    // Writes keep the prefetched map in sync.
+    await repo.setKV("live_last_ts", String(now));
+    expect(await repo.getKV("live_last_ts")).toBe(String(now));
+    expect(db.subrequests).toBe(2);
+  });
+
+  it("skips the live_last_ts write when the feed timestamp is unchanged", async () => {
+    const now = 1_800_000_000;
+    const runOnce = async (storedLast: number, feedTimestamp: number) => {
+      const db = new MemoryD1();
+      const repo = new Repo(db.asD1());
+      await repo.setKV("live_last_ts", String(storedLast));
+      const env = { DB: db.asD1() } as unknown as Env;
+      const config = makeConfig({
+        learningPhaseDays: 0,
+        rssUrl: "",
+        quietHoursStart: null,
+        quietHoursEnd: null,
+      });
+      const fetchImpl = (async () =>
+        new Response(JSON.stringify({ timestamp: feedTimestamp, records: [] }), {
+          status: 200,
+          headers: { "content-type": "application/json" },
+        })) as typeof fetch;
+      db.subrequests = 0;
+      const summary = await runCycle(env, now, { config, fetchImpl });
+      return { summary, subrequests: db.subrequests };
+    };
+
+    const unchanged = await runOnce(now, now);
+    const changed = await runOnce(now - 5, now);
+    expect(unchanged.summary.feed).toBe("ok");
+    expect(changed.summary.feed).toBe("ok");
+    expect(changed.subrequests).toBe(unchanged.subrequests + 1);
+  });
+});

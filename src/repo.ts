@@ -130,10 +130,49 @@ function rowsOf<T>(result: D1Result<T> | undefined): T[] {
 }
 
 export class Repo {
+  private kvPrefetch: Map<string, string | null> | null = null;
+
   constructor(private readonly db: D1Database) {}
 
   // -------------------------------------------------------------------- kv
+  private applyKVPrefetch(keys: string[], rows: Array<{ key: string; value: string }>): void {
+    const cache = new Map<string, string | null>();
+    for (const key of keys) cache.set(key, null);
+    for (const row of rows) cache.set(row.key, row.value);
+    this.kvPrefetch = cache;
+  }
+
+  /**
+   * Acquire the cycle lock and prefetch hot KV keys in one D1 batch (one
+   * subrequest instead of separate lock + per-key reads).
+   */
+  async beginCycle(now: number, ttlSeconds: number, kvKeys: string[]): Promise<boolean> {
+    const unique = [...new Set(kvKeys)];
+    const lockStmt = this.db
+      .prepare(
+        `INSERT INTO kv (key, value) VALUES ('cycle_lock', ?)
+         ON CONFLICT(key) DO UPDATE SET value = excluded.value
+         WHERE CAST(kv.value AS INTEGER) <= ?`,
+      )
+      .bind(String(now), now - ttlSeconds);
+    if (unique.length === 0) {
+      const res = await lockStmt.run();
+      return Number(res.meta?.changes ?? 0) > 0;
+    }
+    const kvStmt = this.db
+      .prepare(`SELECT key, value FROM kv WHERE key IN (${unique.map(() => "?").join(", ")})`)
+      .bind(...unique);
+    const results = await this.db.batch([lockStmt, kvStmt]);
+    const kvRows = ((results[1] as D1Result<{ key: string; value: string }> | undefined)?.results ??
+      []) as Array<{ key: string; value: string }>;
+    this.applyKVPrefetch(unique, kvRows);
+    return Number(results[0]?.meta?.changes ?? 0) > 0;
+  }
+
   async getKV(key: string): Promise<string | null> {
+    if (this.kvPrefetch?.has(key)) {
+      return this.kvPrefetch.get(key) ?? null;
+    }
     const row = await this.db
       .prepare("SELECT value FROM kv WHERE key = ?")
       .bind(key)
@@ -142,16 +181,19 @@ export class Repo {
   }
 
   async setKV(key: string, value: string): Promise<void> {
+    const stored = String(value);
     await this.db
       .prepare(
         "INSERT INTO kv (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value",
       )
-      .bind(key, String(value))
+      .bind(key, stored)
       .run();
+    if (this.kvPrefetch) this.kvPrefetch.set(key, stored);
   }
 
   async deleteKV(key: string): Promise<void> {
     await this.db.prepare("DELETE FROM kv WHERE key = ?").bind(key).run();
+    if (this.kvPrefetch) this.kvPrefetch.set(key, null);
   }
 
   async getIntKV(key: string): Promise<number | null> {
@@ -159,23 +201,6 @@ export class Repo {
     if (raw === null) return null;
     const n = Number(raw);
     return Number.isFinite(n) ? Math.floor(n) : null;
-  }
-
-  /**
-   * Single-flight guard for overlapping cycle invocations (poller alarm,
-   * cron fallback, admin run). Atomic compare-and-set in one SQL statement so
-   * two invocations cannot both read a free lock and proceed.
-   */
-  async acquireCycleLock(now: number, ttlSeconds: number): Promise<boolean> {
-    const res = await this.db
-      .prepare(
-        `INSERT INTO kv (key, value) VALUES ('cycle_lock', ?)
-         ON CONFLICT(key) DO UPDATE SET value = excluded.value
-         WHERE CAST(kv.value AS INTEGER) <= ?`,
-      )
-      .bind(String(now), now - ttlSeconds)
-      .run();
-    return Number(res.meta?.changes ?? 0) > 0;
   }
 
   async releaseCycleLock(): Promise<void> {

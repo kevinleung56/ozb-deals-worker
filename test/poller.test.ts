@@ -58,6 +58,9 @@ function pollerEnv(db: MemoryD1, overrides: Record<string, unknown> = {}): Env {
     TELEGRAM_BOT_TOKEN: "123:test-token",
     TELEGRAM_CHAT_ID: "12345",
     POLL_INTERVAL_SECONDS: "20",
+    // Poller tests use the real clock; keep them deterministic during quiet hours.
+    QUIET_HOURS_START: "",
+    QUIET_HOURS_END: "",
     ...overrides,
   } as unknown as Env;
 }

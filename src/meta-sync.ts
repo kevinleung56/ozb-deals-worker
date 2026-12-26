@@ -58,7 +58,9 @@ export async function refreshDealMetadata(
     );
     if (res.notModified || res.metas.length === 0) return;
     const result = await repo.upsertDealMetadata(res.metas, now);
-    await repo.setKV("meta_failure_count", "0");
+    if (((await repo.getIntKV("meta_failure_count")) ?? 0) !== 0) {
+      await repo.setKV("meta_failure_count", "0");
+    }
     log("info", "deal metadata refreshed", {
       items: result.updated,
       expired: result.expired,

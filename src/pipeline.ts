@@ -47,6 +47,14 @@ export const defaultLogger: Logger = (level, message, extra = {}) => {
 export const MAX_CONSECUTIVE_CLASSIFIER_ERRORS = 2;
 export const MAX_PRIMARY_FAILURES = 2;
 
+// Hot KV keys read on every cycle; fetched together with the lock in one batch.
+export const CYCLE_KV_KEYS = [
+  "learning_started_at",
+  "live_last_ts",
+  "rss_sync_state",
+  "meta_failure_count",
+];
+
 function emptySummary(feed = "ok"): CycleSummary {
   return {
     feed,
@@ -116,7 +124,7 @@ export async function runCycle(
   const repo = new Repo(env.DB);
   const summary = emptySummary();
 
-  if (!(await repo.acquireCycleLock(now, config.cycleLockSeconds))) {
+  if (!(await repo.beginCycle(now, config.cycleLockSeconds, CYCLE_KV_KEYS))) {
     summary.feed = "locked";
     log("info", "cycle skipped: another cycle is still running");
     return summary;
@@ -181,7 +189,11 @@ async function pollLive(
       log("info", "new deal", { node_id: rec.nodeId, title: rec.title.slice(0, 140) });
     }
   }
-  await repo.setKV("live_last_ts", String(newest));
+  // The feed timestamp only moves when something new is listed; skip the D1
+  // write (and cache update) on the many cycles where it is unchanged.
+  if (storedLast === null || newest !== storedLast) {
+    await repo.setKV("live_last_ts", String(newest));
+  }
   summary.feed = "ok";
 }
 

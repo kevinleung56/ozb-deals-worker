@@ -275,9 +275,11 @@ alarm for `start + POLL_INTERVAL_SECONDS`. The cron job runs every minute only a
 make sure an alarm is armed, and runs a cycle itself only if the poller is unreachable or the binding is absent. Each
 cycle:
 
-1. Takes a 55 s D1 lock (`cycle_lock`) with one atomic conditional upsert, so overlapping cycles (poller, cron fallback,
-   manual `/admin/run`) skip with `feed: "locked"` and cannot double-send. The lock is released at the end; 55 s is the
-   crash-recovery TTL.
+1. Takes a 55 s D1 lock (`cycle_lock`) and prefetches the hot KV keys (`learning_started_at`, `live_last_ts`,
+   `rss_sync_state`, `meta_failure_count`) in one D1 batch, so overlapping cycles (poller, cron fallback, manual
+   `/admin/run`) skip with `feed: "locked"` and cannot double-send while a normal cycle spends one subrequest on lock +
+   KV reads. The lock is released at the end; 55 s is the crash-recovery TTL. `live_last_ts` is only written when the
+   feed cursor actually moves, and `meta_failure_count` is only reset when it was non-zero.
 2. Fetches `LIVE_URL?last=<live_last_ts>` (first run uses `now - INITIAL_LOOKBACK_SECONDS`) and upserts `type=Deal`,
    `action=Post` records into `deals` in one D1 batch. Existing rows are left untouched.
 3. For up to `MAX_CLASSIFY_PER_CYCLE` unclassified deals, after checking the UTC-day budget (`MAX_CLASSIFY_PER_DAY`
@@ -453,7 +455,7 @@ public repo and restore either via Time Travel or by importing the SQL into a fr
 cp .dev.vars.example .dev.vars      # fill in test values
 npm run db:migrate:local            # applies migrations to .cloudflare/state
 npm run dev                         # http://localhost:8787
-npm test                            # 175 unit/integration tests (vitest + in-memory D1 shim)
+npm test                            # 177 unit/integration tests (vitest + in-memory D1 shim)
 npm run lint                        # ESLint (flat config, typescript-eslint)
 npm run format:check                # Prettier check (npm run format to fix)
 npm run typecheck
