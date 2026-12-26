@@ -73,6 +73,16 @@ export interface LiveResponse {
 
 export type Verdict = "alert" | "maybe" | "ignore";
 export type FeedbackSignal = "like" | "nope" | "mute";
+export type DiscoveryTrigger = "upvotes" | "net_fast" | "net_slow" | "discussion";
+
+export interface DiscoveryInfo {
+  trigger: DiscoveryTrigger;
+  controversial: boolean;
+  votesUp: number;
+  votesDown: number;
+  commentCount: number;
+  ageSeconds: number;
+}
 
 export interface ClassificationResult {
   verdict: Verdict;
@@ -127,6 +137,7 @@ export interface AlertContext {
   priceCents?: number | null;
   previousBestPriceCents?: number | null;
   previousBestNodeId?: number | null;
+  discovery?: DiscoveryInfo | null;
 }
 
 export interface LearnedContext {

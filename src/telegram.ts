@@ -1,4 +1,5 @@
 /** Telegram Bot API helpers: alert formatting, inline buttons, API calls. */
+import { discoveryLine } from "./discovery";
 import type { AlertContext, FeedbackSignal } from "./types";
 import { fitLabel, htmlEscape, safeEqual, truncate } from "./util";
 
@@ -25,6 +26,7 @@ export interface AlertRenderOptions {
 export function formatAlertHtml(ctx: AlertContext, opts: AlertRenderOptions = {}): string {
   const lines = [`<b>${htmlEscape(ctx.title)}</b>`, "", htmlEscape(alertSummaryLine(ctx))];
   if (ctx.category) lines.push(htmlEscape(`Category: ${ctx.category}`));
+  if (ctx.discovery) lines.push(htmlEscape(discoveryLine(ctx.discovery)));
   if (ctx.community) {
     const c = ctx.community;
     const expiry =

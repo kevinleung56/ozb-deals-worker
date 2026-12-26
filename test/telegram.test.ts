@@ -29,4 +29,29 @@ describe("alert HTML", () => {
     expect(payload.chat_id).toBe("12345");
     expect(buildAlertPayload(ctx, "12345").text).not.toContain("Onboarding");
   });
+
+  it("renders community-hot discovery labels", () => {
+    const hot = formatAlertHtml({
+      ...ctx,
+      verdict: "ignore",
+      discovery: {
+        trigger: "upvotes",
+        controversial: true,
+        votesUp: 24,
+        votesDown: 11,
+        commentCount: 8,
+        ageSeconds: 600,
+      },
+      community: {
+        votesUp: 24,
+        votesDown: 11,
+        commentCount: 8,
+        expiresAt: null,
+        fetchedAt: 1_000_000,
+      },
+    });
+    expect(hot).toContain("🔥 Community hot · controversial — +24/-11 votes in 10 min, 8 comments");
+    expect(hot).toContain("Community: +24/-11 votes · 8 comments");
+    expect(hot).toContain("IGNORE");
+  });
 });
