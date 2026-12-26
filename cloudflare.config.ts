@@ -1,14 +1,10 @@
 import { bindings, defineConfig, exports, triggers } from "cf/config";
 
 /**
- * Secret-like files were detected but not read or migrated: .dev.vars.example. Only `secrets.required` entries are migrated.
- * @see https://developers.cloudflare.com/workers/configuration/secrets/
- */
-
-/**
- * NOTE: `migrations_dir` from wrangler.toml has no cloudflare.config.ts
- * equivalent; run D1 migrations with `cf d1 migrations apply <database-id>`
- * (defaults to ./migrations).
+ * Secrets are declared with bindings.secret() below and set out-of-band with
+ * `cf workers secrets update <NAME> --text <value> --worker ozb-deals`.
+ * `cf migrate` did not migrate `migrations_dir`; run D1 migrations with
+ * `cf d1 migrations apply <database-id>` (defaults to ./migrations).
  */
 
 export default defineConfig({
@@ -70,14 +66,14 @@ export default defineConfig({
         id: "65c27b01-7a77-4d22-b879-1d5c399f2185",
       }),
       POLLER: bindings.durableObject({
-        /**
-         * cf migrate: `POLLER` binds to `DealPoller`, which this Worker exports. Use `exports.DealPoller` from `cloudflare:workers` (or `ctx.exports.DealPoller`) instead: it's typed, and in a Preview it stays inside the Preview. Then remove `POLLER` from `worker.env`.
-         * @see https://developers.cloudflare.com/workers/runtime-apis/context/#exports
-         */
         worker: "ozb-deals",
         exportName: "DealPoller",
       }),
       AI: bindings.ai({}),
+      TELEGRAM_BOT_TOKEN: bindings.secret(),
+      TELEGRAM_CHAT_ID: bindings.secret(),
+      TELEGRAM_WEBHOOK_SECRET: bindings.secret(),
+      ADMIN_KEY: bindings.secret(),
     },
     exports: {
       DealPoller: exports.durableObject({

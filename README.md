@@ -75,19 +75,19 @@ with the `POLL_INTERVAL_SECONDS` var. Manage polling with `GET /admin/poller` (s
 ```sh
 cd ozb-deals-worker
 npm install
-npx wrangler login                                        # opens browser OAuth
-npx wrangler d1 create ozb-deals                          # note the database_id
+npx cf auth login                                         # opens browser OAuth
+npx cf d1 create --name ozb-deals                         # note the database ID
 ```
 
-Paste the returned `database_id` into `wrangler.toml` (`[[d1_databases]]`), then:
+Paste the returned database ID into `cloudflare.config.ts` (`bindings.d1({ name: "ozb-deals", id: ... })`), then:
 
 ```sh
-npx wrangler d1 migrations apply ozb-deals --remote       # creates tables
-npx wrangler secret put TELEGRAM_BOT_TOKEN                # paste bot token
-npx wrangler secret put TELEGRAM_CHAT_ID                  # paste numeric chat id
-npx wrangler secret put TELEGRAM_WEBHOOK_SECRET           # paste secret #1
-npx wrangler secret put ADMIN_KEY                         # paste secret #2
-npx wrangler deploy                                       # prints https://ozb-deals.<subdomain>.workers.dev
+npx cf d1 migrations apply <DATABASE_ID>                  # creates tables (remote by default)
+npx cf workers secrets update TELEGRAM_BOT_TOKEN --worker ozb-deals --text <bot token>
+npx cf workers secrets update TELEGRAM_CHAT_ID --worker ozb-deals --text <numeric chat id>
+npx cf workers secrets update TELEGRAM_WEBHOOK_SECRET --worker ozb-deals --text <secret #1>
+npx cf workers secrets update ADMIN_KEY --worker ozb-deals --text <secret #2>
+npx cf deploy                                             # prints https://ozb-deals.<subdomain>.workers.dev
 ```
 
 ### 3. Point Telegram at the webhook
@@ -190,20 +190,20 @@ There is no baked-in taste profile: the base `PROFILE_*` vars are blank by defau
 **learning phase** stored in D1 `kv` (`learning_started_at`): for 14 days after first run or `/clear confirm` the
 classifier prompt is permissive and both `alert` and `maybe` verdicts are pushed, giving plenty of deals to rate. It
 ends by elapsed time only; unrated deals never count as negative feedback. A seed `PROFILE_*` env profile can still be
-set in `wrangler.toml` and is included in the prompt alongside learned preferences.
+set in `cloudflare.config.ts` and is included in the prompt alongside learned preferences.
 
 Feedback is stored in D1 (`feedback`, `mutes`, `preferences`) and injected into every classification prompt:
 
 - **Liked** and **rejected** deal titles (up to 4 each, most recent first).
 - **Learned notes** from the last 30 days: stores you repeatedly rejected (≥2 rejections, 0 likes) and categories with a
   strong negative or positive pattern.
-- **Added wants/avoids** merged with the (optional) base profile from `wrangler.toml`.
+- **Added wants/avoids** merged with the (optional) base profile from `cloudflare.config.ts` env.
 - **Mute filter:** muted stores are skipped entirely (`verdict=ignore`, model `mute_filter`) — no AI call spent.
 
 Muting a store also skips classification for that store, so new deals from it never reach the AI. Stores are parsed from
 the trailing `@ Store`, a delivery `… via Store`, or a trailing capitalised `via Store Name` (an ambiguous `via USB-C`
 is not treated as a store). Temporary mutes expire automatically and stop filtering. To re-seed a base profile later
-(e.g. after tuning), set `PROFILE_ABOUT`, `PROFILE_WANT`, `PROFILE_AVOID` in `wrangler.toml` and redeploy.
+(e.g. after tuning), set `PROFILE_ABOUT`, `PROFILE_WANT`, `PROFILE_AVOID` in `cloudflare.config.ts` env and redeploy.
 
 The community-hot lane is independent of this feedback loop: see **Community-hot discovery lane** above for its
 thresholds, labels and gating.
@@ -216,7 +216,7 @@ stores in `classifications.raw`; older classifications show `(no reason recorded
 
 ## Configuration
 
-Edit `[vars]` in `wrangler.toml` (re-deploy with `npx wrangler deploy` after changes):
+Edit the `worker.env` bindings in `cloudflare.config.ts` (re-deploy with `npx cf deploy` after changes):
 
 | Var | Default | Notes |
 | --- | --- | --- |
@@ -262,7 +262,8 @@ Edit `[vars]` in `wrangler.toml` (re-deploy with `npx wrangler deploy` after cha
 | `PROFILE_ABOUT`, `PROFILE_WANT`, `PROFILE_AVOID` | unset (blank) | Optional base profile seed; `WANT`/`AVOID` are `;` or newline separated. Leave unset to learn only from Telegram signals |
 | `DRY_RUN` | unset | `true` = classify and count alerts but never send/queue pushes (set as a secret or var) |
 
-Secrets (`wrangler secret put ...`): `TELEGRAM_BOT_TOKEN`, `TELEGRAM_CHAT_ID`, `TELEGRAM_WEBHOOK_SECRET`, `ADMIN_KEY`.
+Secrets (`cf workers secrets update <NAME> --worker ozb-deals --text <value>`; declared as `bindings.secret()` in
+`cloudflare.config.ts`): `TELEGRAM_BOT_TOKEN`, `TELEGRAM_CHAT_ID`, `TELEGRAM_WEBHOOK_SECRET`, `ADMIN_KEY`.
 If `ADMIN_KEY` is unset, all `/admin/*` routes return 404.
 
 ### How a cycle works
@@ -351,11 +352,12 @@ cycle:
   D1 batch per cycle. The Telegram `/` command menu auto-syncs when `BOT_COMMANDS` changes (hash stored in KV), in
   addition to `POST /admin/telegram-commands` and webhook-repair sync.
 - **Deploy workflow:** `.github/workflows/deploy.yml` is a manual `workflow_dispatch` that runs lint/format/typecheck/
-  tests, exports a pre-deploy D1 backup as a 30-day workflow artifact, applies remote D1 migrations and deploys using
-  repository secrets `CLOUDFLARE_API_TOKEN` and `CLOUDFLARE_ACCOUNT_ID`. Add those secrets in GitHub before dispatching;
-  manual `npx wrangler deploy` still works.
+  tests, builds with `npx cf build`, checks the build with `npx cf deploy --prebuilt --dry-run`, exports a pre-deploy D1
+  backup as a 30-day workflow artifact, applies remote D1 migrations (`npx cf d1 migrations apply <database-id>`) and
+  deploys with `npx cf deploy --prebuilt` using repository secrets `CLOUDFLARE_API_TOKEN` and
+  `CLOUDFLARE_ACCOUNT_ID`. Add those secrets in GitHub before dispatching; manual `npx cf deploy` still works.
 
-Every cycle logs one JSON summary (visible with `npx wrangler tail`) such as
+Every cycle logs one JSON summary (visible with `npx cf observability tail --worker ozb-deals`, or `npm run tail`) such as
 `{"msg":"cycle complete","source":"poller","feed":"ok","new_deals":3,"classified":3,"alerts_queued":1,"duplicates_suppressed":0,...,"notifications_sent":1}`.
 
 ### Health monitoring and self-healing
@@ -426,14 +428,15 @@ re-arms the next alarm so the chain cannot die. `/admin/poller` returns the poll
 D1 Time Travel keeps automatic point-in-time history (7 days on Workers Free, 30 days on Workers Paid):
 
 ```sh
-npx wrangler d1 time-travel info ozb-deals --timestamp=2026-12-25T07:00:00Z   # inspect a point in time
-npx wrangler d1 time-travel restore ozb-deals --timestamp=2026-12-25T07:00:00Z # restore in place
+npx cf d1 time-travel get-bookmark <DATABASE_ID> --timestamp 2026-12-25T07:00:00Z # inspect a point in time
+npx cf d1 time-travel restore <DATABASE_ID> --timestamp 2026-12-25T07:00:00Z      # restore in place
 ```
 
 For an offline SQL copy, `npm run db:export:remote` writes a timestamped dump into `backups/` (gitignored) using
-`wrangler d1 export ... --remote`. That file includes schema and data for deals, classifications, notifications,
-feedback, mutes, preferences and kv. Keep backups out of the public repo and restore either via Time Travel or by
-importing the SQL into a fresh D1 and pointing `wrangler.toml` at it.
+`wrangler d1 export ... --remote` (Wrangler still works without a Wrangler config for this command). That file includes
+schema and data for deals, classifications, notifications, feedback, mutes, preferences and kv. Keep backups out of the
+public repo and restore either via Time Travel or by importing the SQL into a fresh D1 and pointing
+`cloudflare.config.ts` at it.
 
 ---
 
@@ -441,19 +444,20 @@ importing the SQL into a fresh D1 and pointing `wrangler.toml` at it.
 
 ```sh
 cp .dev.vars.example .dev.vars      # fill in test values
-npm run db:migrate:local            # applies migrations to .wrangler/state
+npm run db:migrate:local            # applies migrations to .cloudflare/state
 npm run dev                         # http://localhost:8787
-npm test                            # 145 unit/integration tests (vitest + in-memory D1 shim)
+npm test                            # 168 unit/integration tests (vitest + in-memory D1 shim)
 npm run lint                        # ESLint (flat config, typescript-eslint)
 npm run format:check                # Prettier check (npm run format to fix)
 npm run typecheck
 ```
 
-- In `wrangler dev`, the `AI` binding is remote-only and returns "Binding AI needs to be run remotely" unless you run
-  `npx wrangler dev --remote` (uses your Cloudflare account/quota) — the `/admin/run` cycle still works for feed + D1.
-- The Durable Object poller also runs locally: trigger `/__scheduled?cron=*+*+*+*+*` (needs `--test-scheduled`) to arm
-  it, then its alarm runs every `POLL_INTERVAL_SECONDS` (set `POLL_INTERVAL_SECONDS=15` in `.dev.vars` for a quick
-  local test; it is read as a secret there). Check it with `curl -H "Authorization: Bearer <key>" localhost:8787/admin/poller`.
+- In `cf dev`, the `AI` binding is remote-only and returns "Binding AI needs to be run remotely" unless you run
+  `npx cf dev -- --remote` (uses your Cloudflare account/quota) — the `/admin/run` cycle still works for feed + D1.
+- The Durable Object poller also runs locally: trigger `/__scheduled?cron=*+*+*+*+*` (start with
+  `npx cf dev -- --test-scheduled` to arm it), then its alarm runs every `POLL_INTERVAL_SECONDS` (set
+  `POLL_INTERVAL_SECONDS=15` in `.dev.vars` for a quick local test; it is read as a secret there). Check it with
+  `curl -H "Authorization: Bearer <key>" localhost:8787/admin/poller`.
 - `DRY_RUN=true` in `.dev.vars` lets you exercise the whole cycle without sending Telegram messages.
 - Tests use `node:sqlite` (`DatabaseSync`) behind a tiny D1 shim (`test/helpers.ts`), so they need Node ≥ 22.5 and no
   Cloudflare account.
@@ -464,7 +468,7 @@ npm run typecheck
 
 | Symptom | Check |
 | --- | --- |
-| No alerts at all | `npx wrangler tail`, then `/admin/run` and `/admin/stats`; confirm the live feed and `ai.ok` via `/admin/smoke` |
+| No alerts at all | `npm run tail`, then `/admin/run` and `/admin/stats`; confirm the live feed and `ai.ok` via `/admin/smoke` |
 | Alerts stopped / slow | `GET /admin/poller`: check `enabled` (must be `true`), `alarm_at` (future ms timestamp), `last_run_at` (recent), `last_error`. `POST /admin/poller?action=start` re-arms |
 | `/admin/smoke` → `HTML instead of JSON` | OzBargain/Cloudflare challenged the Worker egress; retry later; feed error keeps queue flushing working |
 | Workers AI quota | Errors mention neurons/limits; resets 00:00 UTC; switch to `granite-4.0-h-micro` or lower `MAX_CLASSIFY_PER_CYCLE` |
@@ -479,8 +483,8 @@ npm run typecheck
 Useful commands:
 
 ```sh
-npx wrangler tail                                             # live logs
-npx wrangler d1 execute ozb-deals --remote --command "SELECT status, COUNT(*) n FROM notifications GROUP BY status"
+npm run tail                                                  # live logs (cf observability tail --worker ozb-deals)
+npx cf d1 query <DATABASE_ID> --sql "SELECT status, COUNT(*) n FROM notifications GROUP BY status"
 curl -sS "https://api.telegram.org/bot<BOT_TOKEN>/getWebhookInfo" | python3 -m json.tool
 ```
 
@@ -489,6 +493,7 @@ curl -sS "https://api.telegram.org/bot<BOT_TOKEN>/getWebhookInfo" | python3 -m j
 ## Project layout
 
 ```
+cloudflare.config.ts       cf project config: Worker, cron, vars, D1/DO/AI bindings, secret refs
 migrations/               D1 schema: deals, classifications, notifications, classifier_calls, kv, feedback, mutes (+expiry), preferences + indexes
 src/index.ts               Worker fetch router (webhook, admin, health) + cron watchdog heartbeat; exports DealPoller
 src/poller.ts              DealPoller Durable Object: alarm every POLL_INTERVAL_SECONDS, status + start/stop/ensure
@@ -523,7 +528,8 @@ test/                      Vitest suites with in-memory D1, fake AI/Telegram
 - Bot commands, buttons and admin routes are owner-only. Admin routes require `Authorization: Bearer <ADMIN_KEY>`
   and are disabled (404) when the secret is not set.
 - Incoming deal titles are treated as untrusted data in the classifier prompt (isolation instruction + truncation).
-- No secrets live in `wrangler.toml`; `.dev.vars` is gitignored.
+- `cloudflare.config.ts` declares secrets with `bindings.secret()` and contains no secret values; `.dev.vars` is
+  ignored.
 
 ## Possible next steps
 
