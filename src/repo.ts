@@ -129,6 +129,17 @@ function rowsOf<T>(result: D1Result<T> | undefined): T[] {
   return result?.results ?? [];
 }
 
+export interface CycleStartState {
+  unclassified: boolean;
+  maybeDue: boolean;
+  notificationsDue: boolean;
+}
+
+export interface CycleStart {
+  locked: boolean;
+  state: CycleStartState;
+}
+
 export class Repo {
   private kvPrefetch: Map<string, string | null> | null = null;
 
@@ -143,10 +154,10 @@ export class Repo {
   }
 
   /**
-   * Acquire the cycle lock and prefetch hot KV keys in one D1 batch (one
-   * subrequest instead of separate lock + per-key reads).
+   * Acquire the cycle lock, prefetch hot KV keys and probe queue state in one
+   * D1 batch (one subrequest instead of separate reads per untouched stage).
    */
-  async beginCycle(now: number, ttlSeconds: number, kvKeys: string[]): Promise<boolean> {
+  async beginCycle(now: number, ttlSeconds: number, kvKeys: string[]): Promise<CycleStart> {
     const unique = [...new Set(kvKeys)];
     const lockStmt = this.db
       .prepare(
@@ -155,18 +166,50 @@ export class Repo {
          WHERE CAST(kv.value AS INTEGER) <= ?`,
       )
       .bind(String(now), now - ttlSeconds);
-    if (unique.length === 0) {
-      const res = await lockStmt.run();
-      return Number(res.meta?.changes ?? 0) > 0;
+    const stateStmt = this.db
+      .prepare(
+        `SELECT
+           EXISTS(SELECT 1 FROM deals WHERE classified = 0 AND expired = 0) AS unclassified,
+           EXISTS(SELECT 1 FROM maybe_rechecks
+                  WHERE status = 'pending' AND recheck_at <= ?) AS maybe_due,
+           EXISTS(SELECT 1 FROM notifications
+                  WHERE status = 'pending' AND next_attempt_ts <= ?) AS notifications_due`,
+      )
+      .bind(now, now);
+    const statements = [lockStmt, stateStmt];
+    if (unique.length > 0) {
+      statements.splice(
+        1,
+        0,
+        this.db
+          .prepare(`SELECT key, value FROM kv WHERE key IN (${unique.map(() => "?").join(", ")})`)
+          .bind(...unique),
+      );
     }
-    const kvStmt = this.db
-      .prepare(`SELECT key, value FROM kv WHERE key IN (${unique.map(() => "?").join(", ")})`)
-      .bind(...unique);
-    const results = await this.db.batch([lockStmt, kvStmt]);
-    const kvRows = ((results[1] as D1Result<{ key: string; value: string }> | undefined)?.results ??
-      []) as Array<{ key: string; value: string }>;
-    this.applyKVPrefetch(unique, kvRows);
-    return Number(results[0]?.meta?.changes ?? 0) > 0;
+    const results = await this.db.batch(statements);
+    const stateIndex = unique.length > 0 ? 2 : 1;
+    if (unique.length > 0) {
+      const kvRows = ((results[1] as D1Result<{ key: string; value: string }> | undefined)
+        ?.results ?? []) as Array<{ key: string; value: string }>;
+      this.applyKVPrefetch(unique, kvRows);
+    }
+    const stateRow = (
+      results[stateIndex] as
+        | D1Result<{
+            unclassified: number;
+            maybe_due: number;
+            notifications_due: number;
+          }>
+        | undefined
+    )?.results?.[0];
+    return {
+      locked: Number(results[0]?.meta?.changes ?? 0) > 0,
+      state: {
+        unclassified: Number(stateRow?.unclassified ?? 0) === 1,
+        maybeDue: Number(stateRow?.maybe_due ?? 0) === 1,
+        notificationsDue: Number(stateRow?.notifications_due ?? 0) === 1,
+      },
+    };
   }
 
   async getKV(key: string): Promise<string | null> {

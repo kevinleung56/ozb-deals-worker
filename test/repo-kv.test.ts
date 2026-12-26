@@ -13,13 +13,18 @@ describe("cycle KV batching", () => {
     await repo.setKV("live_last_ts", "1799999999");
     db.subrequests = 0;
 
-    const locked = await repo.beginCycle(now, 55, [
+    const start = await repo.beginCycle(now, 55, [
       "learning_started_at",
       "live_last_ts",
       "rss_sync_state",
       "meta_failure_count",
     ]);
-    expect(locked).toBe(true);
+    expect(start.locked).toBe(true);
+    expect(start.state).toEqual({
+      unclassified: false,
+      maybeDue: false,
+      notificationsDue: false,
+    });
     expect(db.subrequests).toBe(1);
 
     // Prefetched reads (including absent keys) do not hit D1 again.
@@ -32,6 +37,71 @@ describe("cycle KV batching", () => {
     // Writes keep the prefetched map in sync.
     await repo.setKV("live_last_ts", String(now));
     expect(await repo.getKV("live_last_ts")).toBe(String(now));
+    expect(db.subrequests).toBe(2);
+  });
+
+  it("reports unclassified, due maybe rechecks and due notifications in the start batch", async () => {
+    const db = new MemoryD1();
+    const repo = new Repo(db.asD1());
+    const now = 1_800_000_000;
+    await db
+      .prepare(
+        `INSERT INTO deals (node_id, title, permalink, first_seen_at, classified)
+         VALUES (7101, 'Pending deal', '/node/7101', ?, 0)`,
+      )
+      .bind(now - 60)
+      .run();
+    await db
+      .prepare(
+        "INSERT INTO maybe_rechecks (node_id, created_at, recheck_at, status) VALUES (?, ?, ?, 'pending')",
+      )
+      .bind(7102, now - 3600, now)
+      .run();
+    await db
+      .prepare(
+        `INSERT INTO notifications (node_id, status, created_at, next_attempt_ts)
+         VALUES (7103, 'pending', ?, ?)`,
+      )
+      .bind(now - 60, now)
+      .run();
+    db.subrequests = 0;
+    const start = await repo.beginCycle(now, 55, []);
+    expect(start).toEqual({
+      locked: true,
+      state: { unclassified: true, maybeDue: true, notificationsDue: true },
+    });
+    expect(db.subrequests).toBe(1);
+  });
+
+  it("skips idle classification, maybe, discovery and notification queries", async () => {
+    const db = new MemoryD1();
+    const repo = new Repo(db.asD1());
+    const now = 1_800_000_000;
+    await repo.setKV("live_last_ts", String(now));
+    await repo.setKV("discovery_swept_at", String(now - 60));
+    const env = { DB: db.asD1() } as unknown as Env;
+    const config = makeConfig({
+      learningPhaseDays: 0,
+      rssUrl: "",
+      quietHoursStart: null,
+      quietHoursEnd: null,
+    });
+    const fetchImpl = (async () =>
+      new Response(JSON.stringify({ timestamp: now, records: [] }), {
+        status: 200,
+        headers: { "content-type": "application/json" },
+      })) as typeof fetch;
+    db.subrequests = 0;
+    const summary = await runCycle(env, now, { config, fetchImpl });
+    expect(summary).toMatchObject({
+      feed: "ok",
+      new_deals: 0,
+      classified: 0,
+      alerts_queued: 0,
+      notifications_sent: 0,
+      discovery_queued: 0,
+    });
+    // Only the start batch and lock release touch D1 on an idle cycle.
     expect(db.subrequests).toBe(2);
   });
 

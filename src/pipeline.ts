@@ -129,7 +129,8 @@ export async function runCycle(
   const repo = new Repo(env.DB);
   const summary = emptySummary();
 
-  if (!(await repo.beginCycle(now, config.cycleLockSeconds, CYCLE_KV_KEYS))) {
+  const { locked, state } = await repo.beginCycle(now, config.cycleLockSeconds, CYCLE_KV_KEYS);
+  if (!locked) {
     summary.feed = "locked";
     log("info", "cycle skipped: another cycle is still running");
     return summary;
@@ -146,8 +147,12 @@ export async function runCycle(
       summary,
       log,
     );
-    await classifyPending(env, repo, config, deps, now, summary, log, learning);
-    await processMaybeRechecks(repo, config, now, summary, log);
+    if (state.unclassified || summary.new_deals > 0) {
+      await classifyPending(env, repo, config, deps, now, summary, log, learning);
+    }
+    if (state.maybeDue) {
+      await processMaybeRechecks(repo, config, now, summary, log);
+    }
     if (config.hotWindowSeconds > 0) {
       const lastSweep = (await repo.getIntKV("discovery_swept_at")) ?? 0;
       const shouldScanDiscovery =
@@ -161,7 +166,14 @@ export async function runCycle(
         await repo.setKV("discovery_swept_at", String(now));
       }
     }
-    await flushNotifications(repo, config, deps, now, summary, log, learning);
+    if (
+      state.notificationsDue ||
+      summary.alerts_queued > 0 ||
+      summary.discovery_queued > 0 ||
+      summary.maybe_promoted > 0
+    ) {
+      await flushNotifications(repo, config, deps, now, summary, log, learning);
+    }
     return summary;
   } finally {
     try {
@@ -595,6 +607,14 @@ async function flushNotifications(
   log: Logger,
   learning: LearningPhase,
 ): Promise<void> {
+  // Quiet hours: nothing can be sent, so skip the due-notification query.
+  // (Dry runs keep their existing preview behaviour below.)
+  if (
+    !config.dryRun &&
+    isQuietTime(now, config.timeZone, config.quietHoursStart, config.quietHoursEnd)
+  ) {
+    return;
+  }
   const pending = await repo.dueNotificationsWithContext(now, config.maxNotifyPerCycle);
   if (pending.length === 0) return;
 
@@ -611,10 +631,6 @@ async function flushNotifications(
   }
   if (config.dryRun) {
     log("info", "dry run: would send queued notifications", { pending: pending.length });
-    return;
-  }
-  if (isQuietTime(now, config.timeZone, config.quietHoursStart, config.quietHoursEnd)) {
-    log("info", "quiet hours: notifications deferred", { pending: pending.length });
     return;
   }
 
