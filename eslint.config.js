@@ -4,7 +4,14 @@ import tseslint from "typescript-eslint";
 
 export default tseslint.config(
   {
-    ignores: ["node_modules/**", ".wrangler/**", "backups/**", "dist/**", "docs/**"],
+    ignores: [
+      "node_modules/**",
+      ".wrangler/**",
+      ".cloudflare/**",
+      "backups/**",
+      "dist/**",
+      "docs/**",
+    ],
   },
   js.configs.recommended,
   ...tseslint.configs.recommended,

@@ -5,3 +5,9 @@ dist/
 *.log
 backups/
 .DS_Store
+
+.dev.vars*
+!.dev.vars.example
+.env*
+!.env.example
+.cloudflare/
