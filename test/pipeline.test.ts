@@ -1618,6 +1618,73 @@ describe("community-hot discovery lane", () => {
     expect(calls.filter((u) => u.includes("/deals/feed")).length).toBe(feedCalls);
   });
 
+  it("pushes a priced hot ignore deal classified in the same cycle without a self price baseline", async () => {
+    const { repo, env } = setup();
+    const now = 1_800_000_000;
+    const postedTs = now - 600;
+    await repo.upsertLiveDeal(
+      liveRecord(8601, "Retro arcade cabinet $499 @ JB Hi-Fi", postedTs),
+      postedTs,
+    );
+    await repo.upsertDealMetadata(
+      [
+        {
+          nodeId: 8601,
+          votesUp: 25,
+          votesDown: 1,
+          commentCount: 3,
+          clickCount: 10,
+          expiresAt: null,
+          expiredFlag: false,
+          titleNote: "",
+        },
+      ],
+      now - 30,
+    );
+    const { impl } = feedFetch({ timestamp: now - 10, records: [] });
+    const { ai } = keywordAi();
+    const telegram = new FakeTelegram();
+    const config = makeConfig({ learningPhaseDays: 0, rssUrl: "", priceHistoryDays: 90 });
+    const summary = await runCycle(env, now, depsWith(impl, ai, telegram, config));
+    expect(summary).toMatchObject({
+      classified: 1,
+      alerts_queued: 0,
+      discovery_queued: 1,
+      notifications_sent: 1,
+    });
+    expect(telegram.sentAlerts).toHaveLength(1);
+    expect(telegram.sentAlerts[0].ctx).toMatchObject({
+      nodeId: 8601,
+      verdict: "maybe",
+      discovery: { trigger: "upvotes" },
+    });
+    expect(telegram.sentAlerts[0].ctx.previousBestPriceCents ?? null).toBeNull();
+  });
+
+  it("finds an older hot deal even when newer non-hot deals are un-notified", async () => {
+    const { repo, env } = setup();
+    const now = 1_800_000_000;
+    await seedHotCandidate(repo, 8701, "Retro arcade cabinet $499 @ JB Hi-Fi", now, {
+      postedOffset: 1200,
+      votesUp: 25,
+      votesDown: 1,
+    });
+    for (let i = 0; i < 12; i++) {
+      await seedHotCandidate(repo, 8710 + i, `Random item ${i} $${10 + i} @ Some Store`, now, {
+        postedOffset: 60 + i,
+        votesUp: 2,
+        votesDown: 0,
+        verdict: "ignore",
+      });
+    }
+    const { impl } = feedFetch({ timestamp: now - 10, records: [] });
+    const telegram = new FakeTelegram();
+    const config = makeConfig({ learningPhaseDays: 0, rssUrl: "" });
+    const summary = await runCycle(env, now, depsWith(impl, alwaysAlertAi, telegram, config));
+    expect(summary).toMatchObject({ discovery_queued: 1, notifications_sent: 1 });
+    expect(telegram.sentAlerts[0].ctx.nodeId).toBe(8701);
+  });
+
   it("counts discovery pushes against the daily cap and defers them during quiet hours", async () => {
     const { repo, env } = setup();
     const now = 1_800_000_000;

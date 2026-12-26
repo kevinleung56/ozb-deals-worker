@@ -87,11 +87,18 @@ export async function processDiscoveryLane(
   log: Logger,
 ): Promise<void> {
   if (config.hotWindowSeconds <= 0) return;
+  const minNetVotes = Math.min(
+    config.hotFastNetVotes,
+    config.hotSlowNetVotes,
+    config.hotCommentNetVotes,
+  );
   const candidates = await repo.hotDiscoveryCandidates(
     now,
     config.hotWindowSeconds,
     config.metaMaxAgeSeconds,
-    10,
+    config.hotMinUpvotes,
+    minNetVotes,
+    50,
   );
   if (candidates.length === 0) return;
 
@@ -169,7 +176,11 @@ export async function processDiscoveryLane(
         ];
         prices = await repo.loadProductPrices(keys);
       }
-      previous = prices.get(key);
+      const recorded = prices.get(key);
+      // classifyPending records each deal's own observation before this lane
+      // runs. When this deal is now the recorded best (first sighting or a new
+      // low), its own row is the baseline — compare against no baseline instead.
+      previous = recorded && recorded.bestSeenNodeId !== candidate.nodeId ? recorded : undefined;
       if (previous && !priceGateAllows(price, previous.bestSeenPriceCents)) {
         await repo.suppressDiscoveryNotification(
           candidate.nodeId,

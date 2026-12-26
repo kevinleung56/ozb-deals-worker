@@ -366,7 +366,9 @@ export class Repo {
     now: number,
     windowSeconds: number,
     maxMetaAgeSeconds: number,
-    limit = 10,
+    minUpvotes: number,
+    minNetVotes: number,
+    limit = 50,
   ): Promise<HotDiscoveryCandidate[]> {
     const res = await this.db
       .prepare(
@@ -387,10 +389,14 @@ export class Repo {
            AND COALESCE(d.posted_ts, d.first_seen_at) >= ?
            AND m.fetched_at >= ?
            AND (m.expires_at IS NULL OR m.expires_at > ?)
+           AND (
+             COALESCE(m.votes_up, 0) >= ?
+             OR (COALESCE(m.votes_up, 0) - COALESCE(m.votes_down, 0)) >= ?
+           )
          ORDER BY d.posted_ts DESC, d.node_id DESC
          LIMIT ?`,
       )
-      .bind(now - windowSeconds, now - maxMetaAgeSeconds, now, limit)
+      .bind(now - windowSeconds, now - maxMetaAgeSeconds, now, minUpvotes, minNetVotes, limit)
       .all<{
         node_id: number;
         title: string | null;
