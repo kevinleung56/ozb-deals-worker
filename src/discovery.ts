@@ -27,10 +27,7 @@ export interface HotDealInput {
   now: number;
 }
 
-export function evaluateHotDeal(
-  input: HotDealInput,
-  t: DiscoveryThresholds,
-): DiscoveryInfo | null {
+export function evaluateHotDeal(input: HotDealInput, t: DiscoveryThresholds): DiscoveryInfo | null {
   const ageSeconds = Math.max(0, input.now - input.postedTs);
   if (ageSeconds > t.windowSeconds) return null;
 
@@ -166,7 +163,9 @@ export async function processDiscoveryLane(
     if (config.priceHistoryDays > 0 && key && price !== null) {
       if (prices === null) {
         const keys = [
-          ...new Set(hot.map((item) => productKey(item.candidate.title)).filter(Boolean) as string[]),
+          ...new Set(
+            hot.map((item) => productKey(item.candidate.title)).filter(Boolean) as string[],
+          ),
         ];
         prices = await repo.loadProductPrices(keys);
       }

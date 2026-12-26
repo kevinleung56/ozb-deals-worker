@@ -2,15 +2,18 @@
 
 Zero-cost OzBargain deal recommender that runs entirely on **Cloudflare Workers + Workers AI + D1 + Telegram**.
 A Durable Object alarm polls the OzBargain live feed about every 20 seconds, classifies each new deal against your
-profile with a Workers AI LLM, and pushes only the good matches to Telegram with 👍 / 👎 / 🔕 buttons that feed back
-into future classifications. A 1-minute cron trigger stays as a watchdog that re-arms the alarm and falls back to a
-direct cycle if the poller is ever down.
+profile with a Workers AI LLM, and pushes matches to Telegram with 👍 / 👎 / 🔕 buttons that feed back into future
+classifications. During the first 14 days after setup or `/clear confirm` (the learning phase) it pushes `alert` and
+`maybe` deals at the full daily cap so there is plenty to rate, and a permanent community-hot discovery lane pushes
+fast-upvoted OzBargain deals regardless of taste. A 1-minute cron trigger stays as a watchdog that re-arms the alarm
+and falls back to a direct cycle if the poller is ever down.
 
 ```
 Durable Object alarm (~20 s) ──► runCycle ──► D1 (seen deals, classifier cache, feedback, mutes, prefs)
                                       ├──► OzBargain /api/live?last=<ts>
                                       ├──► Workers AI (JSON-mode verdict per new deal)
-                                      └──► Telegram sendMessage (alerts + inline buttons)
+                                      ├──► RSS /deals/feed (votes/comments/expiry; hotter refresh in hot window)
+                                      └──► Telegram sendMessage (alerts, community-hot discovery, inline buttons)
 cron (1 min, watchdog) ──► ensures poller alarm is armed; runs a cycle itself only if poller is unreachable
 Telegram webhook ──► Worker ──► D1 (feedback/mutes/prefs) + editMessageText
 ```
@@ -140,11 +143,27 @@ Tapping a button records the feedback, toasts a confirmation, removes the keyboa
 `👍 Recorded: more deals like this`. Only the owner chat (both `from.id` and `chat.id` equal `TELEGRAM_CHAT_ID`) can use
 buttons or commands; other updates are acknowledged with 200 and ignored.
 
-**Learning mode:** the taste profile starts completely blank. Until the first signal exists (any 👍/👎/🔕 tap, or a
-`/want`, `/avoid`, `/mute` command), the classifier is told there is no profile yet and judges broad,
-standout bargains instead; starter alerts are capped at `COLD_START_MAX_PUSHES_PER_DAY` (default 3) per rolling 24 h
-and include the line `Learning mode — tap 👍 or 👎 to teach me.` The first signal switches it to normal personalized
-mode using feedback and preferences.
+**Learning phase (14 days):** the taste profile starts blank. On the first cycle after deploy the Worker records
+`learning_started_at` in D1 `kv`; it also resets that clock on `/clear confirm`. For `LEARNING_PHASE_DAYS` (default 14,
+`0` disables) the classifier runs in onboarding mode: it leans permissive, and every `alert` at or above
+`ALERT_MIN_CONFIDENCE` plus **every `maybe` verdict** is queued for Telegram at the normal `MAX_PUSHES_PER_DAY` cap.
+Alerts carry the hint `Onboarding — tap 👍 or 👎 to teach me.` The phase ends only by elapsed time, never by ratings
+or a first tap, and unrated deals are never treated as negative feedback. Feedback accumulated during the phase still
+shapes the prompt.
+
+**Community-hot discovery lane (always on):** deals can also be pushed because the OzBargain community is excited
+about them, even when the classifier says `ignore` for your taste. Evaluated from fresh RSS metadata during the first
+`HOT_WINDOW_MINUTES` (default 60) after posting:
+
+- `HOT_MIN_UPVOTES` (default 20) raw upvotes inside the window always pushes, even with heavy downvotes; if downvotes
+  are ≥ `HOT_CONTROVERSIAL_RATIO` (default 0.40) of upvotes it is labelled `🔥 Community hot · controversial`.
+- Otherwise net votes (up − down) ≥ `HOT_FAST_NET_VOTES` (10) within `HOT_FAST_MINUTES` (30), or ≥ `HOT_SLOW_NET_VOTES`
+  (15) within `HOT_WINDOW_MINUTES` (60), or net ≥ `HOT_COMMENT_NET_VOTES` (6) with `HOT_MIN_COMMENTS` (10) comments
+  within `HOT_FAST_MINUTES` — comments only support a positive vote count, never trigger alone.
+- Labelled alerts show `🔥 Community hot — +24/-3 votes in 10 min, 8 comments` (or the controversial variant) plus the
+  normal community line and buttons. The lane skips muted stores and expired deals, passes through the duplicate and
+  new-low price gates (recording a `suppressed` notification with a `hot discovery: …` reason), obeys quiet hours, and
+  counts against `MAX_PUSHES_PER_DAY`.
 
 ### Commands
 
@@ -156,22 +175,22 @@ mode using feedback and preferences.
 | `/unwant <text>` / `/unavoid <text>` | Remove an added entry (case-insensitive exact text) |
 | `/prefs` | Show added wants/avoids and muted stores |
 | `/feedback` | Show your latest 10 👍/👎/🔕 feedback records |
-| `/clear confirm` | Delete all feedback, wants/avoids and mutes and return to learning mode (`/clear` alone only shows a warning) |
+| `/clear confirm` | Delete all feedback, wants/avoids and mutes and restart the 14-day learning phase (`/clear` alone only shows a warning) |
 | `/mute <store> [duration]` | Never classify or alert deals from this store; optional duration like `7d`/`12h`/`30m`/`2w` makes it temporary (default permanent) |
 | `/unmute <store>` | Remove from mute list (case-insensitive) |
 | `/mutes` | List active muted stores (temporary ones show their expiry) |
 | `/undo` | Undo your most recent feedback (also unmutes if it was a 🔕 tap) |
 | `/why <nodeId>` | Show verdict, confidence, match/category, model, reason, price history and alert status/suppression reason (node id or OzBargain URL) |
 | `/forgetprice <nodeId>` | Clear the product price-history baseline for that deal's product |
-| `/stats` | Pipeline/deal/feedback counters, including `Learning mode: on/off` |
+| `/stats` | Pipeline/deal/feedback counters, `Discovery pushes`, and `Learning phase: day N of 14 (ends …)` or `off` |
 
 ### Habit learning
 
-There is no baked-in taste profile: the base `PROFILE_*` vars are blank by default (the placeholder profile is gone),
-and `learning.ts` switches to **learning mode** whenever the base profile, added preferences, feedback and mutes are all
-empty. The neutral prompt keeps only anti-spam rules (non-deals, gift-card/finance/insurance/credit-card promotions,
-competitions, ads) instead of guessing categories like groceries. A single signal — 👍/👎/🔕, `/want`, `/avoid` or
-`/mute` — ends learning mode for good.
+There is no baked-in taste profile: the base `PROFILE_*` vars are blank by default. `learning.ts` uses a time-boxed
+**learning phase** stored in D1 `kv` (`learning_started_at`): for 14 days after first run or `/clear confirm` the
+classifier prompt is permissive and both `alert` and `maybe` verdicts are pushed, giving plenty of deals to rate. It
+ends by elapsed time only; unrated deals never count as negative feedback. A seed `PROFILE_*` env profile can still be
+set in `wrangler.toml` and is included in the prompt alongside learned preferences.
 
 Feedback is stored in D1 (`feedback`, `mutes`, `preferences`) and injected into every classification prompt:
 
@@ -183,9 +202,11 @@ Feedback is stored in D1 (`feedback`, `mutes`, `preferences`) and injected into 
 
 Muting a store also skips classification for that store, so new deals from it never reach the AI. Stores are parsed from
 the trailing `@ Store`, a delivery `… via Store`, or a trailing capitalised `via Store Name` (an ambiguous `via USB-C`
-is not treated as a store). Temporary mutes expire automatically and stop filtering, but still count as your first taste
-signal so learning mode does not come back on its own. To re-seed a base profile later (e.g. after tuning), set
-`PROFILE_ABOUT`, `PROFILE_WANT`, `PROFILE_AVOID` in `wrangler.toml` and redeploy.
+is not treated as a store). Temporary mutes expire automatically and stop filtering. To re-seed a base profile later
+(e.g. after tuning), set `PROFILE_ABOUT`, `PROFILE_WANT`, `PROFILE_AVOID` in `wrangler.toml` and redeploy.
+
+The community-hot lane is independent of this feedback loop: see **Community-hot discovery lane** above for its
+thresholds, labels and gating.
 
 The Telegram `/` command menu is registered with `setMyCommands` (via `POST /admin/telegram-commands`, and automatically
 whenever the webhook is repaired or re-registered). `/why` reads the short `reason` field the classifier now returns and
@@ -201,8 +222,16 @@ Edit `[vars]` in `wrangler.toml` (re-deploy with `npx wrangler deploy` after cha
 | --- | --- | --- |
 | `CLASSIFIER_MODEL` | `@cf/mistralai/mistral-small-3.1-24b-instruct` | Any Workers AI chat model; falls back to retry without `response_format` if the model rejects JSON schema. `GET /admin/smoke?model=...&title=...` tests a model/title without writing to D1 |
 | `ALERT_MIN_CONFIDENCE` | `0.6` | Push only `verdict=alert` at or above this confidence |
-| `MAX_PUSHES_PER_DAY` | `15` | Rolling 24 h cap on Telegram pushes (normal personalized mode) |
-| `COLD_START_MAX_PUSHES_PER_DAY` | `3` | Rolling 24 h starter-push cap while learning mode has no signals yet (min 1, max 25) |
+| `MAX_PUSHES_PER_DAY` | `15` | Rolling 24 h cap on Telegram pushes (all modes, including discovery pushes) |
+| `LEARNING_PHASE_DAYS` | `14` | Days after first run or `/clear confirm` with a permissive prompt and both `alert` and `maybe` pushed; `0` disables (0–365) |
+| `HOT_WINDOW_MINUTES` | `60` | Window after posting for community-hot evaluation and always-push raw upvotes (5–240) |
+| `HOT_FAST_MINUTES` | `30` | Fast window for net-vote and comment-supported triggers (1–240, capped to the hot window) |
+| `HOT_MIN_UPVOTES` | `20` | Raw upvotes inside `HOT_WINDOW_MINUTES` that always push, regardless of downvotes |
+| `HOT_FAST_NET_VOTES` | `10` | Net votes needed inside `HOT_FAST_MINUTES` |
+| `HOT_SLOW_NET_VOTES` | `15` | Net votes needed inside `HOT_WINDOW_MINUTES` |
+| `HOT_COMMENT_NET_VOTES` | `6` | Net votes needed for the comment-supported trigger |
+| `HOT_MIN_COMMENTS` | `10` | Comments needed (with `HOT_COMMENT_NET_VOTES`) inside `HOT_FAST_MINUTES` |
+| `HOT_CONTROVERSIAL_RATIO` | `0.4` | Downvote/upvote ratio at or above which a hot alert is labelled controversial (0–1) |
 | `DUPLICATE_WINDOW_HOURS` | `6` | Suppress a near-duplicate of an alert sent/queued in this many hours (0 disables, max 168) |
 | `PRICE_HISTORY_DAYS` | `90` | Days a product's lowest-seen price gates repeat alerts (0 disables price history/gate) |
 | `MAYBE_RECHECK_SECONDS` | `1800` | Delay before a `maybe` verdict gets one community second-pass (0 disables; promotes when votes-up ≥5 and net score ≥5 with fresh metadata) |
@@ -253,25 +282,36 @@ cycle:
    (`age_filter`), expired/deal-meta-excluded deals and muted stores (`mute_filter`); otherwise calls the LLM (chunks of
    `CLASSIFY_CONCURRENCY`, applied in row order; `FALLBACK_CLASSIFIER_MODEL` handles primary failures; after 2 primary
    failures remaining chunks skip the primary) and saves the verdict, call log and (for alerts at ≥ threshold) the queue
-   entry in one D1 batch. When no base profile, preferences, feedback or mutes exist yet, the prompt runs in learning
-   mode (neutral broad-appeal prompt); the first signal switches to the personalized prompt. If a deal fails
-   classification it stays unclassified but moves behind fresh deals for the next cycle (`classifier_calls` failure
-   count orders the queue), so one bad title cannot block other deals. After 2 consecutive classifier errors the cycle
-   stops classifying early (likely outage/quota), and retries next cycle. Alert-worthy deals are checked against
-   near-duplicate suppression and the product new-low price gate (see below) before being queued.
-4. Flushes due `notifications` using one joined query for context: enforces the rolling-24 h push cap (over-cap alerts
+   entry in one D1 batch. During the 14-day learning phase (`LEARNING_PHASE_DAYS`), the prompt runs in permissive
+   onboarding mode and queues both `alert` (at/above threshold) and every `maybe` verdict; it ends only by elapsed time.
+   If a deal fails classification it stays unclassified but moves behind fresh deals for the next cycle
+   (`classifier_calls` failure count orders the queue), so one bad title cannot block other deals. After 2 consecutive
+   classifier errors the cycle stops classifying early (likely outage/quota), and retries next cycle. Alert-worthy
+   deals are checked against near-duplicate suppression and the product new-low price gate (see below) before being
+   queued.
+4. Runs the community-hot discovery lane (`src/discovery.ts`) for classified, un-notified deals posted inside
+   `HOT_WINDOW_MINUTES` with fresh metadata. Any deal meeting a hot condition is queued (or marked `suppressed` with a
+   `hot discovery: …` reason if the duplicate or new-low price gate blocks it); the lane never bypasses muted stores,
+   quiet hours or the daily cap.
+5. Flushes due `notifications` using one joined query for context: enforces the rolling-24 h push cap (over-cap alerts
    are marked `suppressed`), re-checks deal expiry, sends via Telegram, retries failures with backoff, and marks
-   permanently failed after `MAX_PUSH_ATTEMPTS`. While learning mode is on, the effective cap is
-   `min(MAX_PUSHES_PER_DAY, COLD_START_MAX_PUSHES_PER_DAY)` and the alert carries the learning-mode hint. During local
-   quiet hours nothing is sent; pending notifications wait and go out when the window ends.
-5. Releases the lock.
+   permanently failed after `MAX_PUSH_ATTEMPTS`. During the learning phase alerts carry the onboarding hint. During
+   local quiet hours nothing is sent; pending notifications wait and go out when the window ends.
+6. Releases the lock.
 
 ### RSS metadata, price history and retention
 
-- **RSS metadata:** when a cycle has new deals, or unclassified/pending deals lack fresh metadata, the Worker
-  fetches `RSS_URL` (`/deals/feed`, conditional ETag/Last-Modified) and upserts the latest snapshot into `deal_meta`
-  (votes up/down, comments, clicks, expiry, expired/out-of-stock flag, `title_note`, `fetched_at`). Only changed feeds
+- **RSS metadata:** when a cycle has new deals, unclassified/pending deals lack fresh metadata, or a classified
+  un-notified deal is still inside the community-hot window, the Worker fetches `RSS_URL` (`/deals/feed`, conditional
+  ETag/Last-Modified) and upserts the latest snapshot into `deal_meta` (votes up/down, comments, clicks, expiry,
+  expired/out-of-stock flag, `title_note`, `fetched_at`). The hot-window refresh is throttled by
+  `META_REFRESH_MIN_SECONDS` (60 s) and stops once the deal gets a notification or leaves the window. Only changed feeds
   are parsed; failures are logged and never block alerts. Missing expiry is stored as `NULL` (unknown).
+- **Community-hot discovery lane:** `src/discovery.ts` evaluates hot candidates after classification and records
+  queued/suppressed notifications with the same duplicate, new-low price gate, quiet-hours and daily-cap rules as
+  normal alerts. Queued alerts include a `discovery` block in `notifications.alert_context`, rendered as a
+  `🔥 Community hot …` line; suppressed ones store a `hot discovery: …` reason for `/why`. `discovery_queued` counts
+  queued pushes in the cycle summary and `discovery_total` (notifications with discovery context) appears in `/stats`.
 - **Expiry gates:** `deals.expired` is set when RSS says expired (`<ozb:title-msg type="expired">`, e.g. out of stock)
   or `expires_at <= now`. Expired deals are skipped before classification; due notifications also re-check expiry from
   `deal_meta` before sending (important after quiet hours).
@@ -296,7 +336,8 @@ cycle:
   `votesUp > votesDown`), it also passes the same new-low price gate and duplicate check, then the classification is
   promoted to `alert`, a notification is queued and `maybe_promoted` increments. Missing metadata at recheck retries once
   (10 min) before giving up; terminal `maybe_rechecks` rows are pruned by retention. Clear `alert` matches still go out
-  immediately.
+  immediately. A `maybe` pushed during the learning phase has no pending recheck; if the discovery lane queues a
+  notification for a pending `maybe`, that recheck row is marked `discovery` instead of promoting again.
 - **Alert visibility:** alert messages include fresh community votes/comments/expiry and a `New low: $X vs $Y (#node)`
   line when applicable; each alert has a `❓ Why?` button (shows verdict/confidence/reason toast) and `/why <nodeId>`
   shows price history plus alert status/suppression reason.
@@ -332,8 +373,8 @@ Every cron heartbeat (once a minute) checks:
 
 Problems are sent to the owner chat as `⚠️ ozb-deals: …` messages, at most once per problem kind per
 `HEALTH_ALERT_COOLDOWN_SECONDS` (default 1 h), tracked in D1 `kv` (`health_alert:<kind>`). Health alert failures never
-break the heartbeat. `/clear confirm` wipes learned signals; `/feedback` shows your most recent signals; `/stats` shows
-whether learning mode is on or off.
+break the heartbeat. `/clear confirm` wipes learned signals and restarts the learning-phase clock; `/feedback` shows
+your most recent signals; `/stats` shows the learning-phase day/status and discovery push count.
 
 ### Quiet hours, daily digest and weekly summary
 
@@ -453,7 +494,8 @@ src/poller.ts              DealPoller Durable Object: alarm every POLL_INTERVAL_
 src/pipeline.ts            runCycle: lock → poll → classify → flush notifications
 src/ozbargain.ts           Live feed fetch + parsing
 src/classifier.ts          Prompt, JSON schema, Workers AI call, parsing, shouldPush
-src/learning.ts            Learned notes, learning-mode detection + prompt shopper state
+src/learning.ts            Learned notes, learning-phase state + prompt shopper state
+src/discovery.ts           Community-hot evaluation, labelling and discovery-lane queueing
 src/dedupe.ts              Near-duplicate alert detection (title fingerprint + store check)
 src/rss.ts                 /deals/feed parser + conditional fetcher (votes/comments/expiry)
 src/pricing.ts             Product key + price-in-cents helpers (new-low gate)

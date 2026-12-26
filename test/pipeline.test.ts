@@ -342,11 +342,7 @@ describe("runCycle", () => {
       timestamp: now + 50,
       records: [rawDeal(9105, "Garden hose 30m $20 @ Bunnings", now + 40)],
     });
-    const sMaybe = await runCycle(
-      env,
-      now + 60,
-      depsWith(feedMaybe.impl, ai, telegram, config),
-    );
+    const sMaybe = await runCycle(env, now + 60, depsWith(feedMaybe.impl, ai, telegram, config));
     expect(sMaybe).toMatchObject({ classified: 1, alerts_queued: 1, notifications_sent: 1 });
 
     // One 👍 tap does not end the learning phase; later deals still use onboarding.
@@ -1454,9 +1450,7 @@ describe("community-hot discovery lane", () => {
     const s2 = await runCycle(env, now + 20, depsWith(impl, alwaysAlertAi, telegram, config));
     expect(s2).toMatchObject({ discovery_queued: 0, notifications_sent: 0 });
     expect(telegram.sentAlerts).toHaveLength(1);
-    const rows = await db
-      .prepare("SELECT COUNT(*) AS n FROM notifications")
-      .first<{ n: number }>();
+    const rows = await db.prepare("SELECT COUNT(*) AS n FROM notifications").first<{ n: number }>();
     expect(rows).toEqual({ n: 1 });
   });
 
@@ -1479,9 +1473,7 @@ describe("community-hot discovery lane", () => {
     const config = makeConfig({ learningPhaseDays: 0, rssUrl: "" });
     const summary = await runCycle(env, now, depsWith(impl, alwaysAlertAi, telegram, config));
     expect(summary).toMatchObject({ discovery_queued: 0, notifications_sent: 0 });
-    const rows = await db
-      .prepare("SELECT COUNT(*) AS n FROM notifications")
-      .first<{ n: number }>();
+    const rows = await db.prepare("SELECT COUNT(*) AS n FROM notifications").first<{ n: number }>();
     expect(rows).toEqual({ n: 0 });
   });
 
@@ -1597,7 +1589,10 @@ describe("community-hot discovery lane", () => {
       const url = String(input);
       calls.push(url);
       if (url.includes("/deals/feed")) {
-        return new Response(rssXml, { status: 200, headers: { "content-type": "application/rss+xml" } });
+        return new Response(rssXml, {
+          status: 200,
+          headers: { "content-type": "application/rss+xml" },
+        });
       }
       return new Response(JSON.stringify({ timestamp: now - 10, records: [] }), {
         status: 200,

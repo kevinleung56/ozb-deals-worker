@@ -92,8 +92,7 @@ export function learningPushEligible(
   minConfidence: number,
 ): boolean {
   return (
-    result.verdict === "maybe" ||
-    (result.verdict === "alert" && result.confidence >= minConfidence)
+    result.verdict === "maybe" || (result.verdict === "alert" && result.confidence >= minConfidence)
   );
 }
 

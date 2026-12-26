@@ -67,17 +67,13 @@ describe("evaluateHotDeal", () => {
       evaluateHotDeal(input({ votesUp: 17, votesDown: 1, now: POSTED + 2400 }), T)?.trigger,
     ).toBe("net_slow");
     // Net 10 at 31 min is neither fast (outside 30 min) nor slow (below 15).
-    expect(
-      evaluateHotDeal(input({ votesUp: 12, votesDown: 2, now: POSTED + 1860 }), T),
-    ).toBeNull();
+    expect(evaluateHotDeal(input({ votesUp: 12, votesDown: 2, now: POSTED + 1860 }), T)).toBeNull();
   });
 
   it("lets comments support a positive net vote count but never trigger alone", () => {
     expect(
-      evaluateHotDeal(
-        input({ votesUp: 9, votesDown: 1, commentCount: 10, now: POSTED + 1200 }),
-        T,
-      )?.trigger,
+      evaluateHotDeal(input({ votesUp: 9, votesDown: 1, commentCount: 10, now: POSTED + 1200 }), T)
+        ?.trigger,
     ).toBe("discussion");
     // Heavy comments with net below 6 do not trigger.
     expect(
@@ -90,20 +86,14 @@ describe("evaluateHotDeal", () => {
   });
 
   it("subtracts downvotes in net rules and returns null for negative or weak signals", () => {
-    expect(
-      evaluateHotDeal(input({ votesUp: 12, votesDown: 5, now: POSTED + 600 }), T),
-    ).toBeNull();
-    expect(
-      evaluateHotDeal(input({ votesUp: 3, votesDown: 9, commentCount: 30 }), T),
-    ).toBeNull();
+    expect(evaluateHotDeal(input({ votesUp: 12, votesDown: 5, now: POSTED + 600 }), T)).toBeNull();
+    expect(evaluateHotDeal(input({ votesUp: 3, votesDown: 9, commentCount: 30 }), T)).toBeNull();
     expect(evaluateHotDeal(input({ votesUp: 0, votesDown: 0 }), T)).toBeNull();
   });
 
   it("returns null once the deal is outside the window", () => {
     expect(evaluateHotDeal(input({ votesUp: 30, now: POSTED + 3601 }), T)).toBeNull();
-    expect(evaluateHotDeal(input({ votesUp: 30, now: POSTED + 3600 }), T)?.trigger).toBe(
-      "upvotes",
-    );
+    expect(evaluateHotDeal(input({ votesUp: 30, now: POSTED + 3600 }), T)?.trigger).toBe("upvotes");
     // Age is clamped at zero for slightly clock-skewed posts.
     expect(evaluateHotDeal(input({ votesUp: 30, now: POSTED - 5 }), T)?.ageSeconds).toBe(0);
   });

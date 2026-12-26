@@ -106,8 +106,10 @@ export function loadConfig(env: Env): AppConfig {
   const rawTimeZone = env.TIMEZONE?.trim() ?? "";
   const timeZone = rawTimeZone && isValidTimeZone(rawTimeZone) ? rawTimeZone : DEFAULT_TIMEZONE;
   const hotWindowSeconds = clamp(Math.floor(num(env.HOT_WINDOW_MINUTES, 60)), 5, 240) * 60;
-  const hotFastSeconds =
-    Math.min(hotWindowSeconds, clamp(Math.floor(num(env.HOT_FAST_MINUTES, 30)), 1, 240) * 60);
+  const hotFastSeconds = Math.min(
+    hotWindowSeconds,
+    clamp(Math.floor(num(env.HOT_FAST_MINUTES, 30)), 1, 240) * 60,
+  );
   return {
     liveUrl: env.LIVE_URL?.trim() || DEFAULT_LIVE_URL,
     feedTimeoutMs: 15_000,
