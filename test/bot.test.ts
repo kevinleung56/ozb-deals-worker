@@ -96,6 +96,38 @@ describe("feedback buttons", () => {
     expect(learned.dislikedExamples).toEqual([]);
   });
 
+  it("keeps discovery and community context when a feedback tap edits the alert", async () => {
+    const { repo, telegram, ctxFor } = await setup();
+    await seedAlert(repo, 1020, "Retro arcade cabinet $499 @ JB Hi-Fi");
+    const discovery = {
+      trigger: "upvotes" as const,
+      controversial: true,
+      votesUp: 24,
+      votesDown: 11,
+      commentCount: 8,
+      ageSeconds: 600,
+    };
+    await repo.queueDiscoveryNotification(
+      1020,
+      NOW - 5,
+      JSON.stringify({
+        community: {
+          votesUp: 24,
+          votesDown: 11,
+          commentCount: 8,
+          expiresAt: null,
+          fetchedAt: NOW - 5,
+        },
+        discovery,
+      }),
+    );
+
+    await handleTelegramUpdate(callbackUpdate("fb:like:1020"), ctxFor());
+    expect(telegram.edits).toHaveLength(1);
+    expect(telegram.edits[0].ctx.discovery).toEqual(discovery);
+    expect(telegram.edits[0].ctx.community?.votesUp).toBe(24);
+  });
+
   it("records a dislike and upserts when the same deal is tapped again", async () => {
     const { db, repo, telegram, ctxFor } = await setup();
     await seedAlert(repo, 1002, "Sony A7C II Camera $2,388 @ Harvey Norman");

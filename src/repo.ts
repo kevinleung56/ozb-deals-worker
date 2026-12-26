@@ -356,15 +356,7 @@ export class Repo {
              AND ? > 0
          ) LIMIT 1`,
       )
-      .bind(
-        staleBefore,
-        now,
-        staleBefore,
-        now,
-        staleBefore,
-        hotWindowStart,
-        hotWindowSeconds,
-      )
+      .bind(staleBefore, now, staleBefore, now, staleBefore, hotWindowStart, hotWindowSeconds)
       .first<{ x: number }>();
     return row !== null;
   }
@@ -1000,9 +992,11 @@ export class Repo {
     const row = await this.db
       .prepare(
         `SELECT d.node_id, d.title, d.permalink, d.merchant, d.posted_ts,
-                c.verdict, c.verdict_confidence, c.category, c.match_score
+                c.verdict, c.verdict_confidence, c.category, c.match_score,
+                n.alert_context AS alert_context
          FROM deals d
          JOIN classifications c ON c.node_id = d.node_id
+         LEFT JOIN notifications n ON n.node_id = d.node_id
          WHERE d.node_id = ?`,
       )
       .bind(nodeId)
@@ -1016,8 +1010,24 @@ export class Repo {
         verdict_confidence: number;
         category: string;
         match_score: number;
+        alert_context: string | null;
       }>();
     if (!row) return null;
+    let extra: Partial<AlertContext> = {};
+    if (row.alert_context) {
+      try {
+        const parsed = JSON.parse(row.alert_context) as Partial<AlertContext>;
+        extra = {
+          community: parsed.community ?? null,
+          priceCents: parsed.priceCents ?? null,
+          previousBestPriceCents: parsed.previousBestPriceCents ?? null,
+          previousBestNodeId: parsed.previousBestNodeId ?? null,
+          discovery: parsed.discovery ?? null,
+        };
+      } catch {
+        extra = {};
+      }
+    }
     return {
       nodeId: Number(row.node_id),
       title: row.title ?? "",
@@ -1028,6 +1038,7 @@ export class Repo {
       category: row.category ?? "",
       matchScore: Number(row.match_score ?? 0),
       postedTs: row.posted_ts ?? null,
+      ...extra,
     };
   }
 
