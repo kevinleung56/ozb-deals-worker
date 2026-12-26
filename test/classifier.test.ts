@@ -60,11 +60,11 @@ describe("classifier prompt", () => {
     const user = msgs[1].content;
     expect(user).not.toContain("ad, groceries");
     expect(user).not.toContain("Avoids:");
-    expect(user).not.toContain("Learning mode");
+    expect(user).not.toContain("Onboarding phase");
     expect(user).toContain("gift-card/finance/insurance/credit-card promotion");
   });
 
-  it("switches to learning-mode instructions when there is no profile yet", () => {
+  it("switches to high-recall onboarding instructions during the learning phase", () => {
     const msgs = buildClassifierMessages(
       "",
       { title: "Samsung 990 Pro 2TB SSD $149 @ Amazon AU", merchant: "Amazon AU" },
@@ -72,8 +72,9 @@ describe("classifier prompt", () => {
     );
     const user = msgs[1].content;
     expect(user).toContain("(no profile provided)");
-    expect(user).toContain("Learning mode");
-    expect(user).toContain("broadly appealing");
+    expect(user).toContain("Onboarding phase");
+    expect(user).toContain("lean permissive");
+    expect(user).toContain("worth a look (it will be shown)");
     expect(user).not.toContain("ad, groceries");
     expect(user).not.toContain("Wants:");
   });
@@ -331,7 +332,7 @@ describe("config defaults", () => {
     expect(config.maxPushesPerDay).toBe(15);
     expect(config.maxClassifyPerCycle).toBe(6);
     expect(config.maxNotifyPerCycle).toBe(8);
-    expect(config.coldStartMaxPushesPerDay).toBe(3);
+    expect(config.learningPhaseDays).toBe(14);
     expect(config.duplicateWindowHours).toBe(6);
     expect(config.maxClassifyPerDay).toBe(300);
     expect(config.publicBaseUrl).toBe("");
@@ -363,7 +364,7 @@ describe("config defaults", () => {
       ALERT_MIN_CONFIDENCE: "2",
       MAX_CLASSIFY_PER_CYCLE: "999",
       MAX_PUSHES_PER_DAY: "0",
-      COLD_START_MAX_PUSHES_PER_DAY: "0",
+      LEARNING_PHASE_DAYS: "0",
       DUPLICATE_WINDOW_HOURS: "0",
       MAX_CLASSIFY_PER_DAY: "0",
       PUBLIC_BASE_URL: "https://ozb-deals.example/",
@@ -383,7 +384,7 @@ describe("config defaults", () => {
     expect(config.alertMinConfidence).toBe(1);
     expect(config.maxClassifyPerCycle).toBe(20);
     expect(config.maxPushesPerDay).toBe(1);
-    expect(config.coldStartMaxPushesPerDay).toBe(1);
+    expect(config.learningPhaseDays).toBe(0);
     expect(config.duplicateWindowHours).toBe(0);
     expect(config.maxClassifyPerDay).toBe(0);
     expect(config.publicBaseUrl).toBe("https://ozb-deals.example");

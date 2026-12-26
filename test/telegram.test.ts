@@ -21,12 +21,12 @@ describe("alert HTML", () => {
     expect(normal).toContain("View on OzBargain");
 
     const learning = formatAlertHtml(ctx, { learningMode: true });
-    expect(learning).toContain("Learning mode — tap 👍 or 👎 to teach me.");
+    expect(learning).toContain("Onboarding — tap 👍 or 👎 to teach me.");
     expect(learning).toContain("Samsung 990 Pro 2TB SSD");
 
     const payload = buildAlertPayload(ctx, "12345", { learningMode: true });
-    expect(payload.text).toContain("Learning mode");
+    expect(payload.text).toContain("Onboarding");
     expect(payload.chat_id).toBe("12345");
-    expect(buildAlertPayload(ctx, "12345").text).not.toContain("Learning mode");
+    expect(buildAlertPayload(ctx, "12345").text).not.toContain("Onboarding");
   });
 });

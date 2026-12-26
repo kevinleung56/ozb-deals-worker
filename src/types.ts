@@ -12,7 +12,7 @@ export interface Env {
   FALLBACK_CLASSIFIER_MODEL?: string;
   ALERT_MIN_CONFIDENCE?: string;
   MAX_PUSHES_PER_DAY?: string;
-  COLD_START_MAX_PUSHES_PER_DAY?: string;
+  LEARNING_PHASE_DAYS?: string;
   DUPLICATE_WINDOW_HOURS?: string;
   PUBLIC_BASE_URL?: string;
   WEBHOOK_CHECK_INTERVAL_SECONDS?: string;

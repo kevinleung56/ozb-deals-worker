@@ -1,6 +1,7 @@
 /** Telegram update handling: inline feedback buttons + text commands. */
 import type { AppConfig } from "./config";
-import { hasBaseProfile } from "./learning";
+import { learningPhaseInfo } from "./learning";
+import { localParts } from "./schedule";
 import { feedbackFooter, parseCallbackData, TelegramError, type TelegramClient } from "./telegram";
 import type { Repo } from "./repo";
 import type { FeedbackSignal, TelegramUpdate } from "./types";
@@ -124,7 +125,7 @@ export const HELP_TEXT = [
   "Those taps become examples in future classifications; mutes skip AI entirely.",
 ].join("\n");
 
-function formatStats(s: Record<string, unknown>, config?: AppConfig): string {
+function formatStats(s: Record<string, unknown>, config?: AppConfig, now = 0): string {
   const obj = (v: unknown): Record<string, number> =>
     typeof v === "object" && v !== null ? (v as Record<string, number>) : {};
   const verdicts = obj(s.verdicts);
@@ -156,10 +157,23 @@ function formatStats(s: Record<string, unknown>, config?: AppConfig): string {
     lines.push(`Feedback by category: ${parts}`);
   }
   if (config) {
-    const signals =
-      Number(s.feedback_total ?? 0) + Number(s.mutes_total ?? 0) + Number(s.preferences_total ?? 0);
-    const learning = !hasBaseProfile(config.profile) && signals === 0;
-    lines.push(`Learning mode: ${learning ? "on (no signals yet)" : "off"}`);
+    const rawStarted = s.learning_started_at;
+    const startedAt =
+      rawStarted === null || rawStarted === undefined || rawStarted === ""
+        ? null
+        : Number(rawStarted);
+    const phase = learningPhaseInfo(
+      startedAt !== null && Number.isFinite(startedAt) ? startedAt : null,
+      config.learningPhaseDays,
+      now,
+    );
+    if (phase.active && phase.endsAt !== null) {
+      lines.push(
+        `Learning phase: day ${phase.day} of ${config.learningPhaseDays} (ends ${localParts(phase.endsAt, config.timeZone).dateKey})`,
+      );
+    } else {
+      lines.push("Learning phase: off");
+    }
   }
   return lines.join("\n");
 }
@@ -433,16 +447,19 @@ async function handleCommand(update: TelegramUpdate, ctx: BotContext): Promise<s
         break;
       }
       const cleared = await ctx.repo.clearShopperSignals();
+      if (ctx.config.learningPhaseDays > 0) {
+        await ctx.repo.setKV("learning_started_at", String(ctx.now));
+      }
       reply = [
         `Cleared ${cleared.feedback} feedback, ${cleared.preferences} preferences and ${cleared.mutes} mutes.`,
-        hasBaseProfile(ctx.config.profile)
-          ? "Your base profile from Worker vars still applies."
-          : "Learning mode is back on — future starter alerts will have the learning hint.",
+        ctx.config.learningPhaseDays > 0
+          ? `Learning phase restarted — ${ctx.config.learningPhaseDays} days of broad picks to rate.`
+          : "Learning phase is disabled.",
       ].join("\n");
       break;
     }
     case "stats": {
-      reply = formatStats(await ctx.repo.stats(ctx.now), ctx.config);
+      reply = formatStats(await ctx.repo.stats(ctx.now), ctx.config, ctx.now);
       break;
     }
     default:

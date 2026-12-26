@@ -42,9 +42,10 @@ FALLBACK_CLASSIFIER_MODEL = "@cf/ibm-granite/granite-4.0-h-micro"
 
 ALERT_MIN_CONFIDENCE = "0.6"
 MAX_PUSHES_PER_DAY = "15"
-# Learning mode (no profile/preferences/feedback yet) sends at most this many
-# starter alerts per rolling 24 h so there is something to rate.
-COLD_START_MAX_PUSHES_PER_DAY = "3"
+# Time-boxed onboarding: for this many days after first run (or /clear confirm),
+# alerts and maybe deals are pushed at the normal cap with a permissive prompt.
+# 0 disables the learning phase.
+LEARNING_PHASE_DAYS = "14"
 # Suppress near-duplicate alert pushes against alerts sent (or queued) in this
 # many hours. 0 disables duplicate suppression.
 DUPLICATE_WINDOW_HOURS = "6"

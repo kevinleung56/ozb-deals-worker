@@ -147,6 +147,7 @@ export function makeConfig(overrides: Partial<AppConfig> = {}): AppConfig {
     telegramWebhookSecret: "webhook-secret",
     adminKey: "admin-key",
     profile: TEST_PROFILE,
+    learningPhaseDays: 0,
     ...overrides,
   };
 }

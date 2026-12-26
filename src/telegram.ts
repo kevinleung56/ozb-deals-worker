@@ -50,7 +50,7 @@ export function formatAlertHtml(ctx: AlertContext, opts: AlertRenderOptions = {}
     );
   }
   if (opts.learningMode) {
-    lines.push("", "<i>Learning mode — tap 👍 or 👎 to teach me.</i>");
+    lines.push("", "<i>Onboarding — tap 👍 or 👎 to teach me.</i>");
   }
   lines.push(`<a href="${htmlEscape(permalinkFor(ctx))}">View on OzBargain</a>`);
   return lines.join("\n");

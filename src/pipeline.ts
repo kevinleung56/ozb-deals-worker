@@ -4,7 +4,12 @@ import { classifyWithFallback, shouldPush } from "./classifier";
 import { loadConfig, type AppConfig } from "./config";
 import { findDuplicateAlert, type AlertRef } from "./dedupe";
 import { fetchLive, FeedError } from "./ozbargain";
-import { buildShopperState, isLearningMode } from "./learning";
+import {
+  buildShopperState,
+  learningPhaseInfo,
+  learningPushEligible,
+  type LearningPhase,
+} from "./learning";
 import { isQuietTime } from "./schedule";
 import { priceCents, productKey } from "./pricing";
 import type { CommunityContext } from "./rss";
@@ -84,6 +89,20 @@ function resolveAi(env: Env, deps: PipelineDeps): AiRunner {
     (env.AI as unknown as { run(m: string, i: unknown): Promise<unknown> }).run(model, inputs);
 }
 
+async function resolveLearningPhase(
+  repo: Repo,
+  config: AppConfig,
+  now: number,
+): Promise<LearningPhase> {
+  if (config.learningPhaseDays <= 0) return learningPhaseInfo(null, 0, now);
+  let startedAt = await repo.getIntKV("learning_started_at");
+  if (startedAt === null) {
+    startedAt = now;
+    await repo.setKV("learning_started_at", String(now));
+  }
+  return learningPhaseInfo(startedAt, config.learningPhaseDays, now);
+}
+
 export async function runCycle(
   env: Env,
   now: number,
@@ -101,11 +120,12 @@ export async function runCycle(
   }
 
   try {
+    const learning = await resolveLearningPhase(repo, config, now);
     await pollLive(env, repo, config, deps, now, summary, log);
     await refreshDealMetadata(repo, config, deps.fetchImpl, now, summary, log);
-    await classifyPending(env, repo, config, deps, now, summary, log);
+    await classifyPending(env, repo, config, deps, now, summary, log, learning);
     await processMaybeRechecks(repo, config, now, summary, log);
-    await flushNotifications(repo, config, deps, now, summary, log);
+    await flushNotifications(repo, config, deps, now, summary, log, learning);
     return summary;
   } finally {
     try {
@@ -169,6 +189,7 @@ async function classifyPending(
   now: number,
   summary: CycleSummary,
   log: Logger,
+  learning: LearningPhase,
 ): Promise<void> {
   const rows = await repo.unclassifiedDeals(config.maxClassifyPerCycle, now);
   if (rows.length === 0) return;
@@ -197,12 +218,7 @@ async function classifyPending(
     extraAvoid: inputs.avoid,
     learned: inputs.learned,
   });
-  const learningMode = isLearningMode(config.profile, {
-    extraWant: inputs.want,
-    extraAvoid: inputs.avoid,
-    learned: inputs.learned,
-    mutedCount: inputs.hasMuteSignal ? Math.max(1, inputs.mutedKeys.size) : 0,
-  });
+  const learningMode = learning.active;
   const ai = resolveAi(env, deps);
   let consecutiveErrors = 0;
 
@@ -261,7 +277,9 @@ async function classifyPending(
       previousBestPriceCents: existingPrice?.bestSeenPriceCents ?? null,
       previousBestNodeId: existingPrice?.bestSeenNodeId ?? null,
     });
-    const push = shouldPush(result, config.alertMinConfidence);
+    const push = learningMode
+      ? learningPushEligible(result, config.alertMinConfidence)
+      : shouldPush(result, config.alertMinConfidence);
     let suppressedReason: string | null = null;
     let priceGated = false;
     if (push && !config.dryRun) {
@@ -294,7 +312,7 @@ async function classifyPending(
       suppressedReason,
       contextJson: queued ? alertContext : null,
       maybeRecheckAt:
-        result.verdict === "maybe" && !config.dryRun && config.maybeRecheckSeconds > 0
+        result.verdict === "maybe" && !queued && !config.dryRun && config.maybeRecheckSeconds > 0
           ? now + config.maybeRecheckSeconds
           : null,
       maybeInfo: {
@@ -499,6 +517,7 @@ async function flushNotifications(
   now: number,
   summary: CycleSummary,
   log: Logger,
+  learning: LearningPhase,
 ): Promise<void> {
   const pending = await repo.dueNotificationsWithContext(now, config.maxNotifyPerCycle);
   if (pending.length === 0) return;
@@ -523,16 +542,10 @@ async function flushNotifications(
     return;
   }
 
-  // Learning mode is detected from base profile + stored signals. While on, only
-  // a small daily trickle of starter deals is sent so there is something to rate.
-  const learningMode =
-    !config.profile.about.trim() &&
-    config.profile.want.length === 0 &&
-    config.profile.avoid.length === 0 &&
-    !(await repo.hasShopperSignals());
-  const pushCap = learningMode
-    ? Math.min(config.maxPushesPerDay, config.coldStartMaxPushesPerDay)
-    : config.maxPushesPerDay;
+  // The onboarding learning phase no longer changes the push cap: it always
+  // uses MAX_PUSHES_PER_DAY and only affects the prompt, push rule and hint.
+  const learningMode = learning.active;
+  const pushCap = config.maxPushesPerDay;
 
   let sentLast24h = await repo.countSentSince(now - 86400);
   for (const note of pending) {

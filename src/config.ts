@@ -23,7 +23,7 @@ export interface AppConfig {
   aiTimeoutMs: number;
   alertMinConfidence: number;
   maxPushesPerDay: number;
-  coldStartMaxPushesPerDay: number;
+  learningPhaseDays: number;
   duplicateWindowHours: number;
   publicBaseUrl: string;
   webhookCheckIntervalSeconds: number;
@@ -109,9 +109,9 @@ export function loadConfig(env: Env): AppConfig {
     aiTimeoutMs: 25_000,
     alertMinConfidence: clamp(num(env.ALERT_MIN_CONFIDENCE, 0.6), 0, 1),
     maxPushesPerDay: Math.max(1, Math.floor(num(env.MAX_PUSHES_PER_DAY, 15))),
-    // Learning mode (no profile/prefs/feedback yet) only trickles starter deals
-    // so the shopper gets a few alerts to rate without being flooded.
-    coldStartMaxPushesPerDay: clamp(Math.floor(num(env.COLD_START_MAX_PUSHES_PER_DAY, 3)), 1, 25),
+    // Time-boxed onboarding: broad high-recall pushes for this many days after
+    // first run or /clear confirm, independent of how many deals are rated.
+    learningPhaseDays: clamp(Math.floor(num(env.LEARNING_PHASE_DAYS, 14)), 0, 365),
     // Suppress near-duplicate alert pushes against alerts sent (or still queued)
     // within this many hours. 0 disables duplicate suppression.
     duplicateWindowHours: clamp(Math.floor(num(env.DUPLICATE_WINDOW_HOURS, 6)), 0, 168),

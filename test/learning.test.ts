@@ -3,7 +3,8 @@ import {
   buildShopperState,
   formatCategoryNotes,
   formatMerchantNotes,
-  isLearningMode,
+  learningPhaseInfo,
+  learningPushEligible,
 } from "../src/learning";
 
 describe("learned notes", () => {
@@ -35,45 +36,41 @@ describe("learned notes", () => {
   });
 });
 
-describe("isLearningMode", () => {
-  const emptyProfile = { about: "", want: [], avoid: [] };
-  const noSignals = {
-    extraWant: [],
-    extraAvoid: [],
-    learned: { likedExamples: [], dislikedExamples: [], notes: [] },
-    mutedCount: 0,
-  };
+describe("learning phase", () => {
+  const start = 1_800_000_000;
+  const DAY = 86_400;
 
-  it("stays on until any taste signal exists", () => {
-    expect(isLearningMode(emptyProfile, noSignals)).toBe(true);
-    expect(isLearningMode({ about: "   ", want: [], avoid: [] }, noSignals)).toBe(true);
-    expect(isLearningMode(emptyProfile, { ...noSignals, extraWant: ["Monitors"] })).toBe(false);
-    expect(isLearningMode(emptyProfile, { ...noSignals, extraAvoid: ["Groceries"] })).toBe(false);
-    expect(
-      isLearningMode(emptyProfile, {
-        ...noSignals,
-        learned: { ...noSignals.learned, likedExamples: ["SSD"] },
-      }),
-    ).toBe(false);
-    expect(
-      isLearningMode(emptyProfile, {
-        ...noSignals,
-        learned: { ...noSignals.learned, dislikedExamples: ["Ramen"] },
-      }),
-    ).toBe(false);
-    expect(
-      isLearningMode(emptyProfile, {
-        ...noSignals,
-        learned: { ...noSignals.learned, notes: ["Rejected 2 deals"] },
-      }),
-    ).toBe(false);
-    expect(isLearningMode(emptyProfile, { ...noSignals, mutedCount: 1 })).toBe(false);
+  it("starts day 1 at startedAt and ends after the configured days", () => {
+    expect(learningPhaseInfo(start, 14, start)).toEqual({
+      active: true,
+      startedAt: start,
+      endsAt: start + 14 * DAY,
+      day: 1,
+    });
+    expect(learningPhaseInfo(start, 14, start + 13 * DAY)).toMatchObject({ active: true, day: 14 });
+    expect(learningPhaseInfo(start, 14, start + 14 * DAY)).toEqual({
+      active: false,
+      startedAt: start,
+      endsAt: start + 14 * DAY,
+      day: 14,
+    });
   });
 
-  it("turns off for any non-empty base profile", () => {
-    expect(isLearningMode({ about: "I like gadgets", want: [], avoid: [] }, noSignals)).toBe(false);
-    expect(isLearningMode({ about: "", want: ["Monitors"], avoid: [] }, noSignals)).toBe(false);
-    expect(isLearningMode({ about: "", want: [], avoid: ["Groceries"] }, noSignals)).toBe(false);
+  it("is inactive when disabled or not started", () => {
+    expect(learningPhaseInfo(start, 0, start)).toMatchObject({ active: false });
+    expect(learningPhaseInfo(null, 14, start)).toEqual({
+      active: false,
+      startedAt: null,
+      endsAt: null,
+      day: 0,
+    });
+  });
+
+  it("queues maybe generously and alerts at the confidence threshold", () => {
+    expect(learningPushEligible({ verdict: "maybe", confidence: 0.2 }, 0.6)).toBe(true);
+    expect(learningPushEligible({ verdict: "alert", confidence: 0.6 }, 0.6)).toBe(true);
+    expect(learningPushEligible({ verdict: "alert", confidence: 0.59 }, 0.6)).toBe(false);
+    expect(learningPushEligible({ verdict: "ignore", confidence: 1 }, 0.6)).toBe(false);
   });
 });
 

@@ -1598,6 +1598,7 @@ export class Repo {
       ),
       feedback_by_category: feedbackByCategory.results ?? [],
       live_last_ts: await this.getIntKV("live_last_ts"),
+      learning_started_at: await this.getIntKV("learning_started_at"),
     };
   }
 }

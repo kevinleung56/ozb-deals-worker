@@ -305,57 +305,78 @@ describe("runCycle", () => {
     ]);
   });
 
-  it("starts in learning mode, caps starter pushes, then personalizes after feedback", async () => {
+  it("runs a 14-day high-recall learning phase, then switches to the picky prompt", async () => {
     const { repo, env } = setup();
     const now = 1_800_000_000;
-    const titles = [
+    const tiles = [
       "Samsung 990 Pro SSD 2TB $149 @ Amazon AU",
       "Samsung 990 Pro SSD 1TB $129 @ Amazon AU",
       "Dell 27-inch 4K Monitor $399 @ JB Hi-Fi",
       "LG UltraGear 27-inch Monitor $299 @ Mwave",
     ];
-    const records = titles.map((title, i) => rawDeal(9101 + i, title, now - 60 + i));
+    const records = tiles.map((title, i) => rawDeal(9101 + i, title, now - 60 + i));
     const { impl } = feedFetch({ timestamp: now - 10, records });
     const { ai, prompts } = keywordAi();
     const telegram = new FakeTelegram();
-    const config = makeConfig({ profile: EMPTY_PROFILE, coldStartMaxPushesPerDay: 2 });
+    const config = makeConfig({ profile: EMPTY_PROFILE, learningPhaseDays: 14 });
 
     const s1 = await runCycle(env, now, depsWith(impl, ai, telegram, config));
     expect(s1).toMatchObject({
       new_deals: 4,
       classified: 4,
       alerts_queued: 4,
-      notifications_sent: 2,
-      notifications_suppressed: 2,
+      notifications_sent: 4,
+      notifications_suppressed: 0,
     });
-    expect(prompts[0]).toContain("Learning mode");
+    expect(await repo.getIntKV("learning_started_at")).toBe(now);
+    expect(prompts[0]).toContain("Onboarding phase");
     expect(prompts[0]).toContain("(no profile provided)");
     expect(prompts[0]).not.toContain("Wants:");
-    expect(telegram.sentAlerts).toHaveLength(2);
+    expect(telegram.sentAlerts).toHaveLength(4);
     expect(telegram.sentAlerts.every((s) => s.learningMode)).toBe(true);
 
-    // One 👍 tap is enough to leave learning mode for good.
-    await repo.upsertFeedback(9101, "like", now + 10);
+    // Maybe verdicts are pushed during the learning phase too.
+    const feedMaybe = feedFetch({
+      timestamp: now + 50,
+      records: [rawDeal(9105, "Garden hose 30m $20 @ Bunnings", now + 40)],
+    });
+    const sMaybe = await runCycle(
+      env,
+      now + 60,
+      depsWith(feedMaybe.impl, ai, telegram, config),
+    );
+    expect(sMaybe).toMatchObject({ classified: 1, alerts_queued: 1, notifications_sent: 1 });
+
+    // One 👍 tap does not end the learning phase; later deals still use onboarding.
+    await repo.upsertFeedback(9101, "like", now + 70);
     const feed2 = feedFetch({
-      timestamp: now + 70,
-      records: [rawDeal(9105, "Samsung 990 Pro SSD 4TB $299 @ Amazon AU", now + 40)],
+      timestamp: now + 80,
+      records: [rawDeal(9106, "Samsung 990 Pro SSD 4TB $299 @ Amazon AU", now + 75)],
     });
-    const s2 = await runCycle(env, now + 60, depsWith(feed2.impl, ai, telegram, config));
-    expect(s2).toMatchObject({
-      new_deals: 1,
-      classified: 1,
-      alerts_queued: 1,
-      notifications_sent: 1,
-    });
+    const s2 = await runCycle(env, now + 80, depsWith(feed2.impl, ai, telegram, config));
+    expect(s2).toMatchObject({ classified: 1, alerts_queued: 1, notifications_sent: 1 });
     const latestPrompt = prompts[prompts.length - 1];
-    expect(latestPrompt).not.toContain("Learning mode");
+    expect(latestPrompt).toContain("Onboarding phase");
     expect(latestPrompt).toContain("Liked deals");
     expect(latestPrompt).toContain("Samsung 990 Pro SSD 2TB");
-    expect(telegram.sentAlerts).toHaveLength(3);
-    expect(telegram.sentAlerts[2].learningMode).toBe(false);
+    expect(telegram.sentAlerts[telegram.sentAlerts.length - 1].learningMode).toBe(true);
+
+    // Once 14 days have elapsed the personalized prompt and confidence gate return.
+    await repo.setKV("learning_started_at", String(now - 14 * 86_400));
+    const feed3 = feedFetch({
+      timestamp: now + 140,
+      records: [
+        rawDeal(9107, "Samsung 990 Pro SSD 2TB $139 @ Amazon AU", now + 130),
+        rawDeal(9108, "Garden hose 50m $25 @ Bunnings", now + 131),
+      ],
+    });
+    const s3 = await runCycle(env, now + 140, depsWith(feed3.impl, ai, telegram, config));
+    expect(s3).toMatchObject({ classified: 2, alerts_queued: 1, notifications_sent: 1 });
+    expect(prompts[prompts.length - 2]).not.toContain("Onboarding phase");
+    expect(telegram.sentAlerts[telegram.sentAlerts.length - 1].learningMode).toBe(false);
   });
 
-  it("treats an added /want preference as a taste signal", async () => {
+  it("keeps the learning phase active after an added /want preference", async () => {
     const { repo, env } = setup();
     const now = 1_800_000_000;
     await repo.addPreference("want", "Espresso machines", now - 100);
@@ -365,12 +386,12 @@ describe("runCycle", () => {
     });
     const { ai, prompts } = keywordAi();
     const telegram = new FakeTelegram();
-    const config = makeConfig({ profile: EMPTY_PROFILE });
+    const config = makeConfig({ profile: EMPTY_PROFILE, learningPhaseDays: 14 });
 
     await runCycle(env, now, depsWith(impl, ai, telegram, config));
-    expect(prompts[0]).not.toContain("Learning mode");
+    expect(prompts[0]).toContain("Onboarding phase");
     expect(prompts[0]).toContain("Wants: Espresso machines");
-    expect(telegram.sentAlerts[0]?.learningMode).toBe(false);
+    expect(telegram.sentAlerts[0]?.learningMode).toBe(true);
   });
 
   it("records product prices and gates repeat alerts unless first sighting or ≥5% lower", async () => {
@@ -637,11 +658,11 @@ describe("runCycle", () => {
     });
     const { ai, prompts } = keywordAi();
     const telegram = new FakeTelegram();
-    const config = makeConfig({ profile: EMPTY_PROFILE });
+    const config = makeConfig({ profile: EMPTY_PROFILE, maxAlertAgeSeconds: 7200 });
     const summary = await runCycle(env, now, depsWith(impl, ai, telegram, config));
     expect(summary).toMatchObject({ classified: 1, skipped_muted: 0, alerts_queued: 1 });
     expect(prompts).toHaveLength(1);
-    expect(prompts[0]).not.toContain("Learning mode");
+    expect(prompts[0]).not.toContain("Onboarding phase");
     expect(telegram.sentAlerts[0]?.learningMode).toBe(false);
   });
 

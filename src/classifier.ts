@@ -110,9 +110,9 @@ export function buildClassifierMessages(
     "a non-deal, a gift-card/finance/insurance/credit-card promotion, a competition, an ad, or otherwise irrelevant";
   const instructions = options.learningMode
     ? [
-        "Learning mode: there is no shopper profile or feedback yet, so judge broad appeal.",
+        "Onboarding phase: the shopper is still building their taste profile and wants plenty of candidates to rate. Use any profile and feedback below when present, but lean permissive.",
         "Decide:",
-        `- verdict: "alert" only for a genuinely standout, broadly appealing bargain that most Australian shoppers would consider worth acting on quickly (a clear, meaningful discount on a useful product many people would want); "maybe" for decent value that is not standout; "ignore" when it is ${antiSpam}.`,
+        `- verdict: "alert" for a clear good match or a standout bargain worth acting on quickly; "maybe" generously for anything plausible or decent value that is worth a look (it will be shown); "ignore" when it is ${antiSpam}.`,
         "- confidence: 0 to 1, how confident you are in that verdict.",
         "- match: 0 to 4, how broadly appealing and notable the product is for a general Australian bargain hunter, ignoring how good the price is (0 = niche or unwanted, 1 = weak, 2 = partial, 3 = good, 4 = very broadly appealing).",
         `- category: one of ${categories}.`,

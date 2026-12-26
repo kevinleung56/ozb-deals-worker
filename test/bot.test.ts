@@ -301,7 +301,10 @@ describe("Telegram commands", () => {
   });
 
   it("clears learned data only after /clear confirm", async () => {
-    const { repo, telegram, ctxFor } = await setup({ profile: EMPTY_PROFILE });
+    const { repo, telegram, ctxFor } = await setup({
+      profile: EMPTY_PROFILE,
+      learningPhaseDays: 14,
+    });
     await seedAlert(repo, 1030, "Samsung 990 Pro 2TB SSD $149 @ Amazon AU");
     await handleTelegramUpdate(callbackUpdate("fb:like:1030"), ctxFor(NOW));
     await handleTelegramUpdate(commandUpdate("/want 4K monitors"), ctxFor(NOW + 10));
@@ -315,17 +318,22 @@ describe("Telegram commands", () => {
 
     await handleTelegramUpdate(commandUpdate("/clear confirm"), ctxFor(NOW + 40));
     expect(telegram.texts[telegram.texts.length - 1].text).toBe(
-      "Cleared 1 feedback, 1 preferences and 1 mutes.\nLearning mode is back on — future starter alerts will have the learning hint.",
+      "Cleared 1 feedback, 1 preferences and 1 mutes.\nLearning phase restarted — 14 days of broad picks to rate.",
     );
+    expect(await repo.getIntKV("learning_started_at")).toBe(NOW + 40);
     expect(await repo.listPreferences()).toEqual({ want: [], avoid: [] });
     expect(await repo.isMuted("Kogan")).toBe(false);
     expect(await repo.getFeedback(1030)).toBeNull();
   });
 
-  it("reports learning-mode status in /stats", async () => {
-    const { telegram, ctxFor } = await setup({ profile: EMPTY_PROFILE });
+  it("reports learning-phase status in /stats", async () => {
+    const { repo, telegram, ctxFor } = await setup({
+      profile: EMPTY_PROFILE,
+      learningPhaseDays: 14,
+    });
+    await repo.setKV("learning_started_at", String(NOW - 2 * 86_400));
     await handleTelegramUpdate(commandUpdate("/stats"), ctxFor());
-    expect(telegram.texts[0].text).toContain("Learning mode: on (no signals yet)");
+    expect(telegram.texts[0].text).toContain("Learning phase: day 3 of 14");
   });
 
   it("manages wants and avoids", async () => {
@@ -430,7 +438,7 @@ describe("Telegram commands", () => {
     expect(stats).toContain("Deals: 1 (unclassified: 0)");
     expect(stats).toContain("Verdicts: alert 1");
     expect(stats).toContain("Feedback: 1 · Mutes: 0 · Preferences: 0");
-    expect(stats).toContain("Learning mode: off");
+    expect(stats).toContain("Learning phase: off");
 
     await handleTelegramUpdate(commandUpdate("/frobnicate"), ctxFor());
     expect(telegram.texts[1].text).toContain("Unknown command /frobnicate");

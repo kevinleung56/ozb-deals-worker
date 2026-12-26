@@ -1,5 +1,5 @@
 /** Shopper profile + learned-feedback prompt building. */
-import type { LearnedContext, Profile } from "./types";
+import type { ClassificationResult, LearnedContext, Profile } from "./types";
 import { truncate } from "./util";
 
 export interface MerchantStat {
@@ -63,25 +63,37 @@ export function hasBaseProfile(profile: Profile): boolean {
   return Boolean(profile.about.trim()) || profile.want.length > 0 || profile.avoid.length > 0;
 }
 
-/** True while the shopper has no profile, preferences, feedback, notes or mutes yet. */
-export function isLearningMode(
-  profile: Profile,
-  signals: {
-    extraWant?: string[];
-    extraAvoid?: string[];
-    learned?: LearnedContext;
-    mutedCount?: number;
-  } = {},
+export interface LearningPhase {
+  active: boolean;
+  startedAt: number | null;
+  endsAt: number | null;
+  day: number;
+}
+
+/** Time-boxed onboarding phase; ends by elapsed time only, never by rating count. */
+export function learningPhaseInfo(
+  startedAt: number | null,
+  days: number,
+  now: number,
+): LearningPhase {
+  if (days <= 0 || startedAt === null) {
+    return { active: false, startedAt, endsAt: null, day: 0 };
+  }
+  const endsAt = startedAt + days * 86_400;
+  const active = now < endsAt;
+  const elapsedDays = Math.max(0, Math.floor((now - startedAt) / 86_400));
+  const day = active ? Math.min(days, elapsedDays + 1) : days;
+  return { active, startedAt, endsAt, day };
+}
+
+/** During onboarding, push every `maybe` as well as confident `alert`s. */
+export function learningPushEligible(
+  result: Pick<ClassificationResult, "verdict" | "confidence">,
+  minConfidence: number,
 ): boolean {
-  if (hasBaseProfile(profile)) return false;
-  const learned = signals.learned;
   return (
-    (signals.extraWant?.length ?? 0) === 0 &&
-    (signals.extraAvoid?.length ?? 0) === 0 &&
-    (learned?.likedExamples.length ?? 0) === 0 &&
-    (learned?.dislikedExamples.length ?? 0) === 0 &&
-    (learned?.notes.length ?? 0) === 0 &&
-    (signals.mutedCount ?? 0) === 0
+    result.verdict === "maybe" ||
+    (result.verdict === "alert" && result.confidence >= minConfidence)
   );
 }
 
