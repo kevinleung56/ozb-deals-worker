@@ -1395,6 +1395,9 @@ async function seedHotCandidate(
   } = {},
 ) {
   const postedTs = now - (opts.postedOffset ?? 600);
+  // Seeding mirrors an out-of-band data change; clear the discovery checkpoint
+  // so the next cycle scans (in production the pipeline sets this itself).
+  await repo.deleteKV("discovery_swept_at");
   await repo.upsertLiveDeal(liveRecord(nodeId, title, postedTs), postedTs);
   await repo.saveClassification(
     nodeId,
@@ -1721,6 +1724,27 @@ describe("community-hot discovery lane", () => {
     expect(quietSummary).toMatchObject({ discovery_queued: 1, notifications_sent: 0 });
     expect(quietTelegram.sentAlerts).toHaveLength(0);
     expect(await repo.listMutes(now)).toEqual([]);
+  });
+
+  it("skips hot-discovery scans on unchanged cycles and sweeps at least every 5 minutes", async () => {
+    const { repo, env } = setup();
+    const now = 1_800_000_000;
+    await seedHotCandidate(repo, 8801, "Retro arcade cabinet $499 @ JB Hi-Fi", now, {
+      votesUp: 25,
+      votesDown: 1,
+    });
+    await repo.setKV("discovery_swept_at", String(now - 20));
+    const { impl } = feedFetch({ timestamp: now - 10, records: [] });
+    const telegram = new FakeTelegram();
+    const config = makeConfig({ learningPhaseDays: 0, rssUrl: "" });
+
+    const skipped = await runCycle(env, now, depsWith(impl, alwaysAlertAi, telegram, config));
+    expect(skipped).toMatchObject({ discovery_queued: 0, notifications_sent: 0 });
+    expect(await repo.getKV("discovery_swept_at")).toBe(String(now - 20));
+
+    const swept = await runCycle(env, now + 280, depsWith(impl, alwaysAlertAi, telegram, config));
+    expect(swept).toMatchObject({ discovery_queued: 1, notifications_sent: 1 });
+    expect(await repo.getKV("discovery_swept_at")).toBe(String(now + 280));
   });
 
   it("reuses a recent near-identical classification instead of calling AI", async () => {

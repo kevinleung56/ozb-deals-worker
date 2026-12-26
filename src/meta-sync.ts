@@ -15,6 +15,10 @@ function errorMessage(err: unknown): string {
   return err instanceof Error ? err.message : String(err);
 }
 
+/**
+ * Fetch and upsert RSS metadata when needed. Returns true when any cached
+ * metadata row was inserted or changed, so callers know discovery inputs moved.
+ */
 export async function refreshDealMetadata(
   repo: Repo,
   config: AppConfig,
@@ -22,8 +26,8 @@ export async function refreshDealMetadata(
   now: number,
   summary: CycleSummary,
   log: Logger,
-): Promise<void> {
-  if (!config.rssUrl) return;
+): Promise<boolean> {
+  if (!config.rssUrl) return false;
   let state: RssSyncState = {};
   const newDeals = summary.new_deals > 0;
   if (!newDeals) {
@@ -33,13 +37,13 @@ export async function refreshDealMetadata(
     } catch {
       state = {};
     }
-    if (state.checkedAt && now - state.checkedAt < config.metaRefreshMinSeconds) return;
+    if (state.checkedAt && now - state.checkedAt < config.metaRefreshMinSeconds) return false;
     const needed = await repo.needsDealMetaRefresh(
       now,
       config.metaMaxAgeSeconds,
       config.hotWindowSeconds,
     );
-    if (!needed) return;
+    if (!needed) return false;
   }
   try {
     const res = await fetchDealsFeed(config.rssUrl, {
@@ -56,8 +60,12 @@ export async function refreshDealMetadata(
         checkedAt: now,
       }),
     );
-    if (res.notModified || res.metas.length === 0) return;
-    const result = await repo.upsertDealMetadata(res.metas, now);
+    if (res.notModified || res.metas.length === 0) return false;
+    // Refresh fetched_at at least halfway through its useful lifetime so rows
+    // with unchanged votes/comments remain fresh without a write every minute.
+    const result = await repo.upsertDealMetadata(res.metas, now, {
+      fetchedAtHeartbeatSeconds: Math.max(60, Math.floor(config.metaMaxAgeSeconds / 2)),
+    });
     if (((await repo.getIntKV("meta_failure_count")) ?? 0) !== 0) {
       await repo.setKV("meta_failure_count", "0");
     }
@@ -65,6 +73,7 @@ export async function refreshDealMetadata(
       items: result.updated,
       expired: result.expired,
     });
+    return result.updated > 0 || result.expired > 0;
   } catch (err) {
     const failures = (await repo.getIntKV("meta_failure_count")) ?? 0;
     await repo.setKV("meta_failure_count", String(failures + 1));
@@ -73,5 +82,6 @@ export async function refreshDealMetadata(
       error: errorMessage(err),
       consecutive_failures: failures + 1,
     });
+    return false;
   }
 }

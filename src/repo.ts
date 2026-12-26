@@ -292,17 +292,27 @@ export class Repo {
     return res.results ?? [];
   }
 
-  /** Store the latest RSS metadata snapshot for every parsed feed item. */
+  /**
+   * Store the latest RSS metadata snapshot for every parsed feed item. Rows are
+   * only written when a field changed, or when fetched_at is old enough that
+   * the row needs a freshness heartbeat. Pass `fetchedAtHeartbeatSeconds = 0`
+   * to force fetched_at to refresh on every call.
+   */
   async upsertDealMetadata(
     metas: DealMeta[],
     now: number,
+    opts: { fetchedAtHeartbeatSeconds?: number } = {},
   ): Promise<{ updated: number; expired: number }> {
     if (metas.length === 0) return { updated: 0, expired: 0 };
+    const heartbeat = Math.max(0, Math.floor(opts.fetchedAtHeartbeatSeconds ?? 0));
+    const heartbeatBefore = heartbeat > 0 ? now - heartbeat : now;
     const statements: D1PreparedStatement[] = [];
+    const metaResultIndexes: number[] = [];
     const expiredResultIndexes: number[] = [];
     for (const meta of metas) {
       const effectiveExpired =
         meta.expiredFlag || (meta.expiresAt !== null && meta.expiresAt <= now) ? 1 : 0;
+      metaResultIndexes.push(statements.length);
       statements.push(
         this.db
           .prepare(
@@ -318,7 +328,15 @@ export class Repo {
                expires_at = excluded.expires_at,
                expired_flag = excluded.expired_flag,
                title_note = excluded.title_note,
-               fetched_at = excluded.fetched_at`,
+               fetched_at = excluded.fetched_at
+             WHERE deal_meta.votes_up IS NOT excluded.votes_up
+                OR deal_meta.votes_down IS NOT excluded.votes_down
+                OR deal_meta.comment_count IS NOT excluded.comment_count
+                OR deal_meta.click_count IS NOT excluded.click_count
+                OR deal_meta.expires_at IS NOT excluded.expires_at
+                OR deal_meta.expired_flag IS NOT excluded.expired_flag
+                OR deal_meta.title_note IS NOT excluded.title_note
+                OR deal_meta.fetched_at <= ?`,
           )
           .bind(
             meta.nodeId,
@@ -330,6 +348,7 @@ export class Repo {
             effectiveExpired,
             meta.titleNote.slice(0, 100),
             now,
+            heartbeatBefore,
           ),
       );
       if (effectiveExpired) {
@@ -342,11 +361,15 @@ export class Repo {
       }
     }
     const results = await this.db.batch(statements);
+    let updated = 0;
+    for (const index of metaResultIndexes) {
+      updated += Number(results[index]?.meta?.changes ?? 0);
+    }
     let newlyExpired = 0;
     for (const index of expiredResultIndexes) {
       newlyExpired += Number(results[index]?.meta?.changes ?? 0);
     }
-    return { updated: metas.length, expired: newlyExpired };
+    return { updated, expired: newlyExpired };
   }
 
   /**

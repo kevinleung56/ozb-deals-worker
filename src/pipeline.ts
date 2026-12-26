@@ -53,7 +53,12 @@ export const CYCLE_KV_KEYS = [
   "live_last_ts",
   "rss_sync_state",
   "meta_failure_count",
+  "discovery_swept_at",
 ];
+
+// Even if no deal/meta/classification changed, re-run discovery this often.
+// Covers out-of-band changes such as a merchant unmute or an isolate restart.
+export const DISCOVERY_SWEEP_SECONDS = 300;
 
 function emptySummary(feed = "ok"): CycleSummary {
   return {
@@ -133,10 +138,29 @@ export async function runCycle(
   try {
     const learning = await resolveLearningPhase(repo, config, now);
     await pollLive(env, repo, config, deps, now, summary, log);
-    await refreshDealMetadata(repo, config, deps.fetchImpl, now, summary, log);
+    const metadataChanged = await refreshDealMetadata(
+      repo,
+      config,
+      deps.fetchImpl,
+      now,
+      summary,
+      log,
+    );
     await classifyPending(env, repo, config, deps, now, summary, log, learning);
     await processMaybeRechecks(repo, config, now, summary, log);
-    await processDiscoveryLane(repo, config, now, summary, log);
+    if (config.hotWindowSeconds > 0) {
+      const lastSweep = (await repo.getIntKV("discovery_swept_at")) ?? 0;
+      const shouldScanDiscovery =
+        summary.classified > 0 ||
+        metadataChanged ||
+        lastSweep <= 0 ||
+        now < lastSweep ||
+        now - lastSweep >= DISCOVERY_SWEEP_SECONDS;
+      if (shouldScanDiscovery) {
+        await processDiscoveryLane(repo, config, now, summary, log);
+        await repo.setKV("discovery_swept_at", String(now));
+      }
+    }
     await flushNotifications(repo, config, deps, now, summary, log, learning);
     return summary;
   } finally {

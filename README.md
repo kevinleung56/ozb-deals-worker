@@ -276,10 +276,10 @@ make sure an alarm is armed, and runs a cycle itself only if the poller is unrea
 cycle:
 
 1. Takes a 55 s D1 lock (`cycle_lock`) and prefetches the hot KV keys (`learning_started_at`, `live_last_ts`,
-   `rss_sync_state`, `meta_failure_count`) in one D1 batch, so overlapping cycles (poller, cron fallback, manual
-   `/admin/run`) skip with `feed: "locked"` and cannot double-send while a normal cycle spends one subrequest on lock +
-   KV reads. The lock is released at the end; 55 s is the crash-recovery TTL. `live_last_ts` is only written when the
-   feed cursor actually moves, and `meta_failure_count` is only reset when it was non-zero.
+   `rss_sync_state`, `meta_failure_count`, `discovery_swept_at`) in one D1 batch, so overlapping cycles (poller, cron
+   fallback, manual `/admin/run`) skip with `feed: "locked"` and cannot double-send while a normal cycle spends one
+   subrequest on lock + KV reads. The lock is released at the end; 55 s is the crash-recovery TTL. `live_last_ts` is
+   only written when the feed cursor actually moves, and `meta_failure_count` is only reset when it was non-zero.
 2. Fetches `LIVE_URL?last=<live_last_ts>` (first run uses `now - INITIAL_LOOKBACK_SECONDS`) and upserts `type=Deal`,
    `action=Post` records into `deals` in one D1 batch. Existing rows are left untouched.
 3. For up to `MAX_CLASSIFY_PER_CYCLE` unclassified deals, after checking the UTC-day budget (`MAX_CLASSIFY_PER_DAY`
@@ -299,9 +299,10 @@ cycle:
    near-matches a recent verdict (`VERDICT_CACHE_HOURS`, same store, not materially cheaper, and classified after the
    latest feedback/preference/mute change) reuses that verdict without an AI call or `classifier_calls` row.
 4. Runs the community-hot discovery lane (`src/discovery.ts`) for classified, un-notified deals posted inside
-   `HOT_WINDOW_MINUTES` with fresh metadata. Any deal meeting a hot condition is queued (or marked `suppressed` with a
-   `hot discovery: …` reason if the duplicate or new-low price gate blocks it); the lane never bypasses muted stores,
-   quiet hours or the daily cap.
+   `HOT_WINDOW_MINUTES` with fresh metadata. The candidate scan is skipped on idle cycles and only runs after a new
+   classification or a metadata change (with a 5-minute sweep as a safety net for out-of-band changes like an unmute).
+   Any deal meeting a hot condition is queued (or marked `suppressed` with a `hot discovery: …` reason if the duplicate
+   or new-low price gate blocks it); the lane never bypasses muted stores, quiet hours or the daily cap.
 5. Flushes due `notifications` using one joined query for context: enforces the rolling-24 h push cap (over-cap alerts
    are marked `suppressed`), re-checks deal expiry, sends via Telegram, retries failures with backoff, and marks
    permanently failed after `MAX_PUSH_ATTEMPTS`. During the learning phase alerts carry the onboarding hint. During
@@ -314,8 +315,10 @@ cycle:
   un-notified deal is still inside the community-hot window, the Worker fetches `RSS_URL` (`/deals/feed`, conditional
   ETag/Last-Modified) and upserts the latest snapshot into `deal_meta` (votes up/down, comments, clicks, expiry,
   expired/out-of-stock flag, `title_note`, `fetched_at`). The hot-window refresh is throttled by
-  `META_REFRESH_MIN_SECONDS` (60 s) and stops once the deal gets a notification or leaves the window. Only changed feeds
-  are parsed; failures are logged and never block alerts. Missing expiry is stored as `NULL` (unknown).
+  `META_REFRESH_MIN_SECONDS` (60 s) and stops once the deal gets a notification or leaves the window. Rows are only
+  written when a value actually changed; unchanged rows refresh `fetched_at` on a heartbeat at half
+  `META_MAX_AGE_SECONDS` so they stay fresh without 30 row writes every minute. Only changed feeds are parsed; failures
+  are logged and never block alerts. Missing expiry is stored as `NULL` (unknown).
 - **Community-hot discovery lane:** `src/discovery.ts` evaluates hot candidates after classification and records
   queued/suppressed notifications with the same duplicate, new-low price gate, quiet-hours and daily-cap rules as
   normal alerts. Queued alerts include a `discovery` block in `notifications.alert_context`, rendered as a
@@ -455,7 +458,7 @@ public repo and restore either via Time Travel or by importing the SQL into a fr
 cp .dev.vars.example .dev.vars      # fill in test values
 npm run db:migrate:local            # applies migrations to .cloudflare/state
 npm run dev                         # http://localhost:8787
-npm test                            # 177 unit/integration tests (vitest + in-memory D1 shim)
+npm test                            # 179 unit/integration tests (vitest + in-memory D1 shim)
 npm run lint                        # ESLint (flat config, typescript-eslint)
 npm run format:check                # Prettier check (npm run format to fix)
 npm run typecheck

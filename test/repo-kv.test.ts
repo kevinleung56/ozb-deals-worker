@@ -64,4 +64,53 @@ describe("cycle KV batching", () => {
     expect(changed.summary.feed).toBe("ok");
     expect(changed.subrequests).toBe(unchanged.subrequests + 1);
   });
+
+  it("skips unchanged metadata writes and refreshes fetched_at on a heartbeat", async () => {
+    const db = new MemoryD1();
+    const repo = new Repo(db.asD1());
+    const now = 1_800_000_000;
+    const meta = {
+      nodeId: 7001,
+      votesUp: 1,
+      votesDown: 0,
+      commentCount: 2,
+      clickCount: 3,
+      expiresAt: null,
+      expiredFlag: false,
+      titleNote: "",
+    };
+    expect(await repo.upsertDealMetadata([meta], now)).toEqual({ updated: 1, expired: 0 });
+    db.subrequests = 0;
+    expect(
+      await repo.upsertDealMetadata([meta], now + 30, { fetchedAtHeartbeatSeconds: 300 }),
+    ).toEqual({ updated: 0, expired: 0 });
+    expect(db.subrequests).toBe(1);
+    expect(
+      await db
+        .prepare("SELECT votes_up, fetched_at FROM deal_meta WHERE node_id = 7001")
+        .first<{ votes_up: number; fetched_at: number }>(),
+    ).toEqual({ votes_up: 1, fetched_at: now });
+
+    expect(
+      await repo.upsertDealMetadata([{ ...meta, votesUp: 2 }], now + 40, {
+        fetchedAtHeartbeatSeconds: 300,
+      }),
+    ).toEqual({ updated: 1, expired: 0 });
+    expect(
+      await db
+        .prepare("SELECT votes_up, fetched_at FROM deal_meta WHERE node_id = 7001")
+        .first<{ votes_up: number; fetched_at: number }>(),
+    ).toEqual({ votes_up: 2, fetched_at: now + 40 });
+
+    expect(
+      await repo.upsertDealMetadata([{ ...meta, votesUp: 2 }], now + 400, {
+        fetchedAtHeartbeatSeconds: 300,
+      }),
+    ).toEqual({ updated: 1, expired: 0 });
+    expect(
+      await db
+        .prepare("SELECT fetched_at FROM deal_meta WHERE node_id = 7001")
+        .first<{ fetched_at: number }>(),
+    ).toEqual({ fetched_at: now + 400 });
+  });
 });
