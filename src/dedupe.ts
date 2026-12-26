@@ -203,7 +203,7 @@ export function titleSimilarity(titleA: string, titleB: string): number {
   return shared / union;
 }
 
-function sameStore(a: string, b: string): boolean {
+export function sameStore(a: string, b: string): boolean {
   const ka = merchantKey(a);
   const kb = merchantKey(b);
   // Unknown stores stay comparable (e.g. titles using "via Store" don't parse a merchant).

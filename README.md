@@ -233,6 +233,7 @@ Edit the `worker.env` bindings in `cloudflare.config.ts` (re-deploy with `npx cf
 | `HOT_MIN_COMMENTS` | `10` | Comments needed (with `HOT_COMMENT_NET_VOTES`) inside `HOT_FAST_MINUTES` |
 | `HOT_CONTROVERSIAL_RATIO` | `0.4` | Downvote/upvote ratio at or above which a hot alert is labelled controversial (0–1) |
 | `DUPLICATE_WINDOW_HOURS` | `6` | Suppress a near-duplicate of an alert sent/queued in this many hours (0 disables, max 168) |
+| `VERDICT_CACHE_HOURS` | `24` | Reuse a recent near-identical-title verdict (same store, not ≥5% cheaper, no newer shopper signal) instead of calling AI (0 disables, max 720) |
 | `PRICE_HISTORY_DAYS` | `90` | Days a product's lowest-seen price gates repeat alerts (0 disables price history/gate) |
 | `MAYBE_RECHECK_SECONDS` | `1800` | Delay before a `maybe` verdict gets one community second-pass (0 disables; promotes when votes-up ≥5 and net score ≥5 with fresh metadata) |
 | `CLASSIFY_CONCURRENCY` | `3` | Concurrent AI classification calls per chunk (1–3; results still applied in row order) |
@@ -243,6 +244,7 @@ Edit the `worker.env` bindings in `cloudflare.config.ts` (re-deploy with `npx cf
 | `RETENTION_CALLS_DAYS` | `30` | Delete old classifier_calls for classified deals (0 disables) |
 | `RETENTION_NOTIFICATIONS_DAYS` | `90` | Delete old terminal notifications (0 disables) |
 | `RETENTION_META_DAYS` | `30` | Delete old deal_meta rows without pending alerts (0 disables) |
+| `RETENTION_DEALS_DAYS` | `90` | Delete old deals and their orphaned classifications (pending notifications/rechecks exempt; 0 disables) |
 | `PUBLIC_BASE_URL` | `https://ozb-deals.<subdomain>.workers.dev` | Public Worker origin used for webhook auto-registration; empty disables webhook health checks |
 | `WEBHOOK_CHECK_INTERVAL_SECONDS` | `300` | How often the cron heartbeat checks/re-registers the Telegram webhook (0 disables, max 3600) |
 | `HEALTH_ALERT_COOLDOWN_SECONDS` | `3600` | Minimum gap between repeated admin health alerts for the same problem (60–86400) |
@@ -289,7 +291,11 @@ cycle:
    (`classifier_calls` failure count orders the queue), so one bad title cannot block other deals. After 2 consecutive
    classifier errors the cycle stops classifying early (likely outage/quota), and retries next cycle. Alert-worthy
    deals are checked against near-duplicate suppression and the product new-low price gate (see below) before being
-   queued.
+   queued. Unclassified work is found via the `deals.classified` flag and the partial index
+   `idx_deals_pending_classification`, and `needsDealMetaRefresh` uses the same pending index plus the
+   `idx_deals_effective_posted` expression index instead of scanning the deals table. Before calling AI, a deal that
+   near-matches a recent verdict (`VERDICT_CACHE_HOURS`, same store, not materially cheaper, and classified after the
+   latest feedback/preference/mute change) reuses that verdict without an AI call or `classifier_calls` row.
 4. Runs the community-hot discovery lane (`src/discovery.ts`) for classified, un-notified deals posted inside
    `HOT_WINDOW_MINUTES` with fresh metadata. Any deal meeting a hot condition is queued (or marked `suppressed` with a
    `hot discovery: …` reason if the duplicate or new-low price gate blocks it); the lane never bypasses muted stores,
@@ -327,8 +333,9 @@ cycle:
   increments. Suppressed/ignored observations still update `last_seen`/`observations` but a price-gated suppressed alert
   does not move the lowest-seen baseline (so gradual drops can trigger a real new low). Missing price/key bypasses the
   gate. `PRICE_HISTORY_DAYS` bounds how long a baseline lives.
-- **Retention:** once per local day the cron heartbeat runs bounded deletes (LIMIT 500/table): old `classifier_calls`
-  for already-classified deals (30 d), terminal notifications (90 d), `deal_meta` (30 d, pending alerts exempt), and
+- **Retention:** once per local day the cron heartbeat runs bounded deletes (LIMIT 500/table): old `deals` and their
+  orphaned `classifications` (90 d, pending notifications/rechecks exempt), old `classifier_calls` for
+  classified/deleted deals (30 d), terminal notifications (90 d), `deal_meta` (30 d, pending alerts exempt), and
   `product_prices` (90 d). Pending notifications, unclassified deals' calls, and all feedback/preferences/mutes are
   never pruned.
 
@@ -446,7 +453,7 @@ public repo and restore either via Time Travel or by importing the SQL into a fr
 cp .dev.vars.example .dev.vars      # fill in test values
 npm run db:migrate:local            # applies migrations to .cloudflare/state
 npm run dev                         # http://localhost:8787
-npm test                            # 168 unit/integration tests (vitest + in-memory D1 shim)
+npm test                            # 175 unit/integration tests (vitest + in-memory D1 shim)
 npm run lint                        # ESLint (flat config, typescript-eslint)
 npm run format:check                # Prettier check (npm run format to fix)
 npm run typecheck
@@ -503,6 +510,7 @@ src/classifier.ts          Prompt, JSON schema, Workers AI call, parsing, should
 src/learning.ts            Learned notes, learning-phase state + prompt shopper state
 src/discovery.ts           Community-hot evaluation, labelling and discovery-lane queueing
 src/dedupe.ts              Near-duplicate alert detection (title fingerprint + store check)
+src/verdict-cache.ts       Near-identical repost verdict reuse (recent classifications)
 src/rss.ts                 /deals/feed parser + conditional fetcher (votes/comments/expiry)
 src/pricing.ts             Product key + price-in-cents helpers (new-low gate)
 src/meta-sync.ts           On-demand RSS metadata sync (health/retention hooks)
@@ -518,7 +526,7 @@ src/telegram.ts            Alert HTML/keyboard, callback parsing, Bot API client
 src/bot.ts                 Webhook update handling: owner check, feedback buttons, commands
 src/config.ts, src/types.ts, src/util.ts
 test/                      Vitest suites with in-memory D1, fake AI/Telegram
-.github/workflows/ci.yml   GitHub Actions: npm ci, typecheck, tests on push/PR
+.github/workflows/ci.yml   GitHub Actions: npm ci, lint/format/typecheck, tests, cf build + deploy --prebuilt --dry-run on push/PR
 ```
 
 ## Security notes
@@ -533,6 +541,5 @@ test/                      Vitest suites with in-memory D1, fake AI/Telegram
 
 ## Possible next steps
 
-- **Verdict cache:** `classifications` already stores every verdict; a future option could reuse near-identical deals.
 - **Persistent activity log:** Telegram `callback_query` + commands are handled per update; a rolling chat log is optional.
 - **More model control:** per-category thresholds or quiet hours if alerts get noisy.

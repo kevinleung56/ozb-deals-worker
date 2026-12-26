@@ -17,10 +17,11 @@ import type { CommunityContext } from "./rss";
 import { refreshDealMetadata } from "./meta-sync";
 import { processMaybeRechecks } from "./maybe-recheck";
 import { priceGateAllows } from "./price-gate";
-import { Repo, type ProductPrice } from "./repo";
+import { Repo, type CachedVerdict, type ProductPrice } from "./repo";
 import { TelegramClient } from "./telegram";
 import type { ClassificationResult, CycleSummary, DealRow, Env } from "./types";
 import { extractMerchant, merchantKey } from "./util";
+import { findCachedVerdict } from "./verdict-cache";
 
 export type LogLevel = "info" | "warn" | "error";
 export type Logger = (level: LogLevel, message: string, extra?: Record<string, unknown>) => void;
@@ -215,6 +216,12 @@ async function classifyPending(
   if (rowsToProcess.length === 0) return;
 
   const inputs = await repo.loadClassifierInputs(now);
+  let verdictCache: CachedVerdict[] = [];
+  if (config.verdictCacheHours > 0) {
+    const entries = await repo.loadVerdictCache(now - config.verdictCacheHours * 3600);
+    const signalAt = await repo.getLatestShopperSignalAt();
+    verdictCache = signalAt > 0 ? entries.filter((e) => e.classifiedAt > signalAt) : entries;
+  }
   const shopperState = buildShopperState({
     profile: config.profile,
     extraWant: inputs.want,
@@ -271,6 +278,7 @@ async function classifyPending(
     usedFallback: boolean,
     primaryError: string | null,
     community: CommunityContext | null,
+    cached = false,
   ): Promise<void> => {
     const info = rowInfo.get(nodeId);
     const existingPrice = info?.key ? priceState.get(info.key) : undefined;
@@ -314,6 +322,7 @@ async function classifyPending(
       queueNotification: queued,
       suppressedReason,
       contextJson: queued ? alertContext : null,
+      skipCallLog: cached,
       maybeRecheckAt:
         result.verdict === "maybe" && !queued && !config.dryRun && config.maybeRecheckSeconds > 0
           ? now + config.maybeRecheckSeconds
@@ -398,6 +407,7 @@ async function classifyPending(
       duplicate_suppressed: Boolean(suppressedReason) && !priceGated,
       price_gated: priceGated,
       used_fallback: usedFallback,
+      cached,
       latency_ms: result.latencyMs,
       title: row.title.slice(0, 120),
     });
@@ -412,6 +422,7 @@ async function classifyPending(
         merchant: string;
         postedTs: number;
         community: CommunityContext | null;
+        cachedResult: ClassificationResult | null;
       }> = [];
       for (const row of chunk) {
         const nodeId = Number(row.node_id);
@@ -444,13 +455,38 @@ async function classifyPending(
             };
           }
         }
-        work.push({ row, nodeId, merchant, postedTs, community });
+        const cachedEntry =
+          verdictCache.length > 0 ? findCachedVerdict(row.title, merchant, verdictCache) : null;
+        let cachedResult: ClassificationResult | null = null;
+        if (cachedEntry) {
+          const originalRaw = cachedEntry.result.raw;
+          const raw =
+            originalRaw && typeof originalRaw === "object" && !Array.isArray(originalRaw)
+              ? {
+                  ...(originalRaw as Record<string, unknown>),
+                  cached: true,
+                  cached_from_node_id: cachedEntry.nodeId,
+                }
+              : originalRaw;
+          cachedResult = { ...cachedEntry.result, raw };
+        }
+        work.push({ row, nodeId, merchant, postedTs, community, cachedResult });
       }
       if (work.length === 0) continue;
 
       const skipPrimary = fallbackAvailable && primaryFailures >= MAX_PRIMARY_FAILURES;
       const outcomes = await Promise.all(
         work.map(async (item) => {
+          if (item.cachedResult) {
+            return {
+              ok: true as const,
+              item,
+              result: item.cachedResult,
+              usedFallback: false,
+              primaryError: null,
+              cached: true,
+            };
+          }
           try {
             const out = await classifyWithFallback(
               {
@@ -465,7 +501,7 @@ async function classifyPending(
               config.fallbackClassifierModel,
               skipPrimary,
             );
-            return { ok: true as const, item, ...out };
+            return { ok: true as const, item, ...out, cached: false };
           } catch (err) {
             return { ok: false as const, item, error: errorMessage(err) };
           }
@@ -501,6 +537,7 @@ async function classifyPending(
           outcome.usedFallback,
           outcome.primaryError,
           item.community,
+          outcome.cached,
         );
       }
       if (consecutiveErrors >= MAX_CONSECUTIVE_CLASSIFIER_ERRORS) break;

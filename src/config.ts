@@ -33,6 +33,7 @@ export interface AppConfig {
   hotMinComments: number;
   hotControversialRatio: number;
   duplicateWindowHours: number;
+  verdictCacheHours: number;
   publicBaseUrl: string;
   webhookCheckIntervalSeconds: number;
   healthAlertCooldownSeconds: number;
@@ -49,6 +50,7 @@ export interface AppConfig {
   retentionCallsDays: number;
   retentionNotificationsDays: number;
   retentionMetaDays: number;
+  retentionDealsDays: number;
   priceHistoryDays: number;
   maybeRecheckSeconds: number;
   initialLookbackSeconds: number;
@@ -137,6 +139,8 @@ export function loadConfig(env: Env): AppConfig {
     // Suppress near-duplicate alert pushes against alerts sent (or still queued)
     // within this many hours. 0 disables duplicate suppression.
     duplicateWindowHours: clamp(Math.floor(num(env.DUPLICATE_WINDOW_HOURS, 6)), 0, 168),
+    // Reuse recent near-identical-title verdicts instead of calling AI (0 disables).
+    verdictCacheHours: clamp(Math.floor(num(env.VERDICT_CACHE_HOURS, 24)), 0, 720),
     publicBaseUrl: (env.PUBLIC_BASE_URL ?? "").trim().replace(/\/+$/, ""),
     // How often the cron heartbeat checks/re-registers the Telegram webhook (0 disables).
     webhookCheckIntervalSeconds: clamp(
@@ -171,6 +175,7 @@ export function loadConfig(env: Env): AppConfig {
       3650,
     ),
     retentionMetaDays: clamp(Math.floor(num(env.RETENTION_META_DAYS, 30)), 0, 3650),
+    retentionDealsDays: clamp(Math.floor(num(env.RETENTION_DEALS_DAYS, 90)), 0, 3650),
     // Days a product's price baseline is kept (0 disables the price gate/history).
     priceHistoryDays: clamp(Math.floor(num(env.PRICE_HISTORY_DAYS, 90)), 0, 3650),
     // Second pass for `maybe` deals after votes/comments mature (0 disables).

@@ -77,6 +77,14 @@ export interface ProductPrice {
   bestSeenAt: number;
 }
 
+export interface CachedVerdict {
+  nodeId: number;
+  title: string;
+  merchant: string;
+  classifiedAt: number;
+  result: ClassificationResult;
+}
+
 export interface ClassificationDetail {
   nodeId: number;
   title: string;
@@ -246,9 +254,8 @@ export class Repo {
                 m.expires_at AS expires_at, m.expired_flag AS expired_flag,
                 m.title_note AS title_note, m.fetched_at AS meta_fetched_at
          FROM deals d
-         LEFT JOIN classifications c ON c.node_id = d.node_id
          LEFT JOIN deal_meta m ON m.node_id = d.node_id
-         WHERE c.node_id IS NULL AND d.expired = 0
+         WHERE d.classified = 0 AND d.expired = 0
            AND (m.expires_at IS NULL OR m.expires_at > ?)
          ORDER BY (
            SELECT COUNT(*) FROM classifier_calls cc WHERE cc.node_id = d.node_id AND cc.ok = 0
@@ -333,9 +340,8 @@ export class Repo {
       .prepare(
         `SELECT 1 AS x FROM (
            SELECT 1 FROM deals d
-           LEFT JOIN classifications c ON c.node_id = d.node_id
            LEFT JOIN deal_meta m ON m.node_id = d.node_id
-           WHERE c.node_id IS NULL AND d.expired = 0
+           WHERE d.classified = 0 AND d.expired = 0
              AND (m.node_id IS NULL OR m.fetched_at < ?)
            UNION ALL
            SELECT 1 FROM notifications n
@@ -439,6 +445,7 @@ export class Repo {
       notificationsDays: number;
       metaDays: number;
       priceDays?: number;
+      dealsDays?: number;
       batchLimit?: number;
     },
   ): Promise<{
@@ -447,6 +454,8 @@ export class Repo {
     meta: number;
     prices: number;
     maybe: number;
+    deals: number;
+    classifications: number;
   }> {
     const limit = opts.batchLimit ?? 500;
     const statements: D1PreparedStatement[] = [];
@@ -454,7 +463,43 @@ export class Repo {
     const notesCutoff = now - opts.notificationsDays * 86_400;
     const metaCutoff = now - opts.metaDays * 86_400;
     const priceCutoff = now - (opts.priceDays ?? 0) * 86_400;
-    const order: Array<"calls" | "notifications" | "meta" | "prices" | "maybe"> = [];
+    const dealsCutoff = now - (opts.dealsDays ?? 0) * 86_400;
+    const order: Array<
+      "deals" | "classifications" | "calls" | "notifications" | "meta" | "prices" | "maybe"
+    > = [];
+    if ((opts.dealsDays ?? 0) > 0) {
+      order.push("deals");
+      statements.push(
+        this.db
+          .prepare(
+            `DELETE FROM deals WHERE node_id IN (
+               SELECT d.node_id FROM deals d
+               WHERE COALESCE(d.posted_ts, d.first_seen_at) < ?
+                 AND NOT EXISTS (
+                   SELECT 1 FROM notifications n WHERE n.node_id = d.node_id AND n.status = 'pending'
+                 )
+                 AND NOT EXISTS (
+                   SELECT 1 FROM maybe_rechecks r WHERE r.node_id = d.node_id AND r.status = 'pending'
+                 )
+               LIMIT ?
+             )`,
+          )
+          .bind(dealsCutoff, limit),
+      );
+      order.push("classifications");
+      statements.push(
+        this.db
+          .prepare(
+            `DELETE FROM classifications WHERE node_id IN (
+               SELECT c.node_id FROM classifications c
+               WHERE c.classified_at < ?
+                 AND NOT EXISTS (SELECT 1 FROM deals d WHERE d.node_id = c.node_id)
+               LIMIT ?
+             )`,
+          )
+          .bind(dealsCutoff, limit),
+      );
+    }
     if (opts.callsDays > 0) {
       order.push("calls");
       statements.push(
@@ -465,6 +510,8 @@ export class Repo {
                WHERE cc.called_at < ?
                  AND (cc.node_id IS NULL OR EXISTS (
                    SELECT 1 FROM classifications c WHERE c.node_id = cc.node_id
+                 ) OR NOT EXISTS (
+                   SELECT 1 FROM deals d WHERE d.node_id = cc.node_id
                  ))
                LIMIT ?
              )`,
@@ -528,7 +575,15 @@ export class Repo {
           .bind(metaCutoff, limit),
       );
     }
-    const result = { calls: 0, notifications: 0, meta: 0, prices: 0, maybe: 0 };
+    const result = {
+      calls: 0,
+      notifications: 0,
+      meta: 0,
+      prices: 0,
+      maybe: 0,
+      deals: 0,
+      classifications: 0,
+    };
     if (statements.length === 0) return result;
     const results = await this.db.batch(statements);
     order.forEach((name, i) => {
@@ -583,7 +638,16 @@ export class Repo {
     result: ClassificationResult,
     now: number,
   ): Promise<void> {
-    await this.classificationStatement(nodeId, result, now).run();
+    await this.db.batch([
+      this.classificationStatement(nodeId, result, now),
+      this.markDealClassifiedStatement(nodeId),
+    ]);
+  }
+
+  private markDealClassifiedStatement(nodeId: number): D1PreparedStatement {
+    return this.db
+      .prepare("UPDATE deals SET classified = 1 WHERE node_id = ? AND classified <> 1")
+      .bind(nodeId);
   }
 
   private classifierCallStatement(
@@ -612,14 +676,16 @@ export class Repo {
   }
 
   async markStale(nodeId: number, now: number): Promise<void> {
-    await this.db
-      .prepare(
-        `INSERT INTO classifications (node_id, verdict, model, classified_at)
-         VALUES (?, 'stale', 'age_filter', ?)
-         ON CONFLICT(node_id) DO NOTHING`,
-      )
-      .bind(nodeId, now)
-      .run();
+    await this.db.batch([
+      this.db
+        .prepare(
+          `INSERT INTO classifications (node_id, verdict, model, classified_at)
+           VALUES (?, 'stale', 'age_filter', ?)
+           ON CONFLICT(node_id) DO NOTHING`,
+        )
+        .bind(nodeId, now),
+      this.markDealClassifiedStatement(nodeId),
+    ]);
   }
 
   /** Successful AI classifications since a timestamp (UTC-day budget guard). */
@@ -703,6 +769,7 @@ export class Repo {
         null,
       ),
       this.classificationStatement(nodeId, result, now),
+      this.markDealClassifiedStatement(nodeId),
     ];
     if (queueNotification)
       statements.push(this.enqueueNotificationStatement(nodeId, now, contextJson));
@@ -1226,6 +1293,81 @@ export class Repo {
    * Everything the classifier prompt needs (prefs, feedback examples, learned
    * notes, muted keys) loaded in one D1 batch = one subrequest.
    */
+  /**
+   * Recent real (non-filter) verdicts joined with their deal titles for
+   * near-identical-title reuse. Only rows newer than the shopper's latest
+   * signal are eligible (callers filter with getLatestShopperSignalAt).
+   */
+  async loadVerdictCache(sinceTs: number, limit = 250): Promise<CachedVerdict[]> {
+    const res = await this.db
+      .prepare(
+        `SELECT c.node_id AS node_id, c.verdict AS verdict,
+                c.verdict_confidence AS verdict_confidence,
+                c.category AS category, c.match_score AS match_score,
+                c.model AS model, c.raw AS raw, c.classified_at AS classified_at,
+                d.title AS title, d.merchant AS merchant
+         FROM classifications c
+         JOIN deals d ON d.node_id = c.node_id
+         WHERE c.classified_at >= ?
+           AND c.verdict IN ('alert', 'maybe', 'ignore')
+           AND c.model NOT IN ('age_filter', 'mute_filter')
+         ORDER BY c.classified_at DESC
+         LIMIT ?`,
+      )
+      .bind(sinceTs, limit)
+      .all<{
+        node_id: number;
+        verdict: Verdict;
+        verdict_confidence: number;
+        category: string;
+        match_score: number;
+        model: string;
+        raw: string;
+        classified_at: number;
+        title: string;
+        merchant: string;
+      }>();
+    return (res.results ?? []).map((row) => {
+      let raw: unknown;
+      try {
+        raw = row.raw ? JSON.parse(row.raw) : null;
+      } catch {
+        raw = null;
+      }
+      return {
+        nodeId: Number(row.node_id),
+        title: row.title ?? "",
+        merchant: row.merchant ?? "",
+        classifiedAt: Number(row.classified_at ?? 0),
+        result: {
+          verdict: row.verdict,
+          confidence: Number(row.verdict_confidence ?? 0),
+          matchScore: Number(row.match_score ?? 0),
+          category: row.category || "other",
+          model: row.model || "",
+          latencyMs: 0,
+          inputTokens: 0,
+          outputTokens: 0,
+          raw,
+        },
+      };
+    });
+  }
+
+  /** Latest time the shopper changed feedback, preferences or mutes. */
+  async getLatestShopperSignalAt(): Promise<number> {
+    const row = await this.db
+      .prepare(
+        `SELECT MAX(ts) AS ts FROM (
+           SELECT MAX(created_at) AS ts FROM feedback
+           UNION ALL SELECT MAX(created_at) FROM preferences
+           UNION ALL SELECT MAX(created_at) FROM mutes
+         )`,
+      )
+      .first<{ ts: number | null }>();
+    return Number(row?.ts ?? 0);
+  }
+
   async loadClassifierInputs(
     now: number,
     exampleLimit = 4,
@@ -1441,6 +1583,7 @@ export class Repo {
       queueNotification: boolean;
       suppressedReason?: string | null;
       contextJson?: string | null;
+      skipCallLog?: boolean;
       maybeRecheckAt?: number | null;
       maybeInfo?: {
         productKey?: string | null;
@@ -1453,17 +1596,22 @@ export class Repo {
   ): Promise<void> {
     const statements: D1PreparedStatement[] = [];
     for (const o of outcomes) {
+      if (!o.skipCallLog) {
+        statements.push(
+          this.classifierCallStatement(
+            o.nodeId,
+            o.now,
+            true,
+            o.call.latencyMs,
+            o.call.inputTokens,
+            o.call.outputTokens,
+            null,
+          ),
+        );
+      }
       statements.push(
-        this.classifierCallStatement(
-          o.nodeId,
-          o.now,
-          true,
-          o.call.latencyMs,
-          o.call.inputTokens,
-          o.call.outputTokens,
-          null,
-        ),
         this.classificationStatement(o.nodeId, o.result, o.now),
+        this.markDealClassifiedStatement(o.nodeId),
       );
       if (o.queueNotification) {
         statements.push(this.enqueueNotificationStatement(o.nodeId, o.now, o.contextJson ?? null));
@@ -1704,9 +1852,7 @@ export class Repo {
     return {
       deals_total: await scalar("SELECT COUNT(*) AS n FROM deals"),
       unclassified: await scalar(
-        `SELECT COUNT(*) AS n FROM deals d
-         LEFT JOIN classifications c ON c.node_id = d.node_id
-         WHERE c.node_id IS NULL AND d.expired = 0`,
+        "SELECT COUNT(*) AS n FROM deals WHERE classified = 0 AND expired = 0",
       ),
       verdicts,
       notifications,

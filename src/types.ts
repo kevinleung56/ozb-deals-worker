@@ -22,6 +22,7 @@ export interface Env {
   HOT_MIN_COMMENTS?: string;
   HOT_CONTROVERSIAL_RATIO?: string;
   DUPLICATE_WINDOW_HOURS?: string;
+  VERDICT_CACHE_HOURS?: string;
   PUBLIC_BASE_URL?: string;
   WEBHOOK_CHECK_INTERVAL_SECONDS?: string;
   HEALTH_ALERT_COOLDOWN_SECONDS?: string;
@@ -37,6 +38,7 @@ export interface Env {
   RETENTION_CALLS_DAYS?: string;
   RETENTION_NOTIFICATIONS_DAYS?: string;
   RETENTION_META_DAYS?: string;
+  RETENTION_DEALS_DAYS?: string;
   PRICE_HISTORY_DAYS?: string;
   MAYBE_RECHECK_SECONDS?: string;
   MAX_ALERT_AGE_SECONDS?: string;

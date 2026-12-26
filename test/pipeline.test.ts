@@ -449,7 +449,11 @@ describe("runCycle", () => {
   it("uses ignored listings as the product price baseline", async () => {
     const { env } = setup();
     const now = 1_800_000_000;
-    const config = makeConfig({ duplicateWindowHours: 0, maxAlertAgeSeconds: 1_000_000 });
+    const config = makeConfig({
+      duplicateWindowHours: 0,
+      maxAlertAgeSeconds: 1_000_000,
+      verdictCacheHours: 0,
+    });
     const telegram = new FakeTelegram();
     let verdict: "ignore" | "alert" = "ignore";
     const ai: AiRunner = async () => ({
@@ -1717,5 +1721,118 @@ describe("community-hot discovery lane", () => {
     expect(quietSummary).toMatchObject({ discovery_queued: 1, notifications_sent: 0 });
     expect(quietTelegram.sentAlerts).toHaveLength(0);
     expect(await repo.listMutes(now)).toEqual([]);
+  });
+
+  it("reuses a recent near-identical classification instead of calling AI", async () => {
+    const { db, repo, env } = setup();
+    const now = 1_800_000_000;
+    await repo.upsertLiveDeal(
+      liveRecord(9701, "Samsung 990 Pro 2TB SSD $149 @ Amazon AU", now - 4000),
+      now - 4000,
+    );
+    await repo.saveClassification(
+      9701,
+      okResult("alert", 0.92, 4, "electronics") as never,
+      now - 3500,
+    );
+    const { impl } = feedFetch({
+      timestamp: now - 5,
+      records: [rawDeal(9702, "Samsung 990 Pro 2TB SSD $149 @ Amazon AU", now - 10)],
+    });
+    let aiCalls = 0;
+    const ai: AiRunner = async () => {
+      aiCalls += 1;
+      return {
+        response: JSON.stringify({
+          verdict: "ignore",
+          confidence: 1,
+          match: 0,
+          category: "other",
+        }),
+      };
+    };
+    const telegram = new FakeTelegram();
+    const config = makeConfig({ learningPhaseDays: 0, priceHistoryDays: 0 });
+    const summary = await runCycle(env, now, depsWith(impl, ai, telegram, config));
+    expect(summary).toMatchObject({ classified: 1, alerts_queued: 1, notifications_sent: 1 });
+    expect(aiCalls).toBe(0);
+    expect(telegram.sentAlerts).toHaveLength(1);
+    expect(telegram.sentAlerts[0].ctx).toMatchObject({ nodeId: 9702, verdict: "alert" });
+    const calls = await db.prepare("SELECT COUNT(*) AS n FROM classifier_calls").first<{
+      n: number;
+    }>();
+    expect(calls?.n).toBe(0);
+    const deal = await db
+      .prepare("SELECT classified FROM deals WHERE node_id = ?")
+      .bind(9702)
+      .first<{ classified: number }>();
+    expect(deal?.classified).toBe(1);
+  });
+
+  it("does not reuse a cached verdict after a newer shopper signal", async () => {
+    const { repo, env } = setup();
+    const now = 1_800_000_000;
+    await repo.upsertLiveDeal(
+      liveRecord(9711, "Samsung 990 Pro 2TB SSD $149 @ Amazon AU", now - 4000),
+      now - 4000,
+    );
+    await repo.saveClassification(
+      9711,
+      okResult("alert", 0.92, 4, "electronics") as never,
+      now - 3500,
+    );
+    await repo.upsertFeedback(9711, "nope", now - 1000);
+    const { impl } = feedFetch({
+      timestamp: now - 5,
+      records: [rawDeal(9712, "Samsung 990 Pro 2TB SSD $149 @ Amazon AU", now - 10)],
+    });
+    let aiCalls = 0;
+    const ai: AiRunner = async () => {
+      aiCalls += 1;
+      return {
+        response: JSON.stringify({
+          verdict: "ignore",
+          confidence: 1,
+          match: 0,
+          category: "electronics",
+        }),
+      };
+    };
+    const summary = await runCycle(env, now, depsWith(impl, ai, new FakeTelegram(), makeConfig()));
+    expect(summary).toMatchObject({ classified: 1, alerts_queued: 0 });
+    expect(aiCalls).toBe(1);
+  });
+
+  it("reclassifies a materially cheaper repost instead of reusing the cached verdict", async () => {
+    const { repo, env } = setup();
+    const now = 1_800_000_000;
+    await repo.upsertLiveDeal(
+      liveRecord(9721, "Samsung 990 Pro 2TB SSD $149 @ Amazon AU", now - 4000),
+      now - 4000,
+    );
+    await repo.saveClassification(
+      9721,
+      okResult("ignore", 0.9, 0, "electronics") as never,
+      now - 3500,
+    );
+    const { impl } = feedFetch({
+      timestamp: now - 5,
+      records: [rawDeal(9722, "Samsung 990 Pro 2TB SSD $139 @ Amazon AU", now - 10)],
+    });
+    let aiCalls = 0;
+    const ai: AiRunner = async () => {
+      aiCalls += 1;
+      return {
+        response: JSON.stringify({
+          verdict: "ignore",
+          confidence: 1,
+          match: 0,
+          category: "electronics",
+        }),
+      };
+    };
+    const summary = await runCycle(env, now, depsWith(impl, ai, new FakeTelegram(), makeConfig()));
+    expect(summary).toMatchObject({ classified: 1 });
+    expect(aiCalls).toBe(1);
   });
 });

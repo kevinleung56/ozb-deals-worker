@@ -71,7 +71,15 @@ describe("runRetention", () => {
       metaDays: 30,
       batchLimit: 500,
     });
-    expect(res).toEqual({ calls: 1, notifications: 1, meta: 2, prices: 0, maybe: 0 });
+    expect(res).toEqual({
+      calls: 1,
+      notifications: 1,
+      meta: 2,
+      prices: 0,
+      maybe: 0,
+      deals: 0,
+      classifications: 0,
+    });
 
     const calls = await db
       .prepare("SELECT node_id FROM classifier_calls ORDER BY node_id")
@@ -87,5 +95,76 @@ describe("runRetention", () => {
     expect(meta.results.map((r) => r.node_id)).toEqual([3]);
     expect((await repo.listPreferences()).want).toEqual(["Monitors"]);
     expect((await repo.getFeedback(2))?.signal).toBe("like");
+  });
+
+  it("prunes old deals and orphaned classifications, keeping pending and recent work", async () => {
+    const db = new MemoryD1();
+    const repo = new Repo(db.asD1());
+    const now = 2_000_000_000;
+    const old = now - 120 * 86_400;
+
+    // Node 10: old classified deal with no pending work -> deal + classification deleted.
+    await seedDeal(repo, 10, old);
+    await repo.saveClassification(10, RESULT, old);
+    // Node 11: old deal with a pending notification -> kept.
+    await seedDeal(repo, 11, old);
+    await repo.saveClassification(11, RESULT, old);
+    await repo.enqueueNotification(11, old);
+    // Node 12: old deal with a pending maybe recheck -> kept.
+    await seedDeal(repo, 12, old);
+    await repo.saveClassification(12, RESULT, old);
+    await db
+      .prepare(
+        "INSERT INTO maybe_rechecks (node_id, created_at, recheck_at, status) VALUES (12, ?, ?, 'pending')",
+      )
+      .bind(old, now + 600)
+      .run();
+    // Node 13: recent deal -> kept.
+    await seedDeal(repo, 13, now - 10 * 86_400);
+    await repo.saveClassification(13, RESULT, now - 10 * 86_400);
+    // Node 14: old unclassified deal with a failed call and no pending work -> deal + call deleted.
+    await repo.upsertLiveDeal(
+      {
+        nodeId: 14,
+        title: "Old failed deal $5 @ Store",
+        permalink: "https://www.ozbargain.com.au/node/14",
+        dealType: "Deal",
+        action: "Post",
+        postedTs: old,
+        author: "",
+      },
+      old,
+    );
+    await repo.recordClassifierCall(14, old, false, null, null, null, "err");
+    await repo.upsertFeedback(10, "like", old);
+    await repo.addPreference("want", "SSDs", old);
+
+    const res = await repo.runRetention(now, {
+      callsDays: 30,
+      notificationsDays: 90,
+      metaDays: 30,
+      dealsDays: 90,
+    });
+    expect(res).toEqual({
+      calls: 1,
+      notifications: 0,
+      meta: 0,
+      prices: 0,
+      maybe: 0,
+      deals: 2,
+      classifications: 1,
+    });
+    const deals = await db.prepare("SELECT node_id FROM deals ORDER BY node_id").all();
+    expect(deals.results.map((r) => (r as { node_id: number }).node_id)).toEqual([11, 12, 13]);
+    const classifications = await db
+      .prepare("SELECT node_id FROM classifications ORDER BY node_id")
+      .all();
+    expect(classifications.results.map((r) => (r as { node_id: number }).node_id)).toEqual([
+      11, 12, 13,
+    ]);
+    const calls = await db.prepare("SELECT node_id FROM classifier_calls").all();
+    expect(calls.results).toEqual([]);
+    expect((await repo.getFeedback(10))?.signal).toBe("like");
+    expect((await repo.listPreferences()).want).toEqual(["SSDs"]);
   });
 });
