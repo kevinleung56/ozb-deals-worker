@@ -351,8 +351,9 @@ cycle:
   D1 batch per cycle. The Telegram `/` command menu auto-syncs when `BOT_COMMANDS` changes (hash stored in KV), in
   addition to `POST /admin/telegram-commands` and webhook-repair sync.
 - **Deploy workflow:** `.github/workflows/deploy.yml` is a manual `workflow_dispatch` that runs lint/format/typecheck/
-  tests, applies remote D1 migrations and deploys using repository secrets `CLOUDFLARE_API_TOKEN` and
-  `CLOUDFLARE_ACCOUNT_ID`. Add those secrets in GitHub before dispatching; manual `npx wrangler deploy` still works.
+  tests, exports a pre-deploy D1 backup as a 30-day workflow artifact, applies remote D1 migrations and deploys using
+  repository secrets `CLOUDFLARE_API_TOKEN` and `CLOUDFLARE_ACCOUNT_ID`. Add those secrets in GitHub before dispatching;
+  manual `npx wrangler deploy` still works.
 
 Every cycle logs one JSON summary (visible with `npx wrangler tail`) such as
 `{"msg":"cycle complete","source":"poller","feed":"ok","new_deals":3,"classified":3,"alerts_queued":1,"duplicates_suppressed":0,...,"notifications_sent":1}`.
