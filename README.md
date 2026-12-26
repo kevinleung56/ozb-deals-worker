@@ -271,11 +271,9 @@ If `ADMIN_KEY` is unset, all `/admin/*` routes return 404.
 ### How a cycle works
 
 The `DealPoller` Durable Object (`src/poller.ts`) holds an alarm. When it fires, it runs one cycle and sets the next
-alarm for `start + POLL_INTERVAL_SECONDS`. The cron job runs every minute only as a watchdog: it prefetches its KV
-keys (`meta_failure_count`, health/digest/retention dates, webhook and command-sync timestamps, retention state and
-cron issue streaks) in one D1 query, calls the poller to make sure an alarm is armed, and runs a cycle itself only if
-the poller is unreachable or the binding is absent. The same prefetched `Repo` cache is reused by the health,
-summary, Telegram command-sync and retention checks. Each cycle:
+alarm for `start + POLL_INTERVAL_SECONDS`. The cron job runs every minute only as a watchdog: it calls the poller to
+make sure an alarm is armed, and runs a cycle itself only if the poller is unreachable or the binding is absent. Each
+cycle:
 
 1. Takes a 55 s D1 lock (`cycle_lock`), prefetches the hot KV keys (`learning_started_at`, `live_last_ts`,
    `rss_sync_state`, `meta_failure_count`, `discovery_swept_at`) and probes whether classification, maybe-rechecks or
@@ -463,7 +461,7 @@ public repo and restore either via Time Travel or by importing the SQL into a fr
 cp .dev.vars.example .dev.vars      # fill in test values
 npm run db:migrate:local            # applies migrations to .cloudflare/state
 npm run dev                         # http://localhost:8787
-npm test                            # 182 unit/integration tests (vitest + in-memory D1 shim)
+npm test                            # 181 unit/integration tests (vitest + in-memory D1 shim)
 npm run lint                        # ESLint (flat config, typescript-eslint)
 npm run format:check                # Prettier check (npm run format to fix)
 npm run typecheck

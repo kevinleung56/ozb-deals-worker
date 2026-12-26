@@ -61,27 +61,10 @@ function pollerStub(env: Env): DurableObjectStub | null {
   return env.POLLER.get(env.POLLER.idFromName(POLLER_INSTANCE_NAME));
 }
 
-// KV keys the once-a-minute cron watchdog reads; prefetched in one query.
-const CRON_KV_KEYS = [
-  "meta_failure_count",
-  "digest_last_failure_at",
-  "retention_last_failure_at",
-  "webhook_checked_at",
-  "telegram_commands_hash",
-  "telegram_commands_synced_at",
-  "digest_sent_date",
-  "weekly_sent_date",
-  "retention_date",
-  "cron_issue_streaks",
-];
-
-async function storedHealthProblems(
-  env: Env,
-  now: number,
-  repo: Repo = new Repo(env.DB),
-): Promise<HealthProblem[]> {
+async function storedHealthProblems(env: Env, now: number): Promise<HealthProblem[]> {
   const problems: HealthProblem[] = [];
   try {
+    const repo = new Repo(env.DB);
     const metaFails = (await repo.getIntKV("meta_failure_count")) ?? 0;
     if (metaFails >= 3) {
       problems.push({
@@ -107,12 +90,8 @@ async function storedHealthProblems(
   return problems;
 }
 
-async function maybeRunRetention(
-  env: Env,
-  config: AppConfig,
-  now: number,
-  repo: Repo = new Repo(env.DB),
-): Promise<void> {
+async function maybeRunRetention(env: Env, config: AppConfig, now: number): Promise<void> {
+  const repo = new Repo(env.DB);
   try {
     const local = localParts(now, config.timeZone);
     if ((await repo.getKV("retention_date")) === local.dateKey) return;
@@ -145,11 +124,6 @@ async function heartbeat(env: Env, now: number): Promise<void> {
   const config = loadConfig(env);
   const repo = new Repo(env.DB);
   const problems: HealthProblem[] = [];
-  try {
-    await repo.prefetchKV(CRON_KV_KEYS);
-  } catch {
-    // per-key reads still fall back to D1 if the prefetch fails
-  }
   try {
     await repo.setKV("last_heartbeat_at", String(now));
   } catch {
@@ -197,13 +171,13 @@ async function heartbeat(env: Env, now: number): Promise<void> {
     }
   }
 
-  problems.push(...(await checkTelegramWebhook(env, config, now, repo)));
-  problems.push(...(await storedHealthProblems(env, now, repo)));
-  await autoSyncTelegramCommands(env, config, now, repo);
+  problems.push(...(await checkTelegramWebhook(env, config, now)));
+  problems.push(...(await storedHealthProblems(env, now)));
+  await autoSyncTelegramCommands(env, config, now);
   if (handled) {
     await sendHealthAlerts(env, config, now, problems);
-    await maybeSendSummaries(env, config, now, repo);
-    await maybeRunRetention(env, config, now, repo);
+    await maybeSendSummaries(env, config, now);
+    await maybeRunRetention(env, config, now);
     return;
   }
 
@@ -257,8 +231,8 @@ async function heartbeat(env: Env, now: number): Promise<void> {
     // counter persistence is best-effort
   }
   await sendHealthAlerts(env, config, now, problems);
-  await maybeSendSummaries(env, config, now, repo);
-  await maybeRunRetention(env, config, now, repo);
+  await maybeSendSummaries(env, config, now);
+  await maybeRunRetention(env, config, now);
 }
 
 async function handleWebhook(request: Request, env: Env, config: AppConfig): Promise<Response> {

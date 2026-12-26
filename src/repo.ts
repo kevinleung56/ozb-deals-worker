@@ -154,26 +154,6 @@ export class Repo {
   }
 
   /**
-   * Prefetch arbitrary KV keys in one D1 query and merge them into the cache.
-   * Later getKV calls for these keys (including absent ones) stay in memory;
-   * setKV/deleteKV keep the cache in sync.
-   */
-  async prefetchKV(keys: string[]): Promise<void> {
-    const unique = [...new Set(keys)];
-    if (unique.length === 0) return;
-    const cache = this.kvPrefetch ?? new Map<string, string | null>();
-    const missing = unique.filter((key) => !cache.has(key));
-    if (missing.length === 0) return;
-    const res = await this.db
-      .prepare(`SELECT key, value FROM kv WHERE key IN (${missing.map(() => "?").join(", ")})`)
-      .bind(...missing)
-      .all<{ key: string; value: string }>();
-    for (const key of missing) cache.set(key, null);
-    for (const row of rowsOf(res)) cache.set(row.key, row.value);
-    this.kvPrefetch = cache;
-  }
-
-  /**
    * Acquire the cycle lock, prefetch hot KV keys and probe queue state in one
    * D1 batch (one subrequest instead of separate reads per untouched stage).
    */

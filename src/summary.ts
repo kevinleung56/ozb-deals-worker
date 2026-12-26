@@ -54,9 +54,9 @@ export async function maybeSendSummaries(
   env: Env,
   config: AppConfig,
   now: number,
-  repo: Repo = new Repo(env.DB),
 ): Promise<string[]> {
   if (!config.telegramBotToken || !config.telegramChatId) return [];
+  const repo = new Repo(env.DB);
   const local = localParts(now, config.timeZone);
   const sent: string[] = [];
 
