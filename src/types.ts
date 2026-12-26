@@ -13,6 +13,14 @@ export interface Env {
   ALERT_MIN_CONFIDENCE?: string;
   MAX_PUSHES_PER_DAY?: string;
   LEARNING_PHASE_DAYS?: string;
+  HOT_WINDOW_MINUTES?: string;
+  HOT_FAST_MINUTES?: string;
+  HOT_MIN_UPVOTES?: string;
+  HOT_FAST_NET_VOTES?: string;
+  HOT_SLOW_NET_VOTES?: string;
+  HOT_COMMENT_NET_VOTES?: string;
+  HOT_MIN_COMMENTS?: string;
+  HOT_CONTROVERSIAL_RATIO?: string;
   DUPLICATE_WINDOW_HOURS?: string;
   PUBLIC_BASE_URL?: string;
   WEBHOOK_CHECK_INTERVAL_SECONDS?: string;
@@ -170,6 +178,7 @@ export interface CycleSummary {
   classify_budget_skipped: number;
   price_gated_suppressed: number;
   maybe_promoted: number;
+  discovery_queued: number;
 }
 
 export interface TelegramUser {

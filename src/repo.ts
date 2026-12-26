@@ -47,6 +47,23 @@ export interface PeriodSummary {
   feedback: { like: number; nope: number; mute: number };
 }
 
+export interface HotDiscoveryCandidate {
+  nodeId: number;
+  title: string;
+  permalink: string;
+  merchant: string;
+  postedTs: number;
+  verdict: Verdict;
+  confidence: number;
+  matchScore: number;
+  category: string;
+  votesUp: number;
+  votesDown: number;
+  commentCount: number;
+  expiresAt: number | null;
+  fetchedAt: number;
+}
+
 export interface ProductPrice {
   productKey: string;
   productLabel: string;
@@ -300,9 +317,18 @@ export class Repo {
     return { updated: metas.length, expired: newlyExpired };
   }
 
-  /** True when unclassified or due-pending deals lack fresh metadata. */
-  async needsDealMetaRefresh(now: number, maxAgeSeconds: number): Promise<boolean> {
+  /**
+   * True when unclassified or due-pending deals lack fresh metadata, or when a
+   * classified deal inside the community-hot window has no notification yet
+   * (so its vote counts keep refreshing until it is pushed or the window ends).
+   */
+  async needsDealMetaRefresh(
+    now: number,
+    maxAgeSeconds: number,
+    hotWindowSeconds = 0,
+  ): Promise<boolean> {
     const staleBefore = now - maxAgeSeconds;
+    const hotWindowStart = now - hotWindowSeconds;
     const row = await this.db
       .prepare(
         `SELECT 1 AS x FROM (
@@ -321,11 +347,90 @@ export class Repo {
            LEFT JOIN deal_meta m ON m.node_id = r.node_id
            WHERE r.status = 'pending' AND r.recheck_at <= ?
              AND (m.node_id IS NULL OR m.fetched_at < ?)
+           UNION ALL
+           SELECT 1 FROM deals d
+           JOIN classifications c ON c.node_id = d.node_id
+           LEFT JOIN notifications n ON n.node_id = d.node_id
+           WHERE n.node_id IS NULL AND d.expired = 0
+             AND COALESCE(d.posted_ts, d.first_seen_at) >= ?
+             AND ? > 0
          ) LIMIT 1`,
       )
-      .bind(staleBefore, now, staleBefore, now, staleBefore)
+      .bind(
+        staleBefore,
+        now,
+        staleBefore,
+        now,
+        staleBefore,
+        hotWindowStart,
+        hotWindowSeconds,
+      )
       .first<{ x: number }>();
     return row !== null;
+  }
+
+  /** Classified, fresh-metadata, un-notified deals still inside the hot window. */
+  async hotDiscoveryCandidates(
+    now: number,
+    windowSeconds: number,
+    maxMetaAgeSeconds: number,
+    limit = 10,
+  ): Promise<HotDiscoveryCandidate[]> {
+    const res = await this.db
+      .prepare(
+        `SELECT d.node_id AS node_id, d.title AS title, d.permalink AS permalink,
+                d.merchant AS merchant, d.posted_ts AS posted_ts,
+                c.verdict AS verdict, c.verdict_confidence AS verdict_confidence,
+                c.match_score AS match_score, c.category AS category,
+                m.votes_up AS votes_up, m.votes_down AS votes_down,
+                m.comment_count AS comment_count, m.expires_at AS expires_at,
+                m.fetched_at AS fetched_at
+         FROM deals d
+         JOIN classifications c ON c.node_id = d.node_id
+         JOIN deal_meta m ON m.node_id = d.node_id
+         LEFT JOIN notifications n ON n.node_id = d.node_id
+         WHERE n.node_id IS NULL
+           AND d.expired = 0
+           AND m.expired_flag = 0
+           AND COALESCE(d.posted_ts, d.first_seen_at) >= ?
+           AND m.fetched_at >= ?
+           AND (m.expires_at IS NULL OR m.expires_at > ?)
+         ORDER BY d.posted_ts DESC, d.node_id DESC
+         LIMIT ?`,
+      )
+      .bind(now - windowSeconds, now - maxMetaAgeSeconds, now, limit)
+      .all<{
+        node_id: number;
+        title: string | null;
+        permalink: string | null;
+        merchant: string | null;
+        posted_ts: number | null;
+        verdict: Verdict;
+        verdict_confidence: number | null;
+        match_score: number | null;
+        category: string | null;
+        votes_up: number | null;
+        votes_down: number | null;
+        comment_count: number | null;
+        expires_at: number | null;
+        fetched_at: number | null;
+      }>();
+    return rowsOf(res).map((row) => ({
+      nodeId: Number(row.node_id),
+      title: row.title ?? "",
+      permalink: row.permalink ?? "",
+      merchant: row.merchant ?? "",
+      postedTs: Number(row.posted_ts ?? 0),
+      verdict: row.verdict,
+      confidence: Number(row.verdict_confidence ?? 0),
+      matchScore: Number(row.match_score ?? 0),
+      category: row.category ?? "",
+      votesUp: Number(row.votes_up ?? 0),
+      votesDown: Number(row.votes_down ?? 0),
+      commentCount: Number(row.comment_count ?? 0),
+      expiresAt: row.expires_at ?? null,
+      fetchedAt: Number(row.fetched_at ?? 0),
+    }));
   }
 
   /** Bounded daily cleanup of operational history; user learning data untouched. */
@@ -617,6 +722,27 @@ export class Repo {
     await this.enqueueNotificationStatement(nodeId, now, contextJson).run();
   }
 
+  /** Queue a discovery-lane notification once; supersede any pending maybe recheck. */
+  async queueDiscoveryNotification(
+    nodeId: number,
+    now: number,
+    contextJson: string,
+  ): Promise<boolean> {
+    const results = await this.db.batch([
+      this.enqueueNotificationStatement(nodeId, now, contextJson),
+      this.db
+        .prepare(
+          "UPDATE maybe_rechecks SET status = 'discovery' WHERE node_id = ? AND status = 'pending'",
+        )
+        .bind(nodeId),
+    ]);
+    return Number(results[0]?.meta?.changes ?? 0) > 0;
+  }
+
+  async suppressDiscoveryNotification(nodeId: number, now: number, reason: string): Promise<void> {
+    await this.suppressedNotificationStatement(nodeId, now, reason).run();
+  }
+
   async scheduleMaybeRecheck(
     nodeId: number,
     now: number,
@@ -828,6 +954,7 @@ export class Repo {
             priceCents: parsed.priceCents ?? null,
             previousBestPriceCents: parsed.previousBestPriceCents ?? null,
             previousBestNodeId: parsed.previousBestNodeId ?? null,
+            discovery: parsed.discovery ?? null,
           };
         } catch {
           extra = {};
@@ -1599,6 +1726,9 @@ export class Repo {
       feedback_by_category: feedbackByCategory.results ?? [],
       live_last_ts: await this.getIntKV("live_last_ts"),
       learning_started_at: await this.getIntKV("learning_started_at"),
+      discovery_total: await scalar(
+        "SELECT COUNT(*) AS n FROM notifications WHERE alert_context LIKE '%\"discovery\":%'",
+      ),
     };
   }
 }

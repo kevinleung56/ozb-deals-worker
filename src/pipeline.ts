@@ -3,6 +3,7 @@ import type { AiRunner } from "./classifier";
 import { classifyWithFallback, shouldPush } from "./classifier";
 import { loadConfig, type AppConfig } from "./config";
 import { findDuplicateAlert, type AlertRef } from "./dedupe";
+import { processDiscoveryLane } from "./discovery";
 import { fetchLive, FeedError } from "./ozbargain";
 import {
   buildShopperState,
@@ -62,6 +63,7 @@ function emptySummary(feed = "ok"): CycleSummary {
     classify_budget_skipped: 0,
     price_gated_suppressed: 0,
     maybe_promoted: 0,
+    discovery_queued: 0,
   };
 }
 
@@ -125,6 +127,7 @@ export async function runCycle(
     await refreshDealMetadata(repo, config, deps.fetchImpl, now, summary, log);
     await classifyPending(env, repo, config, deps, now, summary, log, learning);
     await processMaybeRechecks(repo, config, now, summary, log);
+    await processDiscoveryLane(repo, config, now, summary, log);
     await flushNotifications(repo, config, deps, now, summary, log, learning);
     return summary;
   } finally {

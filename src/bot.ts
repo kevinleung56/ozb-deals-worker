@@ -147,6 +147,7 @@ function formatStats(s: Record<string, unknown>, config?: AppConfig, now = 0): s
     `Classifier calls 24h: ${s.classifier_calls_24h ?? 0} (failures: ${s.classifier_failures_24h ?? 0})`,
     `Feedback: ${s.feedback_total ?? 0} · Mutes: ${s.mutes_total ?? 0} · Preferences: ${s.preferences_total ?? 0}`,
     `Metadata: ${s.meta_total ?? 0} (fresh ${s.meta_fresh ?? 0}) · Prices: ${s.prices_total ?? 0} · Maybe pending: ${s.maybe_pending ?? 0}`,
+    `Discovery pushes: ${s.discovery_total ?? 0}`,
   ];
   if (Array.isArray(s.feedback_by_category) && s.feedback_by_category.length > 0) {
     const parts = (

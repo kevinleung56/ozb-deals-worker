@@ -432,12 +432,18 @@ describe("Telegram commands", () => {
     const { repo, telegram, ctxFor } = await setup();
     await seedAlert(repo, 1010, "Samsung SSD $149 @ Amazon AU");
     await handleTelegramUpdate(callbackUpdate("fb:like:1010"), ctxFor());
+    await repo.enqueueNotification(
+      1999,
+      NOW,
+      JSON.stringify({ discovery: { trigger: "upvotes", controversial: false } }),
+    );
     await handleTelegramUpdate(commandUpdate("/stats"), ctxFor());
     const stats = telegram.texts[0].text;
     expect(stats).toContain("ozb-deals stats");
     expect(stats).toContain("Deals: 1 (unclassified: 0)");
     expect(stats).toContain("Verdicts: alert 1");
     expect(stats).toContain("Feedback: 1 · Mutes: 0 · Preferences: 0");
+    expect(stats).toContain("Discovery pushes: 1");
     expect(stats).toContain("Learning phase: off");
 
     await handleTelegramUpdate(commandUpdate("/frobnicate"), ctxFor());

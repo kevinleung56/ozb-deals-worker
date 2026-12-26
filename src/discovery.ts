@@ -1,5 +1,12 @@
-/** Community-hot discovery lane: pure trigger evaluation and alert labelling. */
-import type { DiscoveryInfo, DiscoveryTrigger } from "./types";
+/** Community-hot discovery lane: pure trigger evaluation, alert labelling and queueing. */
+import type { AppConfig } from "./config";
+import { findDuplicateAlert, type AlertRef } from "./dedupe";
+import { priceGateAllows } from "./price-gate";
+import { priceCents, productKey } from "./pricing";
+import type { Logger } from "./pipeline";
+import type { ProductPrice, Repo } from "./repo";
+import type { CycleSummary, DiscoveryInfo, DiscoveryTrigger } from "./types";
+import { extractMerchant, merchantKey } from "./util";
 
 export interface DiscoveryThresholds {
   windowSeconds: number;
@@ -60,4 +67,150 @@ export function discoveryLine(info: DiscoveryInfo): string {
   const minutes = Math.max(1, Math.round(info.ageSeconds / 60));
   const label = info.controversial ? "Community hot · controversial" : "Community hot";
   return `🔥 ${label} — +${info.votesUp}/-${info.votesDown} votes in ${minutes} min, ${info.commentCount} comments`;
+}
+
+export function discoveryThresholdsFromConfig(config: AppConfig): DiscoveryThresholds {
+  return {
+    windowSeconds: config.hotWindowSeconds,
+    fastSeconds: config.hotFastSeconds,
+    minUpvotes: config.hotMinUpvotes,
+    fastNetVotes: config.hotFastNetVotes,
+    slowNetVotes: config.hotSlowNetVotes,
+    commentNetVotes: config.hotCommentNetVotes,
+    minComments: config.hotMinComments,
+    controversialRatio: config.hotControversialRatio,
+  };
+}
+
+export async function processDiscoveryLane(
+  repo: Repo,
+  config: AppConfig,
+  now: number,
+  summary: CycleSummary,
+  log: Logger,
+): Promise<void> {
+  if (config.hotWindowSeconds <= 0) return;
+  const candidates = await repo.hotDiscoveryCandidates(
+    now,
+    config.hotWindowSeconds,
+    config.metaMaxAgeSeconds,
+    10,
+  );
+  if (candidates.length === 0) return;
+
+  const thresholds = discoveryThresholdsFromConfig(config);
+  const hot: Array<{
+    candidate: (typeof candidates)[number];
+    info: DiscoveryInfo;
+    merchant: string;
+  }> = [];
+  for (const candidate of candidates) {
+    const info = evaluateHotDeal(
+      {
+        postedTs: candidate.postedTs,
+        votesUp: candidate.votesUp,
+        votesDown: candidate.votesDown,
+        commentCount: candidate.commentCount,
+        now,
+      },
+      thresholds,
+    );
+    if (!info) continue;
+    const merchant = (candidate.merchant || extractMerchant(candidate.title)).trim();
+    hot.push({ candidate, info, merchant });
+  }
+  if (hot.length === 0) return;
+
+  const mutes = new Set((await repo.listMutes(now)).map((mute) => mute.merchant_key));
+  let refs: AlertRef[] | null = null;
+  let prices: Map<string, ProductPrice> | null = null;
+
+  for (const { candidate, info, merchant } of hot) {
+    if (merchant && mutes.has(merchantKey(merchant))) continue;
+    if (config.dryRun) {
+      log("info", "dry run: would queue community hot deal", {
+        node_id: candidate.nodeId,
+        trigger: info.trigger,
+        votes_up: info.votesUp,
+        votes_down: info.votesDown,
+        comments: info.commentCount,
+      });
+      continue;
+    }
+    if (refs === null) {
+      refs =
+        config.duplicateWindowHours > 0
+          ? await repo.loadRecentAlerts(now - config.duplicateWindowHours * 3600)
+          : [];
+    }
+    const duplicate = findDuplicateAlert(
+      { nodeId: candidate.nodeId, title: candidate.title, merchant },
+      refs,
+    );
+    if (duplicate) {
+      await repo.suppressDiscoveryNotification(
+        candidate.nodeId,
+        now,
+        `hot discovery: near-duplicate of #${duplicate.nodeId}`,
+      );
+      log("info", "hot discovery suppressed: duplicate", {
+        node_id: candidate.nodeId,
+        duplicate_of: duplicate.nodeId,
+      });
+      continue;
+    }
+
+    const key = productKey(candidate.title);
+    const price = priceCents(candidate.title);
+    let previous: ProductPrice | undefined;
+    if (config.priceHistoryDays > 0 && key && price !== null) {
+      if (prices === null) {
+        const keys = [
+          ...new Set(hot.map((item) => productKey(item.candidate.title)).filter(Boolean) as string[]),
+        ];
+        prices = await repo.loadProductPrices(keys);
+      }
+      previous = prices.get(key);
+      if (previous && !priceGateAllows(price, previous.bestSeenPriceCents)) {
+        await repo.suppressDiscoveryNotification(
+          candidate.nodeId,
+          now,
+          `hot discovery: not a new low: best seen $${(previous.bestSeenPriceCents / 100).toFixed(2)} (#${previous.bestSeenNodeId})`,
+        );
+        log("info", "hot discovery suppressed: price gate", {
+          node_id: candidate.nodeId,
+          best_seen_price_cents: previous.bestSeenPriceCents,
+        });
+        continue;
+      }
+    }
+
+    const contextJson = JSON.stringify({
+      community: {
+        votesUp: candidate.votesUp,
+        votesDown: candidate.votesDown,
+        commentCount: candidate.commentCount,
+        expiresAt: candidate.expiresAt,
+        fetchedAt: candidate.fetchedAt,
+      },
+      priceCents: price,
+      previousBestPriceCents: previous?.bestSeenPriceCents ?? null,
+      previousBestNodeId: previous?.bestSeenNodeId ?? null,
+      discovery: info,
+    });
+    const queued = await repo.queueDiscoveryNotification(candidate.nodeId, now, contextJson);
+    if (queued) {
+      refs.push({ nodeId: candidate.nodeId, title: candidate.title, merchant });
+      summary.discovery_queued += 1;
+      log("info", "community hot deal queued", {
+        node_id: candidate.nodeId,
+        trigger: info.trigger,
+        controversial: info.controversial,
+        votes_up: info.votesUp,
+        votes_down: info.votesDown,
+        comments: info.commentCount,
+        title: candidate.title.slice(0, 120),
+      });
+    }
+  }
 }

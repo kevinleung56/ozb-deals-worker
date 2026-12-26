@@ -24,6 +24,14 @@ export interface AppConfig {
   alertMinConfidence: number;
   maxPushesPerDay: number;
   learningPhaseDays: number;
+  hotWindowSeconds: number;
+  hotFastSeconds: number;
+  hotMinUpvotes: number;
+  hotFastNetVotes: number;
+  hotSlowNetVotes: number;
+  hotCommentNetVotes: number;
+  hotMinComments: number;
+  hotControversialRatio: number;
   duplicateWindowHours: number;
   publicBaseUrl: string;
   webhookCheckIntervalSeconds: number;
@@ -97,6 +105,9 @@ function parseWeekday(value: string | undefined, fallback: number | null): numbe
 export function loadConfig(env: Env): AppConfig {
   const rawTimeZone = env.TIMEZONE?.trim() ?? "";
   const timeZone = rawTimeZone && isValidTimeZone(rawTimeZone) ? rawTimeZone : DEFAULT_TIMEZONE;
+  const hotWindowSeconds = clamp(Math.floor(num(env.HOT_WINDOW_MINUTES, 60)), 5, 240) * 60;
+  const hotFastSeconds =
+    Math.min(hotWindowSeconds, clamp(Math.floor(num(env.HOT_FAST_MINUTES, 30)), 1, 240) * 60);
   return {
     liveUrl: env.LIVE_URL?.trim() || DEFAULT_LIVE_URL,
     feedTimeoutMs: 15_000,
@@ -112,6 +123,15 @@ export function loadConfig(env: Env): AppConfig {
     // Time-boxed onboarding: broad high-recall pushes for this many days after
     // first run or /clear confirm, independent of how many deals are rated.
     learningPhaseDays: clamp(Math.floor(num(env.LEARNING_PHASE_DAYS, 14)), 0, 365),
+    // Community-hot discovery lane thresholds (all optional, tunable vars).
+    hotWindowSeconds,
+    hotFastSeconds,
+    hotMinUpvotes: clamp(Math.floor(num(env.HOT_MIN_UPVOTES, 20)), 1, 1000),
+    hotFastNetVotes: clamp(Math.floor(num(env.HOT_FAST_NET_VOTES, 10)), 1, 1000),
+    hotSlowNetVotes: clamp(Math.floor(num(env.HOT_SLOW_NET_VOTES, 15)), 1, 1000),
+    hotCommentNetVotes: clamp(Math.floor(num(env.HOT_COMMENT_NET_VOTES, 6)), 1, 1000),
+    hotMinComments: clamp(Math.floor(num(env.HOT_MIN_COMMENTS, 10)), 1, 1000),
+    hotControversialRatio: clamp(num(env.HOT_CONTROVERSIAL_RATIO, 0.4), 0, 1),
     // Suppress near-duplicate alert pushes against alerts sent (or still queued)
     // within this many hours. 0 disables duplicate suppression.
     duplicateWindowHours: clamp(Math.floor(num(env.DUPLICATE_WINDOW_HOURS, 6)), 0, 168),

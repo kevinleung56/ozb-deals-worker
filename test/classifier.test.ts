@@ -333,6 +333,14 @@ describe("config defaults", () => {
     expect(config.maxClassifyPerCycle).toBe(6);
     expect(config.maxNotifyPerCycle).toBe(8);
     expect(config.learningPhaseDays).toBe(14);
+    expect(config.hotWindowSeconds).toBe(3600);
+    expect(config.hotFastSeconds).toBe(1800);
+    expect(config.hotMinUpvotes).toBe(20);
+    expect(config.hotFastNetVotes).toBe(10);
+    expect(config.hotSlowNetVotes).toBe(15);
+    expect(config.hotCommentNetVotes).toBe(6);
+    expect(config.hotMinComments).toBe(10);
+    expect(config.hotControversialRatio).toBe(0.4);
     expect(config.duplicateWindowHours).toBe(6);
     expect(config.maxClassifyPerDay).toBe(300);
     expect(config.publicBaseUrl).toBe("");
@@ -365,6 +373,14 @@ describe("config defaults", () => {
       MAX_CLASSIFY_PER_CYCLE: "999",
       MAX_PUSHES_PER_DAY: "0",
       LEARNING_PHASE_DAYS: "0",
+      HOT_WINDOW_MINUTES: "45",
+      HOT_FAST_MINUTES: "20",
+      HOT_MIN_UPVOTES: "25",
+      HOT_FAST_NET_VOTES: "12",
+      HOT_SLOW_NET_VOTES: "18",
+      HOT_COMMENT_NET_VOTES: "8",
+      HOT_MIN_COMMENTS: "15",
+      HOT_CONTROVERSIAL_RATIO: "0.5",
       DUPLICATE_WINDOW_HOURS: "0",
       MAX_CLASSIFY_PER_DAY: "0",
       PUBLIC_BASE_URL: "https://ozb-deals.example/",
@@ -385,6 +401,14 @@ describe("config defaults", () => {
     expect(config.maxClassifyPerCycle).toBe(20);
     expect(config.maxPushesPerDay).toBe(1);
     expect(config.learningPhaseDays).toBe(0);
+    expect(config.hotWindowSeconds).toBe(2700);
+    expect(config.hotFastSeconds).toBe(1200);
+    expect(config.hotMinUpvotes).toBe(25);
+    expect(config.hotFastNetVotes).toBe(12);
+    expect(config.hotSlowNetVotes).toBe(18);
+    expect(config.hotCommentNetVotes).toBe(8);
+    expect(config.hotMinComments).toBe(15);
+    expect(config.hotControversialRatio).toBe(0.5);
     expect(config.duplicateWindowHours).toBe(0);
     expect(config.maxClassifyPerDay).toBe(0);
     expect(config.publicBaseUrl).toBe("https://ozb-deals.example");

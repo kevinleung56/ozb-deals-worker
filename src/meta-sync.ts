@@ -34,7 +34,11 @@ export async function refreshDealMetadata(
       state = {};
     }
     if (state.checkedAt && now - state.checkedAt < config.metaRefreshMinSeconds) return;
-    const needed = await repo.needsDealMetaRefresh(now, config.metaMaxAgeSeconds);
+    const needed = await repo.needsDealMetaRefresh(
+      now,
+      config.metaMaxAgeSeconds,
+      config.hotWindowSeconds,
+    );
     if (!needed) return;
   }
   try {

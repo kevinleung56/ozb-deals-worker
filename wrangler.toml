@@ -46,6 +46,19 @@ MAX_PUSHES_PER_DAY = "15"
 # alerts and maybe deals are pushed at the normal cap with a permissive prompt.
 # 0 disables the learning phase.
 LEARNING_PHASE_DAYS = "14"
+# Community-hot discovery lane (always on, independent of taste). A deal is hot
+# when inside the window it gets raw upvotes >= HOT_MIN_UPVOTES (even with
+# downvotes), or net votes >= HOT_FAST_NET_VOTES within HOT_FAST_MINUTES, or
+# net votes >= HOT_SLOW_NET_VOTES within HOT_WINDOW_MINUTES, or net votes >=
+# HOT_COMMENT_NET_VOTES with >= HOT_MIN_COMMENTS comments within HOT_FAST_MINUTES.
+HOT_WINDOW_MINUTES = "60"
+HOT_FAST_MINUTES = "30"
+HOT_MIN_UPVOTES = "20"
+HOT_FAST_NET_VOTES = "10"
+HOT_SLOW_NET_VOTES = "15"
+HOT_COMMENT_NET_VOTES = "6"
+HOT_MIN_COMMENTS = "10"
+HOT_CONTROVERSIAL_RATIO = "0.4"
 # Suppress near-duplicate alert pushes against alerts sent (or queued) in this
 # many hours. 0 disables duplicate suppression.
 DUPLICATE_WINDOW_HOURS = "6"

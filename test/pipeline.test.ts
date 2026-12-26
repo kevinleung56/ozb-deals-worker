@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 import type { AiRunner } from "../src/classifier";
 import { runCycle, type PipelineDeps } from "../src/pipeline";
+import { productKey } from "../src/pricing";
 import { Repo } from "../src/repo";
 import type { TelegramClient } from "../src/telegram";
 import type { Env, LiveRecord } from "../src/types";
@@ -167,6 +168,7 @@ describe("runCycle", () => {
       classify_budget_skipped: 0,
       price_gated_suppressed: 0,
       maybe_promoted: 0,
+      discovery_queued: 0,
     });
     expect(prompts).toHaveLength(2);
     expect(telegram.sentAlerts).toHaveLength(1);
@@ -1373,5 +1375,285 @@ describe("runCycle", () => {
     // D1 round trips + live feed fetch + Workers AI calls + Telegram sends.
     const subrequests = db.subrequests + 1 + 6 + telegram.sentAlerts.length;
     expect(subrequests).toBeLessThan(50);
+  });
+});
+
+async function seedHotCandidate(
+  repo: Repo,
+  nodeId: number,
+  title: string,
+  now: number,
+  opts: {
+    verdict?: "alert" | "maybe" | "ignore";
+    postedOffset?: number;
+    metaAge?: number;
+    votesUp?: number;
+    votesDown?: number;
+    commentCount?: number;
+    expiresAt?: number | null;
+    expiredFlag?: boolean;
+  } = {},
+) {
+  const postedTs = now - (opts.postedOffset ?? 600);
+  await repo.upsertLiveDeal(liveRecord(nodeId, title, postedTs), postedTs);
+  await repo.saveClassification(
+    nodeId,
+    okResult(opts.verdict ?? "ignore", 0.7, 1, "other") as never,
+    now - 60,
+  );
+  await repo.upsertDealMetadata(
+    [
+      {
+        nodeId,
+        votesUp: opts.votesUp ?? 25,
+        votesDown: opts.votesDown ?? 2,
+        commentCount: opts.commentCount ?? 5,
+        clickCount: 10,
+        expiresAt: opts.expiresAt ?? null,
+        expiredFlag: opts.expiredFlag ?? false,
+        titleNote: "",
+      },
+    ],
+    now - (opts.metaAge ?? 30),
+  );
+}
+
+describe("community-hot discovery lane", () => {
+  it("pushes a hot ignore deal once with discovery context and counts it in stats", async () => {
+    const { db, repo, env } = setup();
+    const now = 1_800_000_000;
+    await seedHotCandidate(repo, 8001, "Retro arcade cabinet $499 @ JB Hi-Fi", now, {
+      votesUp: 24,
+      votesDown: 11,
+      commentCount: 8,
+    });
+    const { impl } = feedFetch({ timestamp: now - 10, records: [] });
+    const telegram = new FakeTelegram();
+    const config = makeConfig({ learningPhaseDays: 0, rssUrl: "" });
+
+    const s1 = await runCycle(env, now, depsWith(impl, alwaysAlertAi, telegram, config));
+    expect(s1).toMatchObject({
+      discovery_queued: 1,
+      alerts_queued: 0,
+      notifications_sent: 1,
+    });
+    expect(telegram.sentAlerts).toHaveLength(1);
+    expect(telegram.sentAlerts[0].ctx).toMatchObject({
+      nodeId: 8001,
+      verdict: "ignore",
+      discovery: {
+        trigger: "upvotes",
+        controversial: true,
+        votesUp: 24,
+        votesDown: 11,
+        commentCount: 8,
+      },
+    });
+    expect((await repo.stats(now)).discovery_total).toBe(1);
+
+    const s2 = await runCycle(env, now + 20, depsWith(impl, alwaysAlertAi, telegram, config));
+    expect(s2).toMatchObject({ discovery_queued: 0, notifications_sent: 0 });
+    expect(telegram.sentAlerts).toHaveLength(1);
+    const rows = await db
+      .prepare("SELECT COUNT(*) AS n FROM notifications")
+      .first<{ n: number }>();
+    expect(rows).toEqual({ n: 1 });
+  });
+
+  it("skips muted stores, expired deals, stale metadata and deals outside the window", async () => {
+    const { db, repo, env } = setup();
+    const now = 1_800_000_000;
+    await repo.addMute("Harvey Norman", now - 100);
+    await seedHotCandidate(repo, 8101, "Dyson Vacuum $300 @ Harvey Norman", now);
+    await seedHotCandidate(repo, 8102, "Garden shed $400 @ Bunnings", now, {
+      expiresAt: now - 10,
+    });
+    await seedHotCandidate(repo, 8103, "Old retro console $99 @ EB Games", now, {
+      postedOffset: 3601,
+    });
+    await seedHotCandidate(repo, 8104, "Stale camera lens $199 @ Camera House", now, {
+      metaAge: 1000,
+    });
+    const { impl } = feedFetch({ timestamp: now - 10, records: [] });
+    const telegram = new FakeTelegram();
+    const config = makeConfig({ learningPhaseDays: 0, rssUrl: "" });
+    const summary = await runCycle(env, now, depsWith(impl, alwaysAlertAi, telegram, config));
+    expect(summary).toMatchObject({ discovery_queued: 0, notifications_sent: 0 });
+    const rows = await db
+      .prepare("SELECT COUNT(*) AS n FROM notifications")
+      .first<{ n: number }>();
+    expect(rows).toEqual({ n: 0 });
+  });
+
+  it("suppresses near-duplicate and not-a-new-low hot deals without sending", async () => {
+    const { db, repo, env } = setup();
+    const now = 1_800_000_000;
+    const config = makeConfig({ learningPhaseDays: 0, rssUrl: "" });
+    const telegram = new FakeTelegram();
+    const feed = feedFetch({ timestamp: now - 10, records: [] });
+
+    await seedHotCandidate(repo, 8201, "Samsung 990 Pro 2TB SSD $149 @ Amazon AU", now);
+    const first = await runCycle(env, now, depsWith(feed.impl, alwaysAlertAi, telegram, config));
+    expect(first).toMatchObject({ discovery_queued: 1, notifications_sent: 1 });
+
+    // Duplicate of the already-sent hot deal.
+    await seedHotCandidate(repo, 8202, "Samsung 990 Pro 2TB SSD $149 @ Amazon AU", now + 20, {
+      postedOffset: 580,
+    });
+    const dupRun = await runCycle(
+      env,
+      now + 20,
+      depsWith(feed.impl, alwaysAlertAi, telegram, config),
+    );
+    expect(dupRun).toMatchObject({ discovery_queued: 0, notifications_sent: 0 });
+    const dupNote = await db
+      .prepare("SELECT status, error FROM notifications WHERE node_id = 8202")
+      .first<{ status: string; error: string }>();
+    expect(dupNote?.status).toBe("suppressed");
+    expect(dupNote?.error).toContain("hot discovery");
+
+    // Same product at a price that is not a new low against the stored baseline.
+    const tvTitle = "LG C4 65-inch OLED TV $1,249 @ JB Hi-Fi";
+    await repo.savePriceUpdates([
+      {
+        productKey: productKey("LG C4 65-inch OLED TV $1,200 @ JB Hi-Fi")!,
+        productLabel: "LG C4 65-inch OLED TV $1,200 @ JB Hi-Fi",
+        firstSeenAt: now - 7200,
+        lastSeenAt: now - 7200,
+        lastPriceCents: 120_000,
+        lastNodeId: 8299,
+        observations: 1,
+        bestSeenPriceCents: 120_000,
+        bestSeenNodeId: 8299,
+        bestSeenAt: now - 7200,
+      },
+    ]);
+    await seedHotCandidate(repo, 8203, tvTitle, now + 40, { postedOffset: 560 });
+    const priceRun = await runCycle(
+      env,
+      now + 40,
+      depsWith(feed.impl, alwaysAlertAi, telegram, config),
+    );
+    expect(priceRun).toMatchObject({ discovery_queued: 0, notifications_sent: 0 });
+    const priceNote = await db
+      .prepare("SELECT status, error FROM notifications WHERE node_id = 8203")
+      .first<{ status: string; error: string }>();
+    expect(priceNote?.status).toBe("suppressed");
+    expect(priceNote?.error).toContain("not a new low");
+  });
+
+  it("does not double-push or schedule a maybe-recheck when a learning-phase maybe is also hot", async () => {
+    const { db, repo, env } = setup();
+    const now = 1_800_000_000;
+    const postedTs = now - 600;
+    await repo.upsertLiveDeal(
+      liveRecord(8301, "Garden hose 30m $20 @ Bunnings", postedTs),
+      postedTs,
+    );
+    await repo.upsertDealMetadata(
+      [
+        {
+          nodeId: 8301,
+          votesUp: 30,
+          votesDown: 1,
+          commentCount: 2,
+          clickCount: 10,
+          expiresAt: null,
+          expiredFlag: false,
+          titleNote: "",
+        },
+      ],
+      now - 30,
+    );
+    const { impl } = feedFetch({ timestamp: now - 10, records: [] });
+    const { ai } = keywordAi();
+    const telegram = new FakeTelegram();
+    const config = makeConfig({ profile: EMPTY_PROFILE, learningPhaseDays: 14, rssUrl: "" });
+    const summary = await runCycle(env, now, depsWith(impl, ai, telegram, config));
+    expect(summary).toMatchObject({
+      classified: 1,
+      alerts_queued: 1,
+      discovery_queued: 0,
+      notifications_sent: 1,
+    });
+    const pending = await db
+      .prepare("SELECT COUNT(*) AS n FROM maybe_rechecks WHERE node_id = 8301")
+      .first<{ n: number }>();
+    expect(pending).toEqual({ n: 0 });
+  });
+
+  it("refreshes RSS metadata for fresh ignored deals and stops once notified", async () => {
+    const { repo, env } = setup();
+    const now = 1_800_000_000;
+    await seedHotCandidate(repo, 8401, "Retro arcade cabinet $499 @ JB Hi-Fi", now, {
+      metaAge: 7200,
+      votesUp: 1,
+      votesDown: 0,
+      commentCount: 0,
+    });
+    const calls: string[] = [];
+    const rssXml = `<?xml version="1.0"?><rss xmlns:ozb="https://www.ozbargain.com.au"><channel><item><title>Retro arcade cabinet</title><link>https://www.ozbargain.com.au/node/8401</link><ozb:meta comment-count="5" click-count="10" votes-pos="25" votes-neg="2" /></item></channel></rss>`;
+    const fetchImpl = (async (input: RequestInfo | URL) => {
+      const url = String(input);
+      calls.push(url);
+      if (url.includes("/deals/feed")) {
+        return new Response(rssXml, { status: 200, headers: { "content-type": "application/rss+xml" } });
+      }
+      return new Response(JSON.stringify({ timestamp: now - 10, records: [] }), {
+        status: 200,
+        headers: { "content-type": "application/json" },
+      });
+    }) as typeof fetch;
+    const telegram = new FakeTelegram();
+    const config = makeConfig({
+      learningPhaseDays: 0,
+      rssUrl: "https://www.ozbargain.com.au/deals/feed",
+      metaRefreshMinSeconds: 60,
+    });
+    const first = await runCycle(env, now, depsWith(fetchImpl, alwaysAlertAi, telegram, config));
+    expect(first).toMatchObject({ discovery_queued: 1, notifications_sent: 1 });
+    const feedCalls = calls.filter((u) => u.includes("/deals/feed")).length;
+    expect(feedCalls).toBe(1);
+    const second = await runCycle(
+      env,
+      now + 30,
+      depsWith(fetchImpl, alwaysAlertAi, telegram, config),
+    );
+    expect(second).toMatchObject({ discovery_queued: 0, notifications_sent: 0 });
+    expect(calls.filter((u) => u.includes("/deals/feed")).length).toBe(feedCalls);
+  });
+
+  it("counts discovery pushes against the daily cap and defers them during quiet hours", async () => {
+    const { repo, env } = setup();
+    const now = 1_800_000_000;
+    await seedHotCandidate(repo, 8501, "Retro arcade cabinet $499 @ JB Hi-Fi", now);
+    await seedHotCandidate(repo, 8502, "Espresso grinder $199 @ Amazon AU", now);
+    const { impl } = feedFetch({ timestamp: now - 10, records: [] });
+    const telegram = new FakeTelegram();
+    const capped = makeConfig({
+      learningPhaseDays: 0,
+      rssUrl: "",
+      maxPushesPerDay: 1,
+    });
+    const summary = await runCycle(env, now, depsWith(impl, alwaysAlertAi, telegram, capped));
+    expect(summary).toMatchObject({
+      discovery_queued: 2,
+      notifications_sent: 1,
+      notifications_suppressed: 1,
+    });
+
+    const { repo: repo2, env: env2 } = setup();
+    const quietNow = Date.UTC(2026, 11, 25, 15, 0, 0) / 1000; // 02:00 AEDT
+    await seedHotCandidate(repo2, 8503, "Retro arcade cabinet $499 @ JB Hi-Fi", quietNow);
+    const quietTelegram = new FakeTelegram();
+    const quietConfig = makeConfig({ learningPhaseDays: 0, rssUrl: "" });
+    const quietSummary = await runCycle(
+      env2,
+      quietNow,
+      depsWith(impl, alwaysAlertAi, quietTelegram, quietConfig),
+    );
+    expect(quietSummary).toMatchObject({ discovery_queued: 1, notifications_sent: 0 });
+    expect(quietTelegram.sentAlerts).toHaveLength(0);
+    expect(await repo.listMutes(now)).toEqual([]);
   });
 });
