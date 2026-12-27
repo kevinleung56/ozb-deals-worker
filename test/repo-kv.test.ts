@@ -210,3 +210,35 @@ describe("cycle KV batching", () => {
     ).toEqual({ fetched_at: now + 400 });
   });
 });
+
+describe("stats batching", () => {
+  it("loads stats counters in one D1 batch", async () => {
+    const db = new MemoryD1();
+    const repo = new Repo(db.asD1());
+    const now = 1_800_000_000;
+    await repo.upsertLiveDeal(
+      {
+        nodeId: 7201,
+        title: "Samsung SSD $149 @ Amazon AU",
+        permalink: "https://www.ozbargain.com.au/node/7201",
+        dealType: "Deal",
+        action: "Post",
+        postedTs: now - 60,
+        author: "",
+      },
+      now - 60,
+    );
+    await repo.setKV("live_last_ts", String(now - 30));
+    await repo.setKV("learning_started_at", String(now - 1000));
+    db.subrequests = 0;
+    const stats = await repo.stats(now);
+    expect(db.subrequests).toBe(1);
+    expect(stats).toMatchObject({
+      deals_total: 1,
+      unclassified: 1,
+      sent_last_24h: 0,
+      live_last_ts: now - 30,
+      learning_started_at: now - 1000,
+    });
+  });
+});

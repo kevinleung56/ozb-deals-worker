@@ -2047,27 +2047,11 @@ export class Repo {
   }
 
   async stats(now: number): Promise<Record<string, unknown>> {
-    const scalar = async (sql: string, params: unknown[] = []): Promise<number> => {
-      const row = await this.db
-        .prepare(sql)
-        .bind(...params)
-        .first<{ n: number }>();
-      return Number(row?.n ?? 0);
-    };
-    const verdicts: Record<string, number> = {};
-    const verdictRows = await this.db
-      .prepare("SELECT verdict, COUNT(*) AS n FROM classifications GROUP BY verdict")
-      .all<{ verdict: string; n: number }>();
-    for (const row of verdictRows.results ?? []) verdicts[row.verdict] = Number(row.n);
-
-    const notifications: Record<string, number> = {};
-    const noteRows = await this.db
-      .prepare("SELECT status, COUNT(*) AS n FROM notifications GROUP BY status")
-      .all<{ status: string; n: number }>();
-    for (const row of noteRows.results ?? []) notifications[row.status] = Number(row.n);
-
-    const feedbackByCategory = await this.db
-      .prepare(
+    // One D1 batch keeps /stats fast instead of ~20 sequential round trips.
+    const statements = [
+      this.db.prepare("SELECT verdict, COUNT(*) AS n FROM classifications GROUP BY verdict"),
+      this.db.prepare("SELECT status, COUNT(*) AS n FROM notifications GROUP BY status"),
+      this.db.prepare(
         `SELECT COALESCE(NULLIF(c.category, ''), 'other') AS category,
                 SUM(CASE WHEN f.signal = 'like' THEN 1 ELSE 0 END) AS likes,
                 SUM(CASE WHEN f.signal = 'nope' THEN 1 ELSE 0 END) AS nopes
@@ -2076,51 +2060,76 @@ export class Repo {
          GROUP BY c.category
          ORDER BY (likes + nopes) DESC, c.category ASC
          LIMIT 8`,
-      )
-      .all<{ category: string; likes: number; nopes: number }>();
-    return {
-      deals_total: await scalar("SELECT COUNT(*) AS n FROM deals"),
-      unclassified: await scalar(
-        "SELECT COUNT(*) AS n FROM deals WHERE classified = 0 AND expired = 0",
       ),
-      verdicts,
-      notifications,
-      sent_last_24h: await scalar(
-        "SELECT COUNT(*) AS n FROM notifications WHERE status = 'sent' AND sent_at >= ?",
-        [now - 86400],
-      ),
-      classifier_calls_24h: await scalar(
-        "SELECT COUNT(*) AS n FROM classifier_calls WHERE called_at >= ?",
-        [now - 86400],
-      ),
-      classifier_failures_24h: await scalar(
-        "SELECT COUNT(*) AS n FROM classifier_calls WHERE called_at >= ? AND ok = 0",
-        [now - 86400],
-      ),
-      feedback_total: await scalar("SELECT COUNT(*) AS n FROM feedback"),
-      mutes_total: await scalar("SELECT COUNT(*) AS n FROM mutes"),
-      preferences_total: await scalar("SELECT COUNT(*) AS n FROM preferences"),
-      meta_total: await scalar("SELECT COUNT(*) AS n FROM deal_meta"),
-      meta_fresh: await scalar("SELECT COUNT(*) AS n FROM deal_meta WHERE fetched_at >= ?", [
-        now - 900,
-      ]),
-      meta_expired: await scalar(
-        "SELECT COUNT(*) AS n FROM deal_meta WHERE expired_flag = 1 OR (expires_at IS NOT NULL AND expires_at <= ?)",
-        [now],
-      ),
-      prices_total: await scalar("SELECT COUNT(*) AS n FROM product_prices"),
-      price_gated_total: await scalar(
-        "SELECT COUNT(*) AS n FROM notifications WHERE error LIKE 'not a new low%'",
-      ),
-      maybe_pending: await scalar(
-        "SELECT COUNT(*) AS n FROM maybe_rechecks WHERE status = 'pending'",
-      ),
-      feedback_by_category: feedbackByCategory.results ?? [],
-      live_last_ts: await this.getIntKV("live_last_ts"),
-      learning_started_at: await this.getIntKV("learning_started_at"),
-      discovery_total: await scalar(
+      this.db.prepare("SELECT COUNT(*) AS n FROM deals"),
+      this.db.prepare("SELECT COUNT(*) AS n FROM deals WHERE classified = 0 AND expired = 0"),
+      this.db
+        .prepare("SELECT COUNT(*) AS n FROM notifications WHERE status = 'sent' AND sent_at >= ?")
+        .bind(now - 86400),
+      this.db
+        .prepare("SELECT COUNT(*) AS n FROM classifier_calls WHERE called_at >= ?")
+        .bind(now - 86400),
+      this.db
+        .prepare("SELECT COUNT(*) AS n FROM classifier_calls WHERE called_at >= ? AND ok = 0")
+        .bind(now - 86400),
+      this.db.prepare("SELECT COUNT(*) AS n FROM feedback"),
+      this.db.prepare("SELECT COUNT(*) AS n FROM mutes"),
+      this.db.prepare("SELECT COUNT(*) AS n FROM preferences"),
+      this.db.prepare("SELECT COUNT(*) AS n FROM deal_meta"),
+      this.db.prepare("SELECT COUNT(*) AS n FROM deal_meta WHERE fetched_at >= ?").bind(now - 900),
+      this.db
+        .prepare(
+          "SELECT COUNT(*) AS n FROM deal_meta WHERE expired_flag = 1 OR (expires_at IS NOT NULL AND expires_at <= ?)",
+        )
+        .bind(now),
+      this.db.prepare("SELECT COUNT(*) AS n FROM product_prices"),
+      this.db.prepare("SELECT COUNT(*) AS n FROM notifications WHERE error LIKE 'not a new low%'"),
+      this.db.prepare("SELECT COUNT(*) AS n FROM maybe_rechecks WHERE status = 'pending'"),
+      this.db.prepare("SELECT value FROM kv WHERE key = 'live_last_ts'"),
+      this.db.prepare("SELECT value FROM kv WHERE key = 'learning_started_at'"),
+      this.db.prepare(
         "SELECT COUNT(*) AS n FROM notifications WHERE alert_context LIKE '%\"discovery\":%'",
       ),
+    ];
+    const results = await this.db.batch(statements);
+    const rowsAt = <T>(index: number): T[] => (results[index]?.results as T[] | undefined) ?? [];
+    const countAt = (index: number): number => Number(rowsAt<{ n: number }>(index)[0]?.n ?? 0);
+    const intKvAt = (index: number): number | null => {
+      const raw = rowsAt<{ value: string }>(index)[0]?.value;
+      if (raw === undefined) return null;
+      const n = Number(raw);
+      return Number.isFinite(n) ? Math.floor(n) : null;
+    };
+
+    const verdicts: Record<string, number> = {};
+    for (const row of rowsAt<{ verdict: string; n: number }>(0)) {
+      verdicts[row.verdict] = Number(row.n);
+    }
+    const notifications: Record<string, number> = {};
+    for (const row of rowsAt<{ status: string; n: number }>(1)) {
+      notifications[row.status] = Number(row.n);
+    }
+    return {
+      deals_total: countAt(3),
+      unclassified: countAt(4),
+      verdicts,
+      notifications,
+      sent_last_24h: countAt(5),
+      classifier_calls_24h: countAt(6),
+      classifier_failures_24h: countAt(7),
+      feedback_total: countAt(8),
+      mutes_total: countAt(9),
+      preferences_total: countAt(10),
+      meta_total: countAt(11),
+      meta_fresh: countAt(12),
+      meta_expired: countAt(13),
+      prices_total: countAt(14),
+      price_gated_total: countAt(15),
+      maybe_pending: countAt(16),
+      feedback_by_category: rowsAt(2),
+      live_last_ts: intKvAt(17),
+      learning_started_at: intKvAt(18),
+      discovery_total: countAt(19),
     };
   }
 }

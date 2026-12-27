@@ -40,6 +40,24 @@ describe("alert HTML", () => {
     expect(formatAlertHtml(ctx)).not.toContain("Why:");
   });
 
+  it("omits an AI ignore reason on a community-hot discovery alert", () => {
+    const html = formatAlertHtml({
+      ...ctx,
+      verdict: "ignore",
+      reason: "Not a priority category for this shopper.",
+      discovery: {
+        trigger: "upvotes",
+        controversial: false,
+        votesUp: 25,
+        votesDown: 1,
+        commentCount: 5,
+        ageSeconds: 600,
+      },
+    });
+    expect(html).toContain("🔥 Community hot");
+    expect(html).not.toContain("Why: Not a priority");
+  });
+
   it("renders community-hot discovery labels", () => {
     const hot = formatAlertHtml({
       ...ctx,
