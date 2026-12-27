@@ -23,6 +23,19 @@ export interface AlertRenderOptions {
   learningMode?: boolean;
 }
 
+function formatExpiryRelative(expiresAt: number): string {
+  const diffMs = expiresAt * 1000 - Date.now();
+  if (diffMs <= 0) return "expired";
+  const totalMinutes = Math.max(1, Math.round(diffMs / 60_000));
+  if (totalMinutes < 60) return `in ${totalMinutes}m`;
+  const hours = Math.floor(totalMinutes / 60);
+  const minutes = totalMinutes % 60;
+  if (hours < 24) return `in ${hours}h${minutes ? ` ${minutes}m` : ""}`;
+  const days = Math.floor(hours / 24);
+  const remHours = hours % 24;
+  return `in ${days}d${remHours ? ` ${remHours}h` : ""}`;
+}
+
 export function formatAlertHtml(ctx: AlertContext, opts: AlertRenderOptions = {}): string {
   const lines = [`<b>${htmlEscape(ctx.title)}</b>`, "", htmlEscape(alertSummaryLine(ctx))];
   if (ctx.category) lines.push(htmlEscape(`Category: ${ctx.category}`));
@@ -33,10 +46,7 @@ export function formatAlertHtml(ctx: AlertContext, opts: AlertRenderOptions = {}
   if (ctx.discovery) lines.push(htmlEscape(discoveryLine(ctx.discovery)));
   if (ctx.community) {
     const c = ctx.community;
-    const expiry =
-      c.expiresAt === null
-        ? ""
-        : ` · expires ${new Date(c.expiresAt * 1000).toISOString().slice(0, 16).replace("T", " ")} UTC`;
+    const expiry = c.expiresAt === null ? "" : ` · expires ${formatExpiryRelative(c.expiresAt)}`;
     lines.push(
       htmlEscape(
         `Community: +${c.votesUp}/-${c.votesDown} votes · ${c.commentCount} comments${expiry}`,

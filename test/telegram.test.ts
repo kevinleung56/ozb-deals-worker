@@ -40,6 +40,20 @@ describe("alert HTML", () => {
     expect(formatAlertHtml(ctx)).not.toContain("Why:");
   });
 
+  it("formats community expiry as a relative time", () => {
+    const html = formatAlertHtml({
+      ...ctx,
+      community: {
+        votesUp: 12,
+        votesDown: 1,
+        commentCount: 4,
+        expiresAt: Math.floor(Date.now() / 1000) + 2 * 3600 + 600,
+        fetchedAt: Math.floor(Date.now() / 1000),
+      },
+    });
+    expect(html).toMatch(/Community: \+12\/-1 votes · 4 comments · expires in 2h/);
+  });
+
   it("omits an AI ignore reason on a community-hot discovery alert", () => {
     const html = formatAlertHtml({
       ...ctx,

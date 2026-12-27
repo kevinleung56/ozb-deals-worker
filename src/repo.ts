@@ -241,14 +241,17 @@ export class Repo {
     return row ? row.value : null;
   }
 
-  async setKV(key: string, value: string): Promise<void> {
-    const stored = String(value);
-    await this.db
+  private kvUpsertStatement(key: string, value: string): D1PreparedStatement {
+    return this.db
       .prepare(
         "INSERT INTO kv (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value",
       )
-      .bind(key, stored)
-      .run();
+      .bind(key, String(value));
+  }
+
+  async setKV(key: string, value: string): Promise<void> {
+    const stored = String(value);
+    await this.kvUpsertStatement(key, stored).run();
     if (this.kvPrefetch) this.kvPrefetch.set(key, stored);
   }
 
@@ -1336,14 +1339,16 @@ export class Repo {
 
   // --------------------------------------------------------------- feedback
   async upsertFeedback(nodeId: number, signal: FeedbackSignal, now: number): Promise<void> {
-    await this.db
-      .prepare(
-        `INSERT INTO feedback (node_id, signal, created_at) VALUES (?, ?, ?)
-         ON CONFLICT(node_id) DO UPDATE SET signal = excluded.signal, created_at = excluded.created_at`,
-      )
-      .bind(nodeId, signal, now)
-      .run();
-    await this.setKV("shopper_signals_changed_at", String(now));
+    await this.db.batch([
+      this.db
+        .prepare(
+          `INSERT INTO feedback (node_id, signal, created_at) VALUES (?, ?, ?)
+           ON CONFLICT(node_id) DO UPDATE SET signal = excluded.signal, created_at = excluded.created_at`,
+        )
+        .bind(nodeId, signal, now),
+      this.kvUpsertStatement("shopper_signals_changed_at", String(now)),
+    ]);
+    if (this.kvPrefetch) this.kvPrefetch.set("shopper_signals_changed_at", String(now));
   }
 
   async getFeedback(nodeId: number): Promise<FeedbackRow | null> {
@@ -1465,8 +1470,9 @@ export class Repo {
       this.db.prepare("DELETE FROM feedback"),
       this.db.prepare("DELETE FROM preferences"),
       this.db.prepare("DELETE FROM mutes"),
+      this.kvUpsertStatement("shopper_signals_changed_at", String(now)),
     ]);
-    await this.setKV("shopper_signals_changed_at", String(now));
+    if (this.kvPrefetch) this.kvPrefetch.set("shopper_signals_changed_at", String(now));
     return {
       feedback: Number(results[0]?.meta?.changes ?? 0),
       preferences: Number(results[1]?.meta?.changes ?? 0),
@@ -1874,17 +1880,19 @@ export class Repo {
   async addMute(merchant: string, now: number, expiresAt: number | null = null): Promise<void> {
     const key = merchantKey(merchant);
     if (!key) return;
-    await this.db
-      .prepare(
-        `INSERT INTO mutes (merchant_key, merchant, created_at, expires_at) VALUES (?, ?, ?, ?)
-         ON CONFLICT(merchant_key) DO UPDATE SET
-           merchant = excluded.merchant,
-           created_at = excluded.created_at,
-           expires_at = excluded.expires_at`,
-      )
-      .bind(key, merchant.trim().slice(0, 80), now, expiresAt)
-      .run();
-    await this.setKV("shopper_signals_changed_at", String(now));
+    await this.db.batch([
+      this.db
+        .prepare(
+          `INSERT INTO mutes (merchant_key, merchant, created_at, expires_at) VALUES (?, ?, ?, ?)
+           ON CONFLICT(merchant_key) DO UPDATE SET
+             merchant = excluded.merchant,
+             created_at = excluded.created_at,
+             expires_at = excluded.expires_at`,
+        )
+        .bind(key, merchant.trim().slice(0, 80), now, expiresAt),
+      this.kvUpsertStatement("shopper_signals_changed_at", String(now)),
+    ]);
+    if (this.kvPrefetch) this.kvPrefetch.set("shopper_signals_changed_at", String(now));
   }
 
   async removeMute(merchant: string, now = Math.floor(Date.now() / 1000)): Promise<boolean> {
@@ -1928,21 +1936,22 @@ export class Repo {
   ): Promise<"added" | "exists" | "limit"> {
     const clean = text.replace(/\s+/g, " ").trim().slice(0, 200);
     if (!clean) return "exists";
-    const existing = await this.db
-      .prepare("SELECT 1 AS x FROM preferences WHERE kind = ? AND text = ? COLLATE NOCASE")
-      .bind(kind, clean)
-      .first<{ x: number }>();
-    if (existing) return "exists";
-    const count = await this.db
-      .prepare("SELECT COUNT(*) AS n FROM preferences WHERE kind = ?")
-      .bind(kind)
-      .first<{ n: number }>();
+    const [existingRes, countRes] = await this.db.batch([
+      this.db
+        .prepare("SELECT 1 AS x FROM preferences WHERE kind = ? AND text = ? COLLATE NOCASE")
+        .bind(kind, clean),
+      this.db.prepare("SELECT COUNT(*) AS n FROM preferences WHERE kind = ?").bind(kind),
+    ]);
+    if (rowsOf(existingRes as D1Result<{ x: number }>).length > 0) return "exists";
+    const count = rowsOf(countRes as D1Result<{ n: number }>)[0];
     if (Number(count?.n ?? 0) >= MAX_PREFERENCES_PER_KIND) return "limit";
-    await this.db
-      .prepare("INSERT OR IGNORE INTO preferences (kind, text, created_at) VALUES (?, ?, ?)")
-      .bind(kind, clean, now)
-      .run();
-    await this.setKV("shopper_signals_changed_at", String(now));
+    await this.db.batch([
+      this.db
+        .prepare("INSERT OR IGNORE INTO preferences (kind, text, created_at) VALUES (?, ?, ?)")
+        .bind(kind, clean, now),
+      this.kvUpsertStatement("shopper_signals_changed_at", String(now)),
+    ]);
+    if (this.kvPrefetch) this.kvPrefetch.set("shopper_signals_changed_at", String(now));
     return "added";
   }
 

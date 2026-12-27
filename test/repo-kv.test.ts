@@ -211,6 +211,28 @@ describe("cycle KV batching", () => {
   });
 });
 
+describe("signal write batching", () => {
+  it("batches feedback, mute, preference and clear writes with the cache watermark", async () => {
+    const db = new MemoryD1();
+    const repo = new Repo(db.asD1());
+    db.subrequests = 0;
+    await repo.upsertFeedback(1, "like", 100);
+    expect(db.subrequests).toBe(1);
+
+    db.subrequests = 0;
+    await repo.addMute("Store", 100);
+    expect(db.subrequests).toBe(1);
+
+    db.subrequests = 0;
+    expect(await repo.addPreference("want", "SSDs", 100)).toBe("added");
+    expect(db.subrequests).toBe(2);
+
+    db.subrequests = 0;
+    await repo.clearShopperSignals(200);
+    expect(db.subrequests).toBe(1);
+  });
+});
+
 describe("stats batching", () => {
   it("loads stats counters in one D1 batch", async () => {
     const db = new MemoryD1();
