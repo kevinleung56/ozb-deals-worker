@@ -470,6 +470,16 @@ describe("Telegram commands", () => {
     expect(telegram.texts[0].text).toContain("Use /unmute <store> for stores without a button.");
   });
 
+  it("rejects absurd pause and mute durations instead of overflowing dates", async () => {
+    const { repo, telegram, ctxFor } = await setup();
+    await handleTelegramUpdate(commandUpdate("/pause 999999999999999999w"), ctxFor());
+    expect(telegram.texts[0].text).toContain("Usage: /pause");
+    expect(await repo.getIntKV("alerts_paused_until")).toBeNull();
+    await handleTelegramUpdate(commandUpdate("/mute Store 999999999999999999w"), ctxFor());
+    expect(telegram.texts[1].text).toContain("Usage: /mute");
+    expect(await repo.listMutes(NOW)).toEqual([]);
+  });
+
   it("supports temporary mutes with expiry", async () => {
     const { repo, telegram, ctxFor } = await setup();
     const now = 1_800_000_000;

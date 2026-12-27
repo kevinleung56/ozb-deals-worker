@@ -68,9 +68,15 @@ async function storedHealthProblems(env: Env, now: number): Promise<HealthProble
   const problems: HealthProblem[] = [];
   try {
     const repo = new Repo(env.DB);
-    const metaFails = (await repo.getIntKV("meta_failure_count")) ?? 0;
+    const kv = await repo.getKVs([
+      "meta_failure_count",
+      "meta_last_error",
+      "digest_last_failure_at",
+      "retention_last_failure_at",
+    ]);
+    const metaFails = Number(kv.get("meta_failure_count") ?? 0) || 0;
     if (metaFails >= 3) {
-      const lastError = (await repo.getKV("meta_last_error")) ?? "";
+      const lastError = kv.get("meta_last_error") ?? "";
       const detail = lastError ? `: ${lastError.slice(0, 180)}` : "";
       problems.push({
         key: "meta_fetch_failed",
@@ -86,8 +92,8 @@ async function storedHealthProblems(env: Env, now: number): Promise<HealthProble
       ],
     ];
     for (const [key, kvKey, message] of checks) {
-      const ts = await repo.getIntKV(kvKey);
-      if (ts !== null && ts > 0 && now - ts < 7200) problems.push({ key, message });
+      const ts = Number(kv.get(kvKey) ?? 0) || 0;
+      if (ts > 0 && now - ts < 7200) problems.push({ key, message });
     }
   } catch {
     // never let health checks break the heartbeat

@@ -159,6 +159,12 @@ describe("parseClassificationPayload", () => {
     expect(numericPercent.confidence).toBeCloseTo(0.72);
     expect(numericPercent.match).toBe(0);
     expect(numericPercent.category).toBe("other");
+    expect(
+      parseClassificationPayload({ verdict: "alert", confidence: "150%", match: 3 }).confidence,
+    ).toBe(1);
+    expect(
+      parseClassificationPayload({ verdict: "alert", confidence: 150, match: 3 }).confidence,
+    ).toBe(1);
   });
 
   it("accepts nested classification objects and match_score alias", () => {

@@ -149,7 +149,9 @@ restores the original alert buttons; undoing a 🔕 mute also unmutes the store.
 
 Quiet-hours/morning bursts and large backlogs get a header (`☀️ Good morning — N alerts waiting…` or `☀️ Alert burst — …`).
 If more notifications are due than `MAX_NOTIFY_PER_CYCLE`, the top ones send normally and the rest are summarized in one
-HTML message with links (`More while you were away`), marked `summarized`.
+length-capped HTML message with links (`More while you were away`), marked `summarized`. Overflow suppressions/failures
+and the summarized status updates are written in D1 batches so a large burst does not exhaust the per-invocation
+subrequest budget.
 
 **Learning phase (up to 7 days):** the taste profile starts blank. On the first cycle after deploy the Worker records
 `learning_started_at` in D1 `kv`; it also resets that clock on `/clear confirm`. For `LEARNING_PHASE_DAYS` (default 7,
@@ -298,7 +300,8 @@ make sure an alarm is armed, and runs a cycle itself only if the poller is unrea
 cycle:
 
 1. Takes a 55 s D1 lease (`cycle_lock`) owned by a per-cycle token, prefetches the hot KV keys (`learning_started_at`,
-   `live_last_ts`, `rss_sync_state`, `meta_failure_count`, `discovery_swept_at`) and probes whether classification,
+   `live_last_ts`, `rss_sync_state`, `meta_failure_count`, `discovery_swept_at`, `max_pushes_per_day`,
+   `learning_completed`, `alerts_paused_until`) and probes whether classification,
    maybe-rechecks or due notifications have any work in one D1 batch, so overlapping cycles (poller, cron fallback,
    manual `/admin/run`) skip with `feed: "locked"` and cannot double-send while a normal cycle spends one subrequest on
    lock + KV reads + queue presence. Long-running work (AI classification, notification sends) renews the lease every
@@ -306,7 +309,8 @@ cycle:
    Idle stages are skipped from those probes, so an idle cycle only touches D1 for the start batch and lock release.
    `live_last_ts` is only written when the feed cursor actually moves, and `meta_failure_count` is only reset when it
    was non-zero (on any successful RSS feed check, including `304 Not Modified`).
-2. Fetches `LIVE_URL?last=<live_last_ts>` (first run uses `now - INITIAL_LOOKBACK_SECONDS`) and upserts `type=Deal`,
+2. Fetches `LIVE_URL?last=<live_last_ts>` (first run uses `now - INITIAL_LOOKBACK_SECONDS`; subsequent requests use a
+   2 s cursor overlap for the API's strict `timestamp > last` filter, deduped by the insert) and upserts `type=Deal`,
    `action=Post` records into `deals` in one D1 batch. Existing rows are left untouched.
 3. For up to `MAX_CLASSIFY_PER_CYCLE` unclassified deals, after checking the UTC-day budget (`MAX_CLASSIFY_PER_DAY`
    successful classifications; excess rows stay unclassified and count in `classify_budget_skipped`): skips stale deals

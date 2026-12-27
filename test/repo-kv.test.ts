@@ -271,4 +271,41 @@ describe("stats batching", () => {
       learning_started_at: now - 1000,
     });
   });
+  it("batches notification status updates into one D1 subrequest per status", async () => {
+    const db = new MemoryD1();
+    const repo = new Repo(db.asD1());
+    const now = 1_800_000_000;
+    for (let i = 1; i <= 12; i += 1) {
+      await db
+        .prepare(
+          `INSERT INTO notifications (node_id, status, attempts, created_at, next_attempt_ts)
+           VALUES (?, 'pending', 0, ?, ?)`,
+        )
+        .bind(i, now, now)
+        .run();
+    }
+    db.subrequests = 0;
+    await repo.markNotificationsSummarized([1, 2, 3, 4], now);
+    expect(db.subrequests).toBe(1);
+    await repo.markNotificationsSuppressed([
+      { nodeId: 5, reason: "store muted before delivery" },
+      { nodeId: 6, reason: "deal expired before delivery" },
+    ]);
+    await repo.markNotificationsFailed([{ nodeId: 7, attempts: 3, error: "bad" }]);
+    expect(db.subrequests).toBe(3);
+    const rows = await db
+      .prepare(
+        "SELECT node_id, status, error FROM notifications WHERE node_id <= 7 ORDER BY node_id",
+      )
+      .all<{ node_id: number; status: string; error: string | null }>();
+    expect(rows.results).toEqual([
+      { node_id: 1, status: "summarized", error: null },
+      { node_id: 2, status: "summarized", error: null },
+      { node_id: 3, status: "summarized", error: null },
+      { node_id: 4, status: "summarized", error: null },
+      { node_id: 5, status: "suppressed", error: "store muted before delivery" },
+      { node_id: 6, status: "suppressed", error: "deal expired before delivery" },
+      { node_id: 7, status: "failed", error: "bad" },
+    ]);
+  });
 });

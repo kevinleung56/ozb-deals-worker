@@ -92,6 +92,9 @@ const MUTE_UNIT_SECONDS: Record<string, number> = {
   w: 604_800,
 };
 
+// Keep parsed durations inside a range that formats cleanly and avoids date overflow.
+const MAX_TIMED_SECONDS = 10 * 365 * 86_400;
+
 function parseMuteCommand(
   args: string,
 ): { merchant: string; durationSeconds: number | null; durationLabel: string | null } | null {
@@ -100,15 +103,15 @@ function parseMuteCommand(
   const match = /^(.*\S)\s+(\d+)\s*([mhdw])$/i.exec(trimmed);
   if (!match) return { merchant: trimmed, durationSeconds: null, durationLabel: null };
   const amount = Number(match[2]);
-  if (!Number.isFinite(amount) || amount <= 0) {
-    return { merchant: trimmed, durationSeconds: null, durationLabel: null };
-  }
+  if (!Number.isSafeInteger(amount) || amount <= 0) return null;
   const unit = match[3].toLowerCase();
+  const seconds = amount * MUTE_UNIT_SECONDS[unit];
+  if (!Number.isSafeInteger(seconds) || seconds > MAX_TIMED_SECONDS) return null;
   const unitName: Record<string, string> = { m: "minute", h: "hour", d: "day", w: "week" };
   const label = `${amount} ${unitName[unit]}${amount === 1 ? "" : "s"}`;
   return {
     merchant: match[1].trim(),
-    durationSeconds: amount * MUTE_UNIT_SECONDS[unit],
+    durationSeconds: seconds,
     durationLabel: label,
   };
 }
@@ -124,18 +127,32 @@ function parseNodeIdArg(args: string): number | null {
   return Number.isSafeInteger(nodeId) && nodeId > 0 ? nodeId : null;
 }
 
+const localDateFormatters = new Map<string, Intl.DateTimeFormat>();
+
 function formatLocalDateTime(ts: number, timeZone: string): string {
-  const parts = new Intl.DateTimeFormat("en-AU", {
-    timeZone,
-    day: "2-digit",
-    month: "short",
-    year: "numeric",
-    hour: "2-digit",
-    minute: "2-digit",
-    hourCycle: "h23",
-  }).formatToParts(new Date(ts * 1000));
-  const get = (type: string): string => parts.find((part) => part.type === type)?.value ?? "";
-  return `${get("day")} ${get("month")} ${get("year")} ${get("hour")}:${get("minute")}`;
+  if (!Number.isFinite(ts)) return "unknown time";
+  try {
+    let formatter = localDateFormatters.get(timeZone);
+    if (!formatter) {
+      formatter = new Intl.DateTimeFormat("en-AU", {
+        timeZone,
+        day: "2-digit",
+        month: "short",
+        year: "numeric",
+        hour: "2-digit",
+        minute: "2-digit",
+        hourCycle: "h23",
+      });
+      localDateFormatters.set(timeZone, formatter);
+    }
+    const parts = formatter.formatToParts(new Date(ts * 1000));
+    const get = (type: Intl.DateTimeFormatPartTypes): string =>
+      parts.find((part) => part.type === type)?.value ?? "";
+    const rendered = `${get("day")} ${get("month")} ${get("year")} ${get("hour")}:${get("minute")}`;
+    return rendered.trim() === "" ? "unknown time" : rendered;
+  } catch {
+    return "unknown time";
+  }
 }
 
 export const HELP_TEXT = [
@@ -463,16 +480,24 @@ async function buildProfileReply(
   ctx: BotContext,
   evidence = false,
 ): Promise<{ text: string; replyMarkup: Record<string, unknown> }> {
+  if (evidence) {
+    const [inputs, mutes] = await Promise.all([
+      ctx.repo.loadClassifierInputs(ctx.now),
+      ctx.repo.listMutes(ctx.now),
+    ]);
+    return {
+      text: truncate(formatProfileEvidence(ctx.config, inputs, mutes), 4000),
+      replyMarkup: profileKeyboard(true),
+    };
+  }
   const [stats, inputs, mutes] = await Promise.all([
     ctx.repo.stats(ctx.now),
     ctx.repo.loadClassifierInputs(ctx.now),
     ctx.repo.listMutes(ctx.now),
   ]);
   return {
-    text: evidence
-      ? formatProfileEvidence(ctx.config, inputs, mutes)
-      : formatProfile(ctx.config, inputs, mutes, stats, ctx.now),
-    replyMarkup: profileKeyboard(evidence),
+    text: truncate(formatProfile(ctx.config, inputs, mutes, stats, ctx.now), 4000),
+    replyMarkup: profileKeyboard(false),
   };
 }
 
@@ -482,7 +507,11 @@ async function sendProfileWithConfirmation(
   confirmation: string,
 ): Promise<void> {
   const profile = await buildProfileReply(ctx);
-  await ctx.telegram.sendText(chatId, `${confirmation}\n\n${profile.text}`, profile.replyMarkup);
+  await ctx.telegram.sendText(
+    chatId,
+    truncate(`${confirmation}\n\n${profile.text}`, 4000),
+    profile.replyMarkup,
+  );
 }
 
 async function handleProfileInput(update: TelegramUpdate, ctx: BotContext): Promise<string> {
@@ -672,10 +701,11 @@ function parsePauseDuration(raw: string): { seconds: number; label: string } | n
   const match = /^(\d+)\s*([mhdw])?$/.exec(trimmed);
   if (!match) return null;
   const amount = Number(match[1]);
-  if (!Number.isFinite(amount) || amount <= 0) return null;
+  if (!Number.isSafeInteger(amount) || amount <= 0) return null;
   const unit = match[2] ?? "h";
   const unitName: Record<string, string> = { m: "minute", h: "hour", d: "day", w: "week" };
   const seconds = amount * MUTE_UNIT_SECONDS[unit];
+  if (!Number.isSafeInteger(seconds) || seconds > MAX_TIMED_SECONDS) return null;
   return {
     seconds,
     label: `${amount} ${unitName[unit]}${amount === 1 ? "" : "s"}`,

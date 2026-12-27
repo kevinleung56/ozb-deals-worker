@@ -22,9 +22,28 @@ const WEEKDAYS: Record<string, number> = {
   Sat: 6,
 };
 
+const localPartsFormatters = new Map<string, Intl.DateTimeFormat>();
+
+function localPartsFormatter(timeZone: string): Intl.DateTimeFormat {
+  let formatter = localPartsFormatters.get(timeZone);
+  if (!formatter) {
+    formatter = new Intl.DateTimeFormat("en-US", {
+      timeZone,
+      hourCycle: "h23",
+      year: "numeric",
+      month: "2-digit",
+      day: "2-digit",
+      hour: "2-digit",
+      weekday: "short",
+    });
+    localPartsFormatters.set(timeZone, formatter);
+  }
+  return formatter;
+}
+
 export function isValidTimeZone(value: string): boolean {
   try {
-    new Intl.DateTimeFormat("en-US", { timeZone: value }).format(new Date());
+    localPartsFormatter(value).format(new Date());
     return true;
   } catch {
     return false;
@@ -32,15 +51,7 @@ export function isValidTimeZone(value: string): boolean {
 }
 
 export function localParts(nowSeconds: number, timeZone: string): LocalParts {
-  const parts = new Intl.DateTimeFormat("en-US", {
-    timeZone,
-    hourCycle: "h23",
-    year: "numeric",
-    month: "2-digit",
-    day: "2-digit",
-    hour: "2-digit",
-    weekday: "short",
-  }).formatToParts(new Date(nowSeconds * 1000));
+  const parts = localPartsFormatter(timeZone).formatToParts(new Date(nowSeconds * 1000));
   const get = (type: Intl.DateTimeFormatPartTypes): string =>
     parts.find((part) => part.type === type)?.value ?? "";
   const year = Number(get("year"));

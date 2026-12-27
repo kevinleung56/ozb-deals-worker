@@ -254,6 +254,19 @@ export class Repo {
     return row ? row.value : null;
   }
 
+  /** Read several KV keys in one D1 query (absent keys are omitted). */
+  async getKVs(keys: string[]): Promise<Map<string, string>> {
+    const unique = [...new Set(keys)];
+    const out = new Map<string, string>();
+    if (unique.length === 0) return out;
+    const res = await this.db
+      .prepare(`SELECT key, value FROM kv WHERE key IN (${unique.map(() => "?").join(", ")})`)
+      .bind(...unique)
+      .all<{ key: string; value: string }>();
+    for (const row of rowsOf(res)) out.set(row.key, row.value);
+    return out;
+  }
+
   private kvUpsertStatement(key: string, value: string): D1PreparedStatement {
     return this.db
       .prepare(
@@ -1279,6 +1292,54 @@ export class Repo {
       .run();
   }
 
+  /** Mark a whole overflow batch summarized in one D1 batch (one subrequest). */
+  async markNotificationsSummarized(
+    nodeIds: number[],
+    now: number,
+    messageId: number | null = null,
+  ): Promise<void> {
+    if (nodeIds.length === 0) return;
+    await this.db.batch(
+      nodeIds.map((nodeId) =>
+        this.db
+          .prepare(
+            `UPDATE notifications
+             SET status = 'summarized', sent_at = ?, attempts = attempts + 1, message_id = ?, error = NULL
+             WHERE node_id = ?`,
+          )
+          .bind(now, messageId, nodeId),
+      ),
+    );
+  }
+
+  async markNotificationsSuppressed(
+    items: Array<{ nodeId: number; reason: string }>,
+  ): Promise<void> {
+    if (items.length === 0) return;
+    await this.db.batch(
+      items.map((item) =>
+        this.db
+          .prepare("UPDATE notifications SET status = 'suppressed', error = ? WHERE node_id = ?")
+          .bind(item.reason.slice(0, 200), item.nodeId),
+      ),
+    );
+  }
+
+  async markNotificationsFailed(
+    items: Array<{ nodeId: number; attempts: number; error: string }>,
+  ): Promise<void> {
+    if (items.length === 0) return;
+    await this.db.batch(
+      items.map((item) =>
+        this.db
+          .prepare(
+            "UPDATE notifications SET status = 'failed', attempts = ?, error = ? WHERE node_id = ?",
+          )
+          .bind(item.attempts, item.error.slice(0, 500), item.nodeId),
+      ),
+    );
+  }
+
   async countSentSince(ts: number): Promise<number> {
     const row = await this.db
       .prepare("SELECT COUNT(*) AS n FROM notifications WHERE status = 'sent' AND sent_at >= ?")
@@ -1943,7 +2004,8 @@ export class Repo {
 
   // ------------------------------------------------------------------ mutes
   async addMute(merchant: string, now: number, expiresAt: number | null = null): Promise<void> {
-    const key = merchantKey(merchant);
+    const clean = merchant.trim().slice(0, 80);
+    const key = merchantKey(clean);
     if (!key) return;
     await this.db.batch([
       this.db
@@ -1954,7 +2016,7 @@ export class Repo {
              created_at = excluded.created_at,
              expires_at = excluded.expires_at`,
         )
-        .bind(key, merchant.trim().slice(0, 80), now, expiresAt),
+        .bind(key, clean, now, expiresAt),
       this.kvUpsertStatement("shopper_signals_changed_at", String(now)),
     ]);
     if (this.kvPrefetch) this.kvPrefetch.set("shopper_signals_changed_at", String(now));
@@ -2028,7 +2090,7 @@ export class Repo {
     text: string,
     now = Math.floor(Date.now() / 1000),
   ): Promise<boolean> {
-    const clean = text.replace(/\s+/g, " ").trim();
+    const clean = text.replace(/\s+/g, " ").trim().slice(0, 200);
     const res = await this.db
       .prepare("DELETE FROM preferences WHERE kind = ? AND text = ? COLLATE NOCASE")
       .bind(kind, clean)

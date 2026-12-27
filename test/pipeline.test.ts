@@ -218,7 +218,8 @@ describe("runCycle", () => {
       alerts_queued: 0,
       notifications_sent: 0,
     });
-    expect(urls[1]).toContain(`last=${now - 50}`);
+    // Two-second overlap protects against same-second strict `timestamp > last`.
+    expect(urls[1]).toContain(`last=${now - 52}`);
     expect(telegram.sentAlerts).toHaveLength(1);
     expect(prompts).toHaveLength(2);
   });
@@ -2740,6 +2741,57 @@ describe("alert burst handling", () => {
     expect(grouped.results).toEqual([
       { status: "sent", n: 2 },
       { status: "summarized", n: 4 },
+    ]);
+  });
+
+  it("batches overflow updates, skips stale overflow and keeps summaries under Telegram limits", async () => {
+    const { db, repo, env } = setup();
+    const now = 1_800_000_000;
+    // 22 alerts: 2 individual + 20 overflow (one stale + 19 summarized).
+    for (let i = 0; i < 22; i += 1) {
+      const nodeId = 9700 + i;
+      const posted = i === 21 ? now - 9_000 : now - 200;
+      await repo.upsertLiveDeal(
+        {
+          nodeId,
+          title: `${i === 20 ? '<&"'.repeat(30) : "Samsung SSD"} ${nodeId} $149 @ Amazon AU`,
+          permalink: `https://www.ozbargain.com.au/node/${nodeId}?${"a&b".repeat(20)}`,
+          dealType: "Deal",
+          action: "Post",
+          postedTs: posted,
+          author: "",
+        },
+        posted,
+      );
+      await repo.saveClassification(
+        nodeId,
+        okResult("alert", 0.9, 4, "electronics") as never,
+        now - 190,
+      );
+      await repo.enqueueNotification(nodeId, now - 100 + i, null);
+    }
+    const { impl } = feedFetch({ timestamp: now - 5, records: [] });
+    const telegram = new FakeTelegram();
+    const config = makeConfig({
+      learningPhaseDays: 0,
+      rssUrl: "",
+      maxNotifyPerCycle: 2,
+      maxAlertAgeSeconds: 7200,
+      quietHoursStart: null,
+      quietHoursEnd: null,
+    });
+    const summary = await runCycle(env, now, depsWith(impl, alwaysAlertAi, telegram, config));
+    expect(summary).toMatchObject({ notifications_sent: 2, notifications_suppressed: 1 });
+    const overflowSummary = telegram.texts.find((t) => t.text.includes("More while you were away"));
+    expect(overflowSummary).toBeDefined();
+    expect(overflowSummary!.text.length).toBeLessThanOrEqual(4000);
+    const grouped = await db
+      .prepare("SELECT status, COUNT(*) AS n FROM notifications GROUP BY status ORDER BY status")
+      .all<{ status: string; n: number }>();
+    expect(grouped.results).toEqual([
+      { status: "sent", n: 2 },
+      { status: "summarized", n: 19 },
+      { status: "suppressed", n: 1 },
     ]);
   });
 

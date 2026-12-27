@@ -57,7 +57,13 @@ export const CYCLE_KV_KEYS = [
   "discovery_swept_at",
   "max_pushes_per_day",
   "learning_completed",
+  "alerts_paused_until",
 ];
+
+// Overlap the feed cursor slightly because the API filters `timestamp > last`
+// with second precision: a post accepted in the same second as the previous
+// response timestamp would otherwise be skipped permanently.
+export const LIVE_FEED_OVERLAP_SECONDS = 2;
 
 // Even if no deal/meta/classification changed, re-run discovery this often.
 // Covers out-of-band changes such as a merchant unmute or an isolate restart.
@@ -272,9 +278,10 @@ async function pollLive(
 ): Promise<void> {
   const storedLast = await repo.getIntKV("live_last_ts");
   const last = storedLast ?? now - config.initialLookbackSeconds;
+  const requestLast = storedLast === null ? last : Math.max(0, last - LIVE_FEED_OVERLAP_SECONDS);
   let response;
   try {
-    response = await fetchLive(config.liveUrl, last, {
+    response = await fetchLive(config.liveUrl, requestLast, {
       timeoutMs: config.feedTimeoutMs,
       fetchImpl: deps.fetchImpl,
     });
@@ -835,20 +842,12 @@ async function flushNotifications(
       continue;
     }
 
+    let messageId: number;
     try {
-      const messageId = await telegram.sendAlert(ctx, config.telegramChatId, {
+      messageId = await telegram.sendAlert(ctx, config.telegramChatId, {
         learningMode,
         learningDay: learning.day,
         feedbackTotal: learning.feedbackTotal,
-      });
-      await repo.markNotificationSent(nodeId, now, messageId || null);
-      sentTotal24h += 1;
-      if (!isAlert) sentNonAlert24h += 1;
-      summary.notifications_sent += 1;
-      log("info", "alert pushed", {
-        node_id: nodeId,
-        title: ctx.title.slice(0, 120),
-        learning_mode: learningMode,
       });
     } catch (err) {
       const attempts = attemptsSoFar + 1;
@@ -868,27 +867,61 @@ async function flushNotifications(
           error: message,
         });
       }
+      continue;
+    }
+    sentTotal24h += 1;
+    if (!isAlert) sentNonAlert24h += 1;
+    summary.notifications_sent += 1;
+    log("info", "alert pushed", {
+      node_id: nodeId,
+      title: ctx.title.slice(0, 120),
+      learning_mode: learningMode,
+    });
+    try {
+      await repo.markNotificationSent(nodeId, now, messageId || null);
+    } catch (err) {
+      // The message reached Telegram; keep the send counted and log the D1
+      // bookkeeping failure separately from Telegram delivery failures.
+      log("error", "alert sent but marking notification sent failed", {
+        node_id: nodeId,
+        error: errorMessage(err),
+      });
     }
   }
 
   if (overflow.length > 0) {
     const summaryItems: Array<{ nodeId: number; title: string; link: string }> = [];
+    const suppressedOverflow: Array<{ nodeId: number; reason: string }> = [];
+    const failedOverflow: Array<{ nodeId: number; attempts: number; error: string }> = [];
     for (const note of overflow) {
       const nodeId = note.nodeId;
       if (note.expired) {
-        await repo.markNotificationSuppressed(nodeId, "deal expired before delivery");
+        suppressedOverflow.push({ nodeId, reason: "deal expired before delivery" });
         summary.notifications_suppressed += 1;
         continue;
       }
       const ctx = note.ctx;
       if (!ctx) {
-        await repo.markNotificationFailed(nodeId, note.attempts + 1, "missing alert context");
+        failedOverflow.push({
+          nodeId,
+          attempts: note.attempts + 1,
+          error: "missing alert context",
+        });
         summary.notifications_failed += 1;
         continue;
       }
       const merchant = (ctx.merchant || extractMerchant(ctx.title)).trim();
       if (merchant && mutedKeys.has(merchantKey(merchant))) {
-        await repo.markNotificationSuppressed(nodeId, "store muted before delivery");
+        suppressedOverflow.push({ nodeId, reason: "store muted before delivery" });
+        summary.notifications_suppressed += 1;
+        continue;
+      }
+      if (
+        ctx.postedTs !== null &&
+        ctx.postedTs !== undefined &&
+        now - Number(ctx.postedTs) > config.maxAlertAgeSeconds
+      ) {
+        suppressedOverflow.push({ nodeId, reason: "deal became stale before delivery" });
         summary.notifications_suppressed += 1;
         continue;
       }
@@ -898,22 +931,42 @@ async function flushNotifications(
         link: ctx.permalink || `https://www.ozbargain.com.au/node/${nodeId}`,
       });
     }
+    // Batch overflow status updates so a 50-item burst costs a handful of D1
+    // subrequests instead of one per notification.
+    await repo.markNotificationsSuppressed(suppressedOverflow);
+    await repo.markNotificationsFailed(failedOverflow);
     if (summaryItems.length > 0) {
       const lines = ["<b>More while you were away</b>"];
+      const maxChars = 3800;
+      let used = lines[0].length;
+      let shown = 0;
       for (const item of summaryItems.slice(0, 20)) {
-        lines.push(
-          `• <a href="${htmlEscape(item.link)}">${htmlEscape(truncate(item.title, 90))}</a>`,
-        );
+        const line = `• <a href="${htmlEscape(item.link)}">${htmlEscape(truncate(item.title, 90))}</a>`;
+        if (used + line.length + 1 > maxChars) break;
+        lines.push(line);
+        used += line.length + 1;
+        shown += 1;
       }
-      if (summaryItems.length > 20) lines.push(`…and ${summaryItems.length - 20} more`);
+      if (shown < summaryItems.length) lines.push(`…and ${summaryItems.length - shown} more`);
+      let delivered = false;
       try {
         await telegram.sendHtml(config.telegramChatId, lines.join("\n"));
-        for (const item of summaryItems) {
-          await repo.markNotificationSummarized(item.nodeId, now);
-        }
-        log("info", "burst overflow summarized", { count: summaryItems.length });
+        delivered = true;
       } catch (err) {
         log("warn", "burst overflow summary failed", { error: errorMessage(err) });
+      }
+      if (delivered) {
+        try {
+          await repo.markNotificationsSummarized(
+            summaryItems.map((item) => item.nodeId),
+            now,
+          );
+          log("info", "burst overflow summarized", { count: summaryItems.length });
+        } catch (err) {
+          log("error", "burst overflow sent but status update failed", {
+            error: errorMessage(err),
+          });
+        }
       }
     }
   }

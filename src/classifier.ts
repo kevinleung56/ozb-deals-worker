@@ -203,10 +203,12 @@ export function parseClassificationPayload(input: unknown): ParsedClassification
   if (verdictRaw !== "alert" && verdictRaw !== "maybe" && verdictRaw !== "ignore") {
     throw new ClassifierError(`unexpected verdict: ${JSON.stringify(fields.verdict)}`);
   }
-  let confidence = toNumber(fields.confidence);
+  const rawConfidence = fields.confidence;
+  let confidence = toNumber(rawConfidence);
   if (confidence === null)
     throw new ClassifierError("classifier response has no numeric confidence");
-  if (confidence > 1 && confidence <= 100) confidence /= 100;
+  const percentString = typeof rawConfidence === "string" && rawConfidence.trim().endsWith("%");
+  if (!percentString && confidence > 1 && confidence <= 100) confidence /= 100;
   confidence = Math.min(1, Math.max(0, confidence));
 
   let match = toNumber(fields.match ?? fields.match_score);
