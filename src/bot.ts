@@ -1,6 +1,11 @@
 /** Telegram update handling: inline feedback buttons + text commands. */
 import type { AppConfig } from "./config";
-import { learningPhaseInfo } from "./learning";
+import {
+  LEARNING_FEEDBACK_TARGET,
+  LEARNING_LIKE_TARGET,
+  learningPhaseInfo,
+  parseLearningCompletion,
+} from "./learning";
 import { localParts } from "./schedule";
 import { feedbackFooter, parseCallbackData, TelegramError, type TelegramClient } from "./telegram";
 import type { Repo } from "./repo";
@@ -170,15 +175,31 @@ function formatStats(
       rawStarted === null || rawStarted === undefined || rawStarted === ""
         ? null
         : Number(rawStarted);
-    const phase = learningPhaseInfo(
+    const feedbackTotal = Number(s.feedback_total ?? 0);
+    const feedbackLikes = Number(s.feedback_likes ?? 0);
+    const phaseInfo = learningPhaseInfo(
       startedAt !== null && Number.isFinite(startedAt) ? startedAt : null,
       config.learningPhaseDays,
       now,
+      { total: feedbackTotal, likes: feedbackLikes },
     );
+    const completion = parseLearningCompletion(
+      typeof s.learning_completed === "string" ? s.learning_completed : null,
+    );
+    const phase =
+      completion && completion.startedAt === startedAt
+        ? { ...phaseInfo, active: false, exitReason: completion.reason }
+        : phaseInfo;
     if (phase.active && phase.endsAt !== null) {
       lines.push(
-        `Learning phase: day ${phase.day} of ${config.learningPhaseDays} (ends ${localParts(phase.endsAt, config.timeZone).dateKey})`,
+        `Learning phase: day ${phase.day} of ${config.learningPhaseDays} (ends ${localParts(phase.endsAt, config.timeZone).dateKey}) · feedback ${feedbackTotal}/${LEARNING_FEEDBACK_TARGET} · likes ${feedbackLikes}/${LEARNING_LIKE_TARGET}`,
       );
+    } else if (startedAt !== null && config.learningPhaseDays > 0) {
+      const reason =
+        phase.exitReason === "feedback"
+          ? `${LEARNING_FEEDBACK_TARGET} feedback / ${LEARNING_LIKE_TARGET} likes`
+          : "time limit";
+      lines.push(`Learning phase: complete (${reason})`);
     } else {
       lines.push("Learning phase: off");
     }
@@ -485,6 +506,7 @@ async function handleCommand(update: TelegramUpdate, ctx: BotContext): Promise<s
         break;
       }
       const cleared = await ctx.repo.clearShopperSignals(ctx.now);
+      await ctx.repo.deleteKV("learning_completed");
       if (ctx.config.learningPhaseDays > 0) {
         await ctx.repo.setKV("learning_started_at", String(ctx.now));
       }

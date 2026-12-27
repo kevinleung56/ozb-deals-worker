@@ -124,9 +124,9 @@ export function loadConfig(env: Env): AppConfig {
     aiTimeoutMs: 25_000,
     alertMinConfidence: clamp(num(env.ALERT_MIN_CONFIDENCE, 0.6), 0, 1),
     maxPushesPerDay: Math.max(1, Math.floor(num(env.MAX_PUSHES_PER_DAY, 15))),
-    // Time-boxed onboarding: broad high-recall pushes for this many days after
-    // first run or /clear confirm, independent of how many deals are rated.
-    learningPhaseDays: clamp(Math.floor(num(env.LEARNING_PHASE_DAYS, 14)), 0, 365),
+    // Time-boxed onboarding: broad high-recall pushes for up to this many days
+    // after first run or /clear confirm, ending early after enough feedback.
+    learningPhaseDays: clamp(Math.floor(num(env.LEARNING_PHASE_DAYS, 7)), 0, 365),
     // Community-hot discovery lane thresholds (all optional, tunable vars).
     hotWindowSeconds,
     hotFastSeconds,

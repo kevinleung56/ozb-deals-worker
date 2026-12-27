@@ -1,11 +1,10 @@
 # ozb-deals-worker
 
 Zero-cost OzBargain deal recommender that runs entirely on **Cloudflare Workers + Workers AI + D1 + Telegram**.
-A Durable Object alarm polls the OzBargain live feed about every 20 seconds, classifies each new deal against your
+A Durable Object alarm polls the OzBargain live feed about every 10 seconds, classifies each new deal against your
 profile with a Workers AI LLM, and pushes matches to Telegram with 👍 / 👎 / 🔕 buttons that feed back into future
-classifications. During the first 14 days after setup or `/clear confirm` (the learning phase) it pushes `alert` and
-`maybe` deals at the full daily cap so there is plenty to rate, and a permanent community-hot discovery lane pushes
-fast-upvoted OzBargain deals regardless of taste. A 1-minute cron trigger stays as a watchdog that re-arms the alarm
+classifications. During the learning phase after setup or `/clear confirm` it pushes `alert` and `maybe` deals to build
+a profile, and a permanent community-hot discovery lane pushes fast-upvoted OzBargain deals regardless of taste. A 1-minute cron trigger stays as a watchdog that re-arms the alarm
 and falls back to a direct cycle if the poller is ever down.
 
 ```
@@ -145,13 +144,14 @@ Tapping a button records the feedback, toasts a confirmation, removes the keyboa
 `👍 Recorded: more deals like this`. Only the owner chat (both `from.id` and `chat.id` equal `TELEGRAM_CHAT_ID`) can use
 buttons or commands; other updates are acknowledged with 200 and ignored.
 
-**Learning phase (14 days):** the taste profile starts blank. On the first cycle after deploy the Worker records
-`learning_started_at` in D1 `kv`; it also resets that clock on `/clear confirm`. For `LEARNING_PHASE_DAYS` (default 14,
+**Learning phase (up to 7 days):** the taste profile starts blank. On the first cycle after deploy the Worker records
+`learning_started_at` in D1 `kv`; it also resets that clock on `/clear confirm`. For `LEARNING_PHASE_DAYS` (default 7,
 `0` disables) the classifier runs in onboarding mode: it leans permissive, and every `alert` at or above
-`ALERT_MIN_CONFIDENCE` plus **every `maybe` verdict** is queued for Telegram at the normal `MAX_PUSHES_PER_DAY` cap.
-Alerts carry the hint `Onboarding — tap 👍 or 👎 to teach me.` The phase ends only by elapsed time, never by ratings
-or a first tap, and unrated deals are never treated as negative feedback. Feedback accumulated during the phase still
-shapes the prompt.
+`ALERT_MIN_CONFIDENCE` plus **every `maybe` verdict** is queued for Telegram. During onboarding, `alert` notifications
+bypass the daily cap while `maybe` notifications stay bound by `MAX_PUSHES_PER_DAY` (or `/limit`). The phase ends when
+**20 feedback reactions with at least 5 likes** have been recorded, or after the 7-day time limit — whichever comes
+first. Alerts carry the hint `Onboarding — tap 👍 or 👎 to teach me.` Unrated deals are never treated as negative
+feedback.
 
 **Community-hot discovery lane (always on):** deals can also be pushed because the OzBargain community is excited
 about them, even when the classifier says `ignore` for your taste. Evaluated from fresh RSS metadata during the first
@@ -178,22 +178,23 @@ about them, even when the classifier says `ignore` for your taste. Evaluated fro
 | `/prefs` | Show added wants/avoids and muted stores |
 | `/feedback` | Show your latest 10 👍/👎/🔕 feedback records |
 | `/limit [1-50\|reset]` | Show or change the daily alert cap override stored in D1 `kv` (`reset` returns to `MAX_PUSHES_PER_DAY`) |
-| `/clear confirm` | Delete all feedback, wants/avoids and mutes and restart the 14-day learning phase (`/clear` alone only shows a warning) |
+| `/clear confirm` | Delete all feedback, wants/avoids and mutes and restart the learning phase (up to 7 days; `/clear` alone only shows a warning) |
 | `/mute <store> [duration]` | Never classify or alert deals from this store; optional duration like `7d`/`12h`/`30m`/`2w` makes it temporary (default permanent) |
 | `/unmute <store>` | Remove from mute list (case-insensitive) |
 | `/mutes` | List active muted stores (temporary ones show their expiry) |
 | `/undo` | Undo your most recent feedback (also unmutes if it was a 🔕 tap) |
 | `/why <nodeId>` | Show verdict, confidence, match/category, model, reason, price history and alert status/suppression reason (node id or OzBargain URL) |
 | `/forgetprice <nodeId>` | Clear the product price-history baseline for that deal's product |
-| `/stats` | Pipeline/deal/feedback counters, `Discovery pushes`, `Sent last 24h: X / cap`, and `Learning phase: day N of 14 (ends …)` or `off` |
+| `/stats` | Pipeline/deal/feedback counters, `Discovery pushes`, `Sent last 24h: X / cap`, and learning progress (`day N of 7`, feedback/likes progress, or completion reason) |
 
 ### Habit learning
 
-There is no baked-in taste profile: the base `PROFILE_*` vars are blank by default. `learning.ts` uses a time-boxed
-**learning phase** stored in D1 `kv` (`learning_started_at`): for 14 days after first run or `/clear confirm` the
-classifier prompt is permissive and both `alert` and `maybe` verdicts are pushed, giving plenty of deals to rate. It
-ends by elapsed time only; unrated deals never count as negative feedback. A seed `PROFILE_*` env profile can still be
-set in `cloudflare.config.ts` and is included in the prompt alongside learned preferences.
+There is no baked-in taste profile: the base `PROFILE_*` vars are blank by default. `learning.ts` tracks the
+**learning phase** stored in D1 `kv` (`learning_started_at`): after first run or `/clear confirm` the classifier
+prompt is permissive and both `alert` and `maybe` verdicts are pushed, giving plenty of deals to rate. The phase ends
+after **20 feedback reactions with at least 5 likes**, or after **7 days** maximum, whichever comes first; unrated
+deals never count as negative feedback. A seed `PROFILE_*` env profile can still be set in `cloudflare.config.ts` and
+is included in the prompt alongside learned preferences.
 
 Feedback is stored in D1 (`feedback`, `mutes`, `preferences`) and injected into every classification prompt:
 
@@ -225,8 +226,8 @@ Edit the `worker.env` bindings in `cloudflare.config.ts` (re-deploy with `npx cf
 | --- | --- | --- |
 | `CLASSIFIER_MODEL` | `@cf/mistralai/mistral-small-3.1-24b-instruct` | Any Workers AI chat model; falls back to retry without `response_format` if the model rejects JSON schema. `GET /admin/smoke?model=...&title=...` tests a model/title without writing to D1 |
 | `ALERT_MIN_CONFIDENCE` | `0.6` | Push only `verdict=alert` at or above this confidence |
-| `MAX_PUSHES_PER_DAY` | `15` | Rolling 24 h cap on Telegram pushes (all modes, including discovery pushes); `/limit <1-50>` can override it from chat |
-| `LEARNING_PHASE_DAYS` | `14` | Days after first run or `/clear confirm` with a permissive prompt and both `alert` and `maybe` pushed; `0` disables (0–365) |
+| `MAX_PUSHES_PER_DAY` | `15` | Rolling 24 h cap on Telegram pushes (all modes, including discovery pushes); during learning it caps `maybe` notifications while `alert`s bypass it; `/limit <1-50>` can override it from chat |
+| `LEARNING_PHASE_DAYS` | `7` | Max days after first run or `/clear confirm` with permissive prompt and both `alert` and `maybe`; also ends early after 20 feedback reactions with ≥5 likes; `0` disables (0–365) |
 | `HOT_WINDOW_MINUTES` | `60` | Window after posting for community-hot evaluation and always-push raw upvotes (5–240) |
 | `HOT_FAST_MINUTES` | `30` | Fast window for net-vote and comment-supported triggers (1–240, capped to the hot window) |
 | `HOT_MIN_UPVOTES` | `20` | Raw upvotes inside `HOT_WINDOW_MINUTES` that always push, regardless of downvotes |
@@ -294,8 +295,9 @@ cycle:
    (`age_filter`), expired/deal-meta-excluded deals and muted stores (`mute_filter`); otherwise calls the LLM (chunks of
    `CLASSIFY_CONCURRENCY`, applied in row order; `FALLBACK_CLASSIFIER_MODEL` handles primary failures; after 2 primary
    failures remaining chunks skip the primary) and saves the verdict, call log and (for alerts at ≥ threshold) the queue
-   entry in one D1 batch. During the 14-day learning phase (`LEARNING_PHASE_DAYS`), the prompt runs in permissive
-   onboarding mode and queues both `alert` (at/above threshold) and every `maybe` verdict; it ends only by elapsed time.
+   entry in one D1 batch. During the learning phase (`LEARNING_PHASE_DAYS`, default 7), the prompt runs in permissive
+   onboarding mode and queues both `alert` (at/above threshold) and every `maybe` verdict; it ends after 20 feedback
+   reactions with at least 5 likes or the time limit, whichever comes first.
    If a deal fails classification it stays unclassified but moves behind fresh deals for the next cycle
    (`classifier_calls` failure count orders the queue), so one bad title cannot block other deals. After 2 consecutive
    classifier errors the cycle stops classifying early (likely outage/quota), and retries next cycle. Alert-worthy
@@ -314,8 +316,9 @@ cycle:
    or new-low price gate blocks it); the lane never bypasses muted stores, quiet hours or the daily cap.
 5. Flushes due `notifications` using one joined query for context, in priority order (`alert` before `maybe`, then
    higher match score/confidence) so a tight daily cap favours the strongest deals: enforces the rolling-24 h push cap
-   (over-cap alerts are marked `suppressed`), suppresses alerts for stores muted before delivery, re-checks deal
-   expiry, sends via Telegram, retries failures with backoff, and marks permanently failed after `MAX_PUSH_ATTEMPTS`. During the learning phase alerts carry the onboarding hint. During
+   (over-cap notifications are marked `suppressed`; during learning `alert`s bypass the cap and only `maybe`s count
+   against it), suppresses alerts for stores muted before delivery, re-checks deal expiry, sends via Telegram, retries
+   failures with backoff, and marks permanently failed after `MAX_PUSH_ATTEMPTS`. During the learning phase alerts carry the onboarding hint. During
    local quiet hours nothing is sent and the due-notification query is skipped; pending notifications wait and go out
    when the window ends.
 6. Releases the lock.

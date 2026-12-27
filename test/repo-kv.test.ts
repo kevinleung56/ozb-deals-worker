@@ -24,6 +24,8 @@ describe("cycle KV batching", () => {
       unclassified: false,
       maybeDue: false,
       notificationsDue: false,
+      feedbackTotal: 0,
+      feedbackLikes: 0,
     });
     expect(db.subrequests).toBe(1);
 
@@ -69,7 +71,13 @@ describe("cycle KV batching", () => {
     expect(start).toEqual({
       locked: true,
       token: expect.any(String),
-      state: { unclassified: true, maybeDue: true, notificationsDue: true },
+      state: {
+        unclassified: true,
+        maybeDue: true,
+        notificationsDue: true,
+        feedbackTotal: 0,
+        feedbackLikes: 0,
+      },
     });
     expect(db.subrequests).toBe(1);
   });

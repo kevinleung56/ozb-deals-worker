@@ -2598,3 +2598,92 @@ describe("audit regression fixes 2", () => {
     expect(summary).toMatchObject({ discovery_queued: 1, notifications_sent: 1 });
   });
 });
+
+describe("learning phase feedback exit and uncapped alerts", () => {
+  it("lets alert notifications bypass the daily cap during learning while capping maybes", async () => {
+    const { repo, env } = setup();
+    const now = 1_800_000_000;
+    await repo.setKV("learning_started_at", String(now));
+    const seeds: Array<[number, string, "alert" | "maybe", number]> = [
+      [9911, "Samsung 990 Pro 2TB SSD $149 @ Amazon AU", "alert", 4],
+      [9912, "LG C4 65-inch OLED TV $1499 @ JB Hi-Fi", "alert", 4],
+      [9913, "Garden hose 30m $20 @ Bunnings", "maybe", 3],
+      [9914, "Kitchen scale $15 @ Kmart", "maybe", 2],
+    ];
+    for (const [nodeId, title, verdict, match] of seeds) {
+      await repo.upsertLiveDeal(liveRecord(nodeId, title, now - 200), now - 200);
+      await repo.saveClassification(
+        nodeId,
+        okResult(verdict, 0.9, match, "home") as never,
+        now - 190,
+      );
+      await repo.enqueueNotification(nodeId, now - 100, null);
+    }
+    const { impl } = feedFetch({ timestamp: now - 5, records: [] });
+    const telegram = new FakeTelegram();
+    const config = makeConfig({
+      learningPhaseDays: 7,
+      rssUrl: "",
+      maxPushesPerDay: 1,
+      quietHoursStart: null,
+      quietHoursEnd: null,
+    });
+    const summary = await runCycle(env, now, depsWith(impl, alwaysAlertAi, telegram, config));
+    expect(summary).toMatchObject({ notifications_sent: 3, notifications_suppressed: 1 });
+    expect(telegram.sentAlerts.map((s) => s.ctx.nodeId)).toEqual([9911, 9912, 9913]);
+  });
+
+  it("keeps learning completed even if a reaction is later removed", async () => {
+    const { repo, env } = setup();
+    const now = 1_800_000_000;
+    await repo.setKV("learning_started_at", String(now - 2 * 86_400));
+    for (let i = 0; i < 20; i++) {
+      await repo.upsertFeedback(9000 + i, i < 5 ? "like" : "nope", now - 3600 + i);
+    }
+    const feed1 = feedFetch({
+      timestamp: now - 5,
+      records: [rawDeal(9922, "Samsung 990 Pro 2TB SSD $149 @ Amazon AU", now - 10)],
+    });
+    const { ai, prompts } = keywordAi();
+    await runCycle(
+      env,
+      now,
+      depsWith(feed1.impl, ai, new FakeTelegram(), makeConfig({ learningPhaseDays: 7 })),
+    );
+    expect(prompts[0]).not.toContain("Onboarding phase");
+
+    const latest = await repo.getLatestFeedbackWithDeal();
+    await repo.deleteFeedback(latest!.id, now - 60);
+
+    const feed2 = feedFetch({
+      timestamp: now + 10,
+      records: [rawDeal(9923, "LG C4 65-inch OLED TV $1499 @ JB Hi-Fi", now + 5)],
+    });
+    await runCycle(
+      env,
+      now + 60,
+      depsWith(feed2.impl, ai, new FakeTelegram(), makeConfig({ learningPhaseDays: 7 })),
+    );
+    expect(prompts[1]).not.toContain("Onboarding phase");
+  });
+
+  it("ends learning mode after 20 feedback actions with at least 5 likes", async () => {
+    const { repo, env } = setup();
+    const now = 1_800_000_000;
+    await repo.setKV("learning_started_at", String(now - 2 * 86_400));
+    for (let i = 0; i < 20; i++) {
+      await repo.upsertFeedback(9000 + i, i < 5 ? "like" : "nope", now - 3600 + i);
+    }
+    const { impl } = feedFetch({
+      timestamp: now - 5,
+      records: [rawDeal(9921, "Samsung 990 Pro 2TB SSD $149 @ Amazon AU", now - 10)],
+    });
+    const { ai, prompts } = keywordAi();
+    await runCycle(
+      env,
+      now,
+      depsWith(impl, ai, new FakeTelegram(), makeConfig({ learningPhaseDays: 7 })),
+    );
+    expect(prompts[0]).not.toContain("Onboarding phase");
+  });
+});

@@ -32,7 +32,7 @@ export default defineConfig({
       FALLBACK_CLASSIFIER_MODEL: bindings.text("@cf/ibm-granite/granite-4.0-h-micro"),
       ALERT_MIN_CONFIDENCE: bindings.text("0.6"),
       MAX_PUSHES_PER_DAY: bindings.text("15"),
-      LEARNING_PHASE_DAYS: bindings.text("14"),
+      LEARNING_PHASE_DAYS: bindings.text("7"),
       HOT_WINDOW_MINUTES: bindings.text("60"),
       HOT_FAST_MINUTES: bindings.text("30"),
       HOT_MIN_UPVOTES: bindings.text("20"),

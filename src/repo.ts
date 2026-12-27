@@ -148,6 +148,8 @@ export interface CycleStartState {
   unclassified: boolean;
   maybeDue: boolean;
   notificationsDue: boolean;
+  feedbackTotal: number;
+  feedbackLikes: number;
 }
 
 export interface CycleStart {
@@ -190,7 +192,9 @@ export class Repo {
            EXISTS(SELECT 1 FROM maybe_rechecks
                   WHERE status = 'pending' AND recheck_at <= ?) AS maybe_due,
            EXISTS(SELECT 1 FROM notifications
-                  WHERE status = 'pending' AND next_attempt_ts <= ?) AS notifications_due`,
+                  WHERE status = 'pending' AND next_attempt_ts <= ?) AS notifications_due,
+           (SELECT COUNT(*) FROM feedback) AS feedback_total,
+           (SELECT COUNT(*) FROM feedback WHERE signal = 'like') AS feedback_likes`,
       )
       .bind(now, now);
     const statements = [lockStmt, stateStmt];
@@ -216,6 +220,8 @@ export class Repo {
             unclassified: number;
             maybe_due: number;
             notifications_due: number;
+            feedback_total: number;
+            feedback_likes: number;
           }>
         | undefined
     )?.results?.[0];
@@ -226,6 +232,8 @@ export class Repo {
         unclassified: Number(stateRow?.unclassified ?? 0) === 1,
         maybeDue: Number(stateRow?.maybe_due ?? 0) === 1,
         notificationsDue: Number(stateRow?.notifications_due ?? 0) === 1,
+        feedbackTotal: Number(stateRow?.feedback_total ?? 0),
+        feedbackLikes: Number(stateRow?.feedback_likes ?? 0),
       },
     };
   }
@@ -1240,6 +1248,23 @@ export class Repo {
     return Number(row?.n ?? 0);
   }
 
+  async countSentByVerdictSince(ts: number): Promise<{ total: number; nonAlert: number }> {
+    const row = await this.db
+      .prepare(
+        `SELECT COUNT(*) AS total,
+                COALESCE(SUM(CASE WHEN c.verdict IS NULL OR c.verdict <> 'alert' THEN 1 ELSE 0 END), 0) AS non_alert
+         FROM notifications n
+         LEFT JOIN classifications c ON c.node_id = n.node_id
+         WHERE n.status = 'sent' AND n.sent_at >= ?`,
+      )
+      .bind(ts)
+      .first<{ total: number; non_alert: number }>();
+    return {
+      total: Number(row?.total ?? 0),
+      nonAlert: Number(row?.non_alert ?? 0),
+    };
+  }
+
   async getAlertContext(nodeId: number): Promise<AlertContext | null> {
     const row = await this.db
       .prepare(
@@ -2099,6 +2124,8 @@ export class Repo {
       this.db.prepare(
         "SELECT COUNT(*) AS n FROM notifications WHERE alert_context LIKE '%\"discovery\":%'",
       ),
+      this.db.prepare("SELECT COUNT(*) AS n FROM feedback WHERE signal = 'like'"),
+      this.db.prepare("SELECT value FROM kv WHERE key = 'learning_completed'"),
     ];
     const results = await this.db.batch(statements);
     const rowsAt = <T>(index: number): T[] => (results[index]?.results as T[] | undefined) ?? [];
@@ -2136,6 +2163,8 @@ export class Repo {
       price_gated_total: countAt(15),
       maybe_pending: countAt(16),
       feedback_by_category: rowsAt(2),
+      feedback_likes: countAt(20),
+      learning_completed: rowsAt<{ value: string }>(21)[0]?.value ?? null,
       live_last_ts: intKvAt(17),
       learning_started_at: intKvAt(18),
       discovery_total: countAt(19),

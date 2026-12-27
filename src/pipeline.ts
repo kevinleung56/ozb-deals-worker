@@ -9,6 +9,7 @@ import {
   buildShopperState,
   learningPhaseInfo,
   learningPushEligible,
+  parseLearningCompletion,
   type LearningPhase,
 } from "./learning";
 import { isQuietTime } from "./schedule";
@@ -55,6 +56,7 @@ export const CYCLE_KV_KEYS = [
   "meta_failure_count",
   "discovery_swept_at",
   "max_pushes_per_day",
+  "learning_completed",
 ];
 
 // Even if no deal/meta/classification changed, re-run discovery this often.
@@ -110,6 +112,7 @@ async function resolveLearningPhase(
   repo: Repo,
   config: AppConfig,
   now: number,
+  feedback: { total: number; likes: number } = { total: 0, likes: 0 },
 ): Promise<LearningPhase> {
   if (config.learningPhaseDays <= 0) return learningPhaseInfo(null, 0, now);
   let startedAt = await repo.getIntKV("learning_started_at");
@@ -117,7 +120,18 @@ async function resolveLearningPhase(
     startedAt = now;
     await repo.setKV("learning_started_at", String(now));
   }
-  return learningPhaseInfo(startedAt, config.learningPhaseDays, now);
+  const completion = parseLearningCompletion(await repo.getKV("learning_completed"));
+  const phase = learningPhaseInfo(startedAt, config.learningPhaseDays, now, feedback);
+  if (completion && completion.startedAt === startedAt) {
+    return { ...phase, active: false, exitReason: completion.reason };
+  }
+  if (!phase.active && phase.exitReason && phase.startedAt !== null) {
+    await repo.setKV(
+      "learning_completed",
+      JSON.stringify({ startedAt: phase.startedAt, reason: phase.exitReason }),
+    );
+  }
+  return phase;
 }
 
 export async function runCycle(
@@ -154,7 +168,10 @@ export async function runCycle(
   };
 
   try {
-    const learning = await resolveLearningPhase(repo, config, now);
+    const learning = await resolveLearningPhase(repo, config, now, {
+      total: state.feedbackTotal,
+      likes: state.feedbackLikes,
+    });
     await pollLive(env, repo, config, deps, now, summary, log);
     await renewLock();
     const metadataChanged = await refreshDealMetadata(
@@ -673,31 +690,21 @@ async function flushNotifications(
     return;
   }
 
-  // The onboarding learning phase no longer changes the push cap: it always
-  // uses the daily cap (optionally overridden from Telegram via /limit) and
-  // only affects the prompt, push rule and hint.
+  // During onboarding, strong alerts bypass the cap while `maybe`s stay bounded.
+  // After onboarding the normal daily cap applies to all notifications.
   const learningMode = learning.active;
   const capOverride = await repo.getIntKV("max_pushes_per_day");
   const pushCap =
     capOverride !== null && capOverride >= 1 ? Math.min(50, capOverride) : config.maxPushesPerDay;
 
   const mutedKeys = new Set((await repo.listMutes(now)).map((mute) => mute.merchant_key));
-  let sentLast24h = await repo.countSentSince(now - 86400);
+  const sentCounts = await repo.countSentByVerdictSince(now - 86400);
+  let sentTotal24h = sentCounts.total;
+  let sentNonAlert24h = sentCounts.nonAlert;
   for (const note of pending) {
     await renewLock();
     const nodeId = note.nodeId;
     const attemptsSoFar = note.attempts;
-
-    if (sentLast24h >= pushCap) {
-      await repo.markNotificationSuppressed(nodeId, "daily push cap reached");
-      summary.notifications_suppressed += 1;
-      log("warn", "notification suppressed: daily cap reached", {
-        node_id: nodeId,
-        cap: pushCap,
-        learning_mode: learningMode,
-      });
-      continue;
-    }
 
     if (note.expired) {
       await repo.markNotificationSuppressed(nodeId, "deal expired before delivery");
@@ -719,10 +726,27 @@ async function flushNotifications(
       continue;
     }
 
+    const isAlert = ctx.verdict === "alert";
+    const capReached = learningMode
+      ? !isAlert && sentNonAlert24h >= pushCap
+      : sentTotal24h >= pushCap;
+    if (capReached) {
+      await repo.markNotificationSuppressed(nodeId, "daily push cap reached");
+      summary.notifications_suppressed += 1;
+      log("warn", "notification suppressed: daily cap reached", {
+        node_id: nodeId,
+        cap: pushCap,
+        verdict: ctx.verdict,
+        learning_mode: learningMode,
+      });
+      continue;
+    }
+
     try {
       const messageId = await telegram.sendAlert(ctx, config.telegramChatId, { learningMode });
       await repo.markNotificationSent(nodeId, now, messageId || null);
-      sentLast24h += 1;
+      sentTotal24h += 1;
+      if (!isAlert) sentNonAlert24h += 1;
       summary.notifications_sent += 1;
       log("info", "alert pushed", {
         node_id: nodeId,

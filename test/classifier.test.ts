@@ -333,7 +333,7 @@ describe("config defaults", () => {
     expect(config.maxPushesPerDay).toBe(15);
     expect(config.maxClassifyPerCycle).toBe(6);
     expect(config.maxNotifyPerCycle).toBe(8);
-    expect(config.learningPhaseDays).toBe(14);
+    expect(config.learningPhaseDays).toBe(7);
     expect(config.hotWindowSeconds).toBe(3600);
     expect(config.hotFastSeconds).toBe(1800);
     expect(config.hotMinUpvotes).toBe(20);

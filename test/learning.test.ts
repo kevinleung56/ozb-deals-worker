@@ -46,6 +46,9 @@ describe("learning phase", () => {
       startedAt: start,
       endsAt: start + 14 * DAY,
       day: 1,
+      feedbackTotal: 0,
+      feedbackLikes: 0,
+      exitReason: null,
     });
     expect(learningPhaseInfo(start, 14, start + 13 * DAY)).toMatchObject({ active: true, day: 14 });
     expect(learningPhaseInfo(start, 14, start + 14 * DAY)).toEqual({
@@ -53,6 +56,28 @@ describe("learning phase", () => {
       startedAt: start,
       endsAt: start + 14 * DAY,
       day: 14,
+      feedbackTotal: 0,
+      feedbackLikes: 0,
+      exitReason: "time",
+    });
+  });
+
+  it("ends early after enough feedback with enough likes, else waits for the time limit", () => {
+    expect(learningPhaseInfo(start, 7, start + 2 * DAY, { total: 20, likes: 5 })).toMatchObject({
+      active: false,
+      exitReason: "feedback",
+    });
+    expect(learningPhaseInfo(start, 7, start + 2 * DAY, { total: 20, likes: 4 })).toMatchObject({
+      active: true,
+      exitReason: null,
+    });
+    expect(learningPhaseInfo(start, 7, start + 2 * DAY, { total: 19, likes: 18 })).toMatchObject({
+      active: true,
+      exitReason: null,
+    });
+    expect(learningPhaseInfo(start, 7, start + 7 * DAY, { total: 3, likes: 1 })).toMatchObject({
+      active: false,
+      exitReason: "time",
     });
   });
 
@@ -63,6 +88,9 @@ describe("learning phase", () => {
       startedAt: null,
       endsAt: null,
       day: 0,
+      feedbackTotal: 0,
+      feedbackLikes: 0,
+      exitReason: null,
     });
   });
 

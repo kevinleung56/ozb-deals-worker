@@ -63,27 +63,84 @@ export function hasBaseProfile(profile: Profile): boolean {
   return Boolean(profile.about.trim()) || profile.want.length > 0 || profile.avoid.length > 0;
 }
 
+export const LEARNING_FEEDBACK_TARGET = 20;
+export const LEARNING_LIKE_TARGET = 5;
+
+export interface LearningFeedback {
+  total: number;
+  likes: number;
+}
+
 export interface LearningPhase {
   active: boolean;
   startedAt: number | null;
   endsAt: number | null;
   day: number;
+  feedbackTotal: number;
+  feedbackLikes: number;
+  exitReason: "feedback" | "time" | null;
 }
 
-/** Time-boxed onboarding phase; ends by elapsed time only, never by rating count. */
+export interface LearningCompletion {
+  startedAt: number;
+  reason: "feedback" | "time";
+}
+
+export function parseLearningCompletion(raw: string | null | undefined): LearningCompletion | null {
+  if (!raw) return null;
+  try {
+    const parsed = JSON.parse(raw) as Partial<LearningCompletion>;
+    if (
+      typeof parsed.startedAt === "number" &&
+      Number.isFinite(parsed.startedAt) &&
+      (parsed.reason === "feedback" || parsed.reason === "time")
+    ) {
+      return { startedAt: parsed.startedAt, reason: parsed.reason };
+    }
+  } catch {
+    // ignore malformed completion marker
+  }
+  return null;
+}
+
+/** Onboarding phase; ends after enough feedback or the time limit. */
 export function learningPhaseInfo(
   startedAt: number | null,
   days: number,
   now: number,
+  feedback: LearningFeedback = { total: 0, likes: 0 },
 ): LearningPhase {
   if (days <= 0 || startedAt === null) {
-    return { active: false, startedAt, endsAt: null, day: 0 };
+    return {
+      active: false,
+      startedAt,
+      endsAt: null,
+      day: 0,
+      feedbackTotal: feedback.total,
+      feedbackLikes: feedback.likes,
+      exitReason: null,
+    };
   }
   const endsAt = startedAt + days * 86_400;
-  const active = now < endsAt;
+  const feedbackMet =
+    feedback.total >= LEARNING_FEEDBACK_TARGET && feedback.likes >= LEARNING_LIKE_TARGET;
+  const timeUp = now >= endsAt;
+  const active = !feedbackMet && !timeUp;
   const elapsedDays = Math.max(0, Math.floor((now - startedAt) / 86_400));
-  const day = active ? Math.min(days, elapsedDays + 1) : days;
-  return { active, startedAt, endsAt, day };
+  const day = active
+    ? Math.min(days, elapsedDays + 1)
+    : feedbackMet && !timeUp
+      ? Math.min(days, Math.max(1, elapsedDays + 1))
+      : days;
+  return {
+    active,
+    startedAt,
+    endsAt,
+    day,
+    feedbackTotal: feedback.total,
+    feedbackLikes: feedback.likes,
+    exitReason: feedbackMet ? "feedback" : timeUp ? "time" : null,
+  };
 }
 
 /** During onboarding, push every `maybe` as well as confident `alert`s. */
