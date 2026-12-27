@@ -133,6 +133,8 @@ Each alert looks like:
 >
 > ALERT · Excellent fit (4.0/4) · 93% confident
 > Category: electronics
+> Why: Clear good match for your wants at a standout price.
+> Community: +18/-1 votes · 4 comments · expires in 2h 15m
 > View on OzBargain
 >
 > `[ Open deal ↗ ]`

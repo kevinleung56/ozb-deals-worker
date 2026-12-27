@@ -94,6 +94,7 @@ describe("alert HTML", () => {
     });
     expect(hot).toContain("🔥 Community hot · controversial — +24/-11 votes in 10 min, 8 comments");
     expect(hot).toContain("Community: +24/-11 votes · 8 comments");
-    expect(hot).toContain("IGNORE");
+    expect(hot).toContain("COMMUNITY HOT · outside your usual picks");
+    expect(hot).not.toContain("IGNORE");
   });
 });

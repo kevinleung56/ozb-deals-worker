@@ -36,8 +36,16 @@ function formatExpiryRelative(expiresAt: number): string {
   return `in ${days}d${remHours ? ` ${remHours}h` : ""}`;
 }
 
+function discoverySummaryLine(ctx: AlertContext): string {
+  if (ctx.verdict === "ignore") return "COMMUNITY HOT · outside your usual picks";
+  return `COMMUNITY HOT · ${fitLabel(ctx.matchScore)} (${ctx.matchScore.toFixed(1)}/4) · ${Math.round(
+    ctx.confidence * 100,
+  )}% confident`;
+}
+
 export function formatAlertHtml(ctx: AlertContext, opts: AlertRenderOptions = {}): string {
-  const lines = [`<b>${htmlEscape(ctx.title)}</b>`, "", htmlEscape(alertSummaryLine(ctx))];
+  const summary = ctx.discovery ? discoverySummaryLine(ctx) : alertSummaryLine(ctx);
+  const lines = [`<b>${htmlEscape(ctx.title)}</b>`, "", htmlEscape(summary)];
   if (ctx.category) lines.push(htmlEscape(`Category: ${ctx.category}`));
   const reason = (ctx.reason ?? "").replace(/\s+/g, " ").trim();
   if (reason && !(ctx.discovery && ctx.verdict === "ignore")) {
