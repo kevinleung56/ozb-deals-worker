@@ -430,3 +430,36 @@ describe("config defaults", () => {
     expect(loadConfig({ TIMEZONE: "Not/AZone" } as Env).timeZone).toBe("Australia/Sydney");
   });
 });
+
+describe("classifier timeout", () => {
+  it("times out a hung AI call", async () => {
+    const ai: AiRunner = () => new Promise(() => undefined);
+    const result = Promise.race([
+      classifyDeal({
+        ai,
+        model: "@cf/test/model",
+        shopperState: SHOOTER_STATE,
+        deal: { title: "Samsung SSD $149 @ Amazon AU" },
+        now: 1_800_000_000,
+        timeoutMs: 20,
+      }),
+      new Promise((_, reject) => setTimeout(() => reject(new Error("outer timeout")), 250)),
+    ]);
+    await expect(result).rejects.toThrow(/timed out/i);
+  });
+});
+
+describe("classifier category hardening", () => {
+  it("maps prototype-property category names to other", () => {
+    for (const category of ["constructor", "toString", "__proto__", "hasOwnProperty"]) {
+      const parsed = parseClassificationPayload({
+        verdict: "alert",
+        confidence: 0.9,
+        match: 1,
+        category,
+      });
+      expect(parsed.category).toBe("other");
+      expect(typeof parsed.category).toBe("string");
+    }
+  });
+});

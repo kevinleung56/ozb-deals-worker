@@ -129,16 +129,33 @@ export async function runCycle(
   const repo = new Repo(env.DB);
   const summary = emptySummary();
 
-  const { locked, state } = await repo.beginCycle(now, config.cycleLockSeconds, CYCLE_KV_KEYS);
+  const { locked, state, token } = await repo.beginCycle(
+    now,
+    config.cycleLockSeconds,
+    CYCLE_KV_KEYS,
+  );
   if (!locked) {
     summary.feed = "locked";
     log("info", "cycle skipped: another cycle is still running");
     return summary;
   }
 
+  let lastRenewMs = Date.now();
+  const renewLock = async (): Promise<void> => {
+    const wall = Date.now();
+    if (wall - lastRenewMs < 10_000) return;
+    try {
+      const renewed = await repo.renewCycleLock(token, Math.max(now, Math.floor(wall / 1000)));
+      if (renewed) lastRenewMs = wall;
+    } catch (err) {
+      log("warn", "could not renew cycle lock", { error: errorMessage(err) });
+    }
+  };
+
   try {
     const learning = await resolveLearningPhase(repo, config, now);
     await pollLive(env, repo, config, deps, now, summary, log);
+    await renewLock();
     const metadataChanged = await refreshDealMetadata(
       repo,
       config,
@@ -147,9 +164,11 @@ export async function runCycle(
       summary,
       log,
     );
+    await renewLock();
     if (state.unclassified || summary.new_deals > 0) {
-      await classifyPending(env, repo, config, deps, now, summary, log, learning);
+      await classifyPending(env, repo, config, deps, now, summary, log, learning, renewLock);
     }
+    await renewLock();
     if (state.maybeDue) {
       await processMaybeRechecks(repo, config, now, summary, log);
     }
@@ -166,18 +185,19 @@ export async function runCycle(
         await repo.setKV("discovery_swept_at", String(now));
       }
     }
+    await renewLock();
     if (
       state.notificationsDue ||
       summary.alerts_queued > 0 ||
       summary.discovery_queued > 0 ||
       summary.maybe_promoted > 0
     ) {
-      await flushNotifications(repo, config, deps, now, summary, log, learning);
+      await flushNotifications(repo, config, deps, now, summary, log, learning, renewLock);
     }
     return summary;
   } finally {
     try {
-      await repo.releaseCycleLock();
+      await repo.releaseCycleLock(token);
     } catch (err) {
       log("warn", "could not release cycle lock", { error: errorMessage(err) });
     }
@@ -242,6 +262,7 @@ async function classifyPending(
   summary: CycleSummary,
   log: Logger,
   learning: LearningPhase,
+  renewLock: () => Promise<void> = async () => undefined,
 ): Promise<void> {
   const rows = await repo.unclassifiedDeals(config.maxClassifyPerCycle, now);
   if (rows.length === 0) return;
@@ -267,7 +288,11 @@ async function classifyPending(
   let verdictCache: CachedVerdict[] = [];
   if (config.verdictCacheHours > 0) {
     const entries = await repo.loadVerdictCache(now - config.verdictCacheHours * 3600);
-    const signalAt = await repo.getLatestShopperSignalAt();
+    const signalAt = Math.max(
+      await repo.getLatestShopperSignalAt(),
+      learning.startedAt ?? 0,
+      !learning.active && learning.endsAt !== null ? learning.endsAt : 0,
+    );
     verdictCache = signalAt > 0 ? entries.filter((e) => e.classifiedAt > signalAt) : entries;
   }
   const shopperState = buildShopperState({
@@ -346,18 +371,18 @@ async function classifyPending(
       const duplicate = findDuplicateAlert({ nodeId, title: row.title, merchant }, refs);
       if (duplicate) {
         suppressedReason = `near-duplicate of #${duplicate.nodeId} (${Math.round(duplicate.score * 100)}% similar)`;
-      } else {
-        refs.push({ nodeId, title: row.title, merchant });
-        if (historyEnabled && info?.key && info.price !== null) {
-          const current = priceState.get(info.key);
-          if (current && !priceGateAllows(info.price, current.bestSeenPriceCents)) {
-            suppressedReason = `not a new low: best seen $${(current.bestSeenPriceCents / 100).toFixed(2)} (#${current.bestSeenNodeId})`;
-            priceGated = true;
-          }
+      } else if (historyEnabled && info?.key && info.price !== null) {
+        const current = priceState.get(info.key);
+        if (current && !priceGateAllows(info.price, current.bestSeenPriceCents)) {
+          suppressedReason = `not a new low: best seen $${(current.bestSeenPriceCents / 100).toFixed(2)} (#${current.bestSeenNodeId})`;
+          priceGated = true;
         }
       }
     }
     const queued = push && !config.dryRun && !suppressedReason;
+    if (queued) {
+      (await recentAlerts()).push({ nodeId, title: row.title, merchant });
+    }
     pendingOutcomes.push({
       nodeId,
       result,
@@ -417,6 +442,10 @@ async function classifyPending(
             bestSeenPriceCents: isNewBest ? info.price : existing.bestSeenPriceCents,
             bestSeenNodeId: isNewBest ? nodeId : existing.bestSeenNodeId,
             bestSeenAt: isNewBest ? now : existing.bestSeenAt,
+            previousBestPriceCents: isNewBest
+              ? existing.bestSeenPriceCents
+              : existing.previousBestPriceCents,
+            previousBestNodeId: isNewBest ? existing.bestSeenNodeId : existing.previousBestNodeId,
           });
         } else {
           priceState.set(info.key, {
@@ -430,6 +459,8 @@ async function classifyPending(
             bestSeenPriceCents: info.price,
             bestSeenNodeId: nodeId,
             bestSeenAt: now,
+            previousBestPriceCents: null,
+            previousBestNodeId: null,
           });
         }
         touchedPrices.add(info.key);
@@ -463,6 +494,7 @@ async function classifyPending(
 
   try {
     for (let i = 0; i < rowsToProcess.length; i += concurrency) {
+      await renewLock();
       const chunk = rowsToProcess.slice(i, i + concurrency);
       const work: Array<{
         row: DealRow;
@@ -543,6 +575,7 @@ async function classifyPending(
                 shopperState,
                 deal: { title: item.row.title, merchant: item.merchant, postedTs: item.postedTs },
                 now,
+                timeoutMs: config.aiTimeoutMs,
                 learningMode,
                 community: item.community,
               },
@@ -571,11 +604,15 @@ async function classifyPending(
           if (consecutiveErrors >= MAX_CONSECUTIVE_CLASSIFIER_ERRORS) break;
           continue;
         }
-        consecutiveErrors = 0;
-        if (outcome.usedFallback) {
-          if (!skipPrimary && outcome.primaryError) primaryFailures += 1;
+        if (outcome.cached) {
+          // A cached verdict did not call a model; keep both breaker states.
         } else {
-          primaryFailures = 0;
+          consecutiveErrors = 0;
+          if (outcome.usedFallback) {
+            if (!skipPrimary && outcome.primaryError) primaryFailures += 1;
+          } else {
+            primaryFailures = 0;
+          }
         }
         await processSuccess(
           item.row,
@@ -606,6 +643,7 @@ async function flushNotifications(
   summary: CycleSummary,
   log: Logger,
   learning: LearningPhase,
+  renewLock: () => Promise<void> = async () => undefined,
 ): Promise<void> {
   // Quiet hours: nothing can be sent, so skip the due-notification query.
   // (Dry runs keep their existing preview behaviour below.)
@@ -639,8 +677,10 @@ async function flushNotifications(
   const learningMode = learning.active;
   const pushCap = config.maxPushesPerDay;
 
+  const mutedKeys = new Set((await repo.listMutes(now)).map((mute) => mute.merchant_key));
   let sentLast24h = await repo.countSentSince(now - 86400);
   for (const note of pending) {
+    await renewLock();
     const nodeId = note.nodeId;
     const attemptsSoFar = note.attempts;
 
@@ -665,6 +705,13 @@ async function flushNotifications(
     if (!ctx) {
       await repo.markNotificationFailed(nodeId, attemptsSoFar + 1, "missing alert context");
       summary.notifications_failed += 1;
+      continue;
+    }
+    const merchant = (ctx.merchant || extractMerchant(ctx.title)).trim();
+    if (merchant && mutedKeys.has(merchantKey(merchant))) {
+      await repo.markNotificationSuppressed(nodeId, "store muted before delivery");
+      summary.notifications_suppressed += 1;
+      log("info", "notification suppressed: store muted", { node_id: nodeId, merchant });
       continue;
     }
 

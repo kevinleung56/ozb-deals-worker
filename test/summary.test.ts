@@ -153,6 +153,59 @@ describe("scheduled summaries", () => {
     expect(fetchMock).toHaveBeenCalledTimes(1);
   });
 
+  it("keeps long escaped digest HTML under Telegram limits without cutting tags", async () => {
+    const db = new MemoryD1();
+    const repo = new Repo(db.asD1());
+    const now = Date.UTC(2026, 11, 25, 21, 0, 0) / 1000;
+    for (let i = 0; i < 8; i++) {
+      const nodeId = 9800 + i;
+      const title = `${'<&"'.repeat(30)} $${10 + i} @ Store`;
+      await repo.upsertLiveDeal(
+        {
+          nodeId,
+          title,
+          permalink: `https://www.ozbargain.com.au/node/${nodeId}?${"a&b".repeat(40)}`,
+          dealType: "Deal",
+          action: "Post",
+          postedTs: now - 3600,
+          author: "",
+        },
+        now - 3600,
+      );
+      await repo.saveClassification(
+        nodeId,
+        {
+          verdict: "alert",
+          confidence: 0.9,
+          matchScore: 4,
+          category: "electronics",
+          model: "test-model",
+          latencyMs: 100,
+          inputTokens: 100,
+          outputTokens: 20,
+          raw: {},
+        },
+        now - 3500,
+      );
+      await repo.enqueueNotification(nodeId, now - 3000);
+      await repo.markNotificationSent(nodeId, now - 2900, 500 + nodeId);
+    }
+    const fetchMock = mockTelegram();
+    const config = makeConfig({
+      digestHour: 8,
+      weeklySummaryWeekday: null,
+      weeklySummaryHour: null,
+    });
+    await maybeSendSummaries({ DB: db.asD1() } as unknown as Env, config, now);
+    const [, init] = fetchMock.mock.calls[0] as unknown as [string, RequestInit];
+    const body = JSON.parse(String(init.body)) as { text: string };
+    expect(body.text.length).toBeLessThanOrEqual(4000);
+    expect(body.text).toContain("Feedback:");
+    expect((body.text.match(/<a href=/g) ?? []).length).toBe(
+      (body.text.match(/<\/a>/g) ?? []).length,
+    );
+  });
+
   it("escapes deal titles and links in digest HTML", async () => {
     const db = new MemoryD1();
     const repo = new Repo(db.asD1());

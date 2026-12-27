@@ -65,6 +65,7 @@ function json(data: unknown, status = 200): Response {
 
 export class DealPoller {
   private running = false;
+  private stopped = false;
 
   constructor(
     private readonly state: DurableObjectState,
@@ -120,6 +121,7 @@ export class DealPoller {
     if (action === "start") {
       const stored = await this.readState();
       await this.storage.put("state", { ...stored, enabled: true });
+      this.stopped = false;
       if (!this.running && (await this.storage.getAlarm()) === null) {
         await this.storage.setAlarm(Date.now() + 1000);
       }
@@ -127,6 +129,7 @@ export class DealPoller {
     }
 
     if (action === "stop") {
+      this.stopped = true;
       const stored = await this.readState();
       await this.storage.put("state", { ...stored, enabled: false });
       await this.storage.deleteAlarm();
@@ -147,7 +150,7 @@ export class DealPoller {
     const now = Math.floor(startedMs / 1000);
     const config = loadConfig(this.env);
     const stored = await this.readState();
-    if (stored.enabled === false) {
+    if (stored.enabled === false || this.stopped) {
       this.running = false;
       await this.storage.deleteAlarm();
       return;
@@ -156,51 +159,59 @@ export class DealPoller {
     let next: StoredPollerState = { ...stored, runs: (stored.runs ?? 0) + 1, lastRunAt: now };
     const priorIssues = (stored.issues ?? []).filter((issue) => now - issue.at < 3600);
     let cycleIssues: PollerIssue[] = [];
+    let skippedLocked = false;
     try {
       const summary = await runCycle(this.env, now);
-      const feedFailed = summary.feed.startsWith("error:");
-      const classifierFailed = summary.classifier_errors >= 2;
-      const feedFailures = feedFailed ? (stored.consecutiveFeedFailures ?? 0) + 1 : 0;
-      const classifierCycles = classifierFailed
-        ? (stored.consecutiveClassifierFailureCycles ?? 0) + 1
-        : 0;
-      next = {
-        ...next,
-        lastSummary: summary,
-        lastError: null,
-        consecutiveErrors: 0,
-        consecutiveFeedFailures: feedFailures,
-        consecutiveClassifierFailureCycles: classifierCycles,
-        ...(feedFailed
-          ? {
-              lastFeedError: `OzBargain feed error: ${summary.feed.slice(0, 200)}`,
-              lastFeedErrorAt: now,
-            }
-          : {}),
-      };
-      this.logger("info", "cycle complete", { source: "poller", ...summary });
-      // Feed errors / classifier failure cycles only alert once they persist
-      // (3 cycles ≈ 60 s, 2 cycles ≈ 40 s); counters reset on the next good cycle.
-      if (classifierFailed && classifierCycles >= CLASSIFIER_ALERT_AFTER_CYCLES) {
-        cycleIssues.push({
-          key: "classifier_errors",
-          message: `Workers AI classification failed in ${classifierCycles} consecutive cycles`,
-          at: now,
+      if (summary.feed === "locked") {
+        skippedLocked = true;
+        this.logger("info", "cycle skipped: another cycle is still running", {
+          source: "poller",
         });
-      }
-      if (summary.notifications_failed > 0) {
-        cycleIssues.push({
-          key: "notification_failed",
-          message: `${summary.notifications_failed} Telegram alert(s) failed permanently`,
-          at: now,
-        });
-      }
-      if (feedFailed && feedFailures >= FEED_ALERT_AFTER_FAILURES) {
-        cycleIssues.push({
-          key: "feed_error",
-          message: `OzBargain feed failed ${feedFailures} cycles in a row: ${summary.feed.slice(0, 180)}`,
-          at: now,
-        });
+      } else {
+        const feedFailed = summary.feed.startsWith("error:");
+        const classifierFailed = summary.classifier_errors > 0;
+        const feedFailures = feedFailed ? (stored.consecutiveFeedFailures ?? 0) + 1 : 0;
+        const classifierCycles = classifierFailed
+          ? (stored.consecutiveClassifierFailureCycles ?? 0) + 1
+          : 0;
+        next = {
+          ...next,
+          lastSummary: summary,
+          lastError: null,
+          consecutiveErrors: 0,
+          consecutiveFeedFailures: feedFailures,
+          consecutiveClassifierFailureCycles: classifierCycles,
+          ...(feedFailed
+            ? {
+                lastFeedError: `OzBargain feed error: ${summary.feed.slice(0, 200)}`,
+                lastFeedErrorAt: now,
+              }
+            : {}),
+        };
+        this.logger("info", "cycle complete", { source: "poller", ...summary });
+        // Feed errors / classifier failure cycles only alert once they persist
+        // (3 cycles ≈ 60 s, 2 cycles ≈ 40 s); counters reset on the next good cycle.
+        if (classifierFailed && classifierCycles >= CLASSIFIER_ALERT_AFTER_CYCLES) {
+          cycleIssues.push({
+            key: "classifier_errors",
+            message: `Workers AI classification failed in ${classifierCycles} consecutive cycles`,
+            at: now,
+          });
+        }
+        if (summary.notifications_failed > 0) {
+          cycleIssues.push({
+            key: "notification_failed",
+            message: `${summary.notifications_failed} Telegram alert(s) failed permanently`,
+            at: now,
+          });
+        }
+        if (feedFailed && feedFailures >= FEED_ALERT_AFTER_FAILURES) {
+          cycleIssues.push({
+            key: "feed_error",
+            message: `OzBargain feed failed ${feedFailures} cycles in a row: ${summary.feed.slice(0, 180)}`,
+            at: now,
+          });
+        }
       }
     } catch (err) {
       const message = errorMessage(err);
@@ -229,6 +240,17 @@ export class DealPoller {
       this.running = false;
     }
 
+    if (skippedLocked) {
+      const latest = await this.readState();
+      if (latest.enabled === false || this.stopped) {
+        await this.storage.deleteAlarm();
+        return;
+      }
+      const intervalMs = Math.max(5, config.pollIntervalSeconds) * 1000;
+      await this.storage.setAlarm(Math.max(Date.now() + 500, startedMs + intervalMs));
+      return;
+    }
+
     const mergedIssues = new Map<string, PollerIssue>();
     for (const issue of priorIssues) {
       if (ACTIVE_ISSUE_KEYS.has(issue.key)) continue;
@@ -237,13 +259,26 @@ export class DealPoller {
     for (const issue of cycleIssues) mergedIssues.set(issue.key, issue);
     next = { ...next, issues: [...mergedIssues.values()].slice(-10) };
 
+    const latest = await this.readState();
+    const enabled = latest.enabled !== false && !this.stopped;
+    next = { ...next, enabled };
+
     try {
       await this.storage.put("state", next);
     } catch (err) {
       this.logger("error", "poller state save failed", { error: errorMessage(err) });
     }
 
-    if (next.enabled === false) {
+    if (this.stopped) {
+      try {
+        await this.storage.put("state", { ...next, enabled: false });
+      } catch {
+        // best-effort persistence of the stop flag
+      }
+      await this.storage.deleteAlarm();
+      return;
+    }
+    if (!enabled) {
       await this.storage.deleteAlarm();
       return;
     }

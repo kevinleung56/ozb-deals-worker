@@ -75,6 +75,8 @@ export interface ProductPrice {
   bestSeenPriceCents: number;
   bestSeenNodeId: number;
   bestSeenAt: number;
+  previousBestPriceCents: number | null;
+  previousBestNodeId: number | null;
 }
 
 export interface CachedVerdict {
@@ -137,6 +139,7 @@ export interface CycleStartState {
 
 export interface CycleStart {
   locked: boolean;
+  token: string;
   state: CycleStartState;
 }
 
@@ -159,13 +162,14 @@ export class Repo {
    */
   async beginCycle(now: number, ttlSeconds: number, kvKeys: string[]): Promise<CycleStart> {
     const unique = [...new Set(kvKeys)];
+    const token = crypto.randomUUID();
     const lockStmt = this.db
       .prepare(
         `INSERT INTO kv (key, value) VALUES ('cycle_lock', ?)
          ON CONFLICT(key) DO UPDATE SET value = excluded.value
          WHERE CAST(kv.value AS INTEGER) <= ?`,
       )
-      .bind(String(now), now - ttlSeconds);
+      .bind(`${now}:${token}`, now - ttlSeconds);
     const stateStmt = this.db
       .prepare(
         `SELECT
@@ -204,6 +208,7 @@ export class Repo {
     )?.results?.[0];
     return {
       locked: Number(results[0]?.meta?.changes ?? 0) > 0,
+      token,
       state: {
         unclassified: Number(stateRow?.unclassified ?? 0) === 1,
         maybeDue: Number(stateRow?.maybe_due ?? 0) === 1,
@@ -246,8 +251,31 @@ export class Repo {
     return Number.isFinite(n) ? Math.floor(n) : null;
   }
 
-  async releaseCycleLock(): Promise<void> {
-    await this.setKV("cycle_lock", "0");
+  async renewCycleLock(token: string, now: number): Promise<boolean> {
+    const value = `${now}:${token}`;
+    const res = await this.db
+      .prepare("UPDATE kv SET value = ? WHERE key = 'cycle_lock' AND value LIKE ?")
+      .bind(value, `%:${token}`)
+      .run();
+    if (Number(res.meta?.changes ?? 0) > 0) {
+      if (this.kvPrefetch?.has("cycle_lock")) this.kvPrefetch.set("cycle_lock", value);
+      return true;
+    }
+    return false;
+  }
+
+  async releaseCycleLock(token?: string): Promise<void> {
+    if (!token) {
+      await this.setKV("cycle_lock", "0");
+      return;
+    }
+    const res = await this.db
+      .prepare("UPDATE kv SET value = '0' WHERE key = 'cycle_lock' AND value LIKE ?")
+      .bind(`%:${token}`)
+      .run();
+    if (Number(res.meta?.changes ?? 0) > 0) {
+      if (this.kvPrefetch?.has("cycle_lock")) this.kvPrefetch.set("cycle_lock", "0");
+    }
   }
 
   /** True once the shopper has given any explicit signal (pref, feedback or mute). */
@@ -470,7 +498,7 @@ export class Repo {
     const res = await this.db
       .prepare(
         `SELECT d.node_id AS node_id, d.title AS title, d.permalink AS permalink,
-                d.merchant AS merchant, d.posted_ts AS posted_ts,
+                d.merchant AS merchant, COALESCE(d.posted_ts, d.first_seen_at) AS posted_ts,
                 c.verdict AS verdict, c.verdict_confidence AS verdict_confidence,
                 c.match_score AS match_score, c.category AS category,
                 m.votes_up AS votes_up, m.votes_down AS votes_down,
@@ -481,6 +509,7 @@ export class Repo {
          JOIN deal_meta m ON m.node_id = d.node_id
          LEFT JOIN notifications n ON n.node_id = d.node_id
          WHERE n.node_id IS NULL
+           AND c.verdict <> 'stale'
            AND d.expired = 0
            AND m.expired_flag = 0
            AND COALESCE(d.posted_ts, d.first_seen_at) >= ?
@@ -572,6 +601,9 @@ export class Repo {
                  AND NOT EXISTS (
                    SELECT 1 FROM maybe_rechecks r WHERE r.node_id = d.node_id AND r.status = 'pending'
                  )
+                 AND NOT EXISTS (
+                   SELECT 1 FROM feedback f WHERE f.node_id = d.node_id
+                 )
                LIMIT ?
              )`,
           )
@@ -583,12 +615,11 @@ export class Repo {
           .prepare(
             `DELETE FROM classifications WHERE node_id IN (
                SELECT c.node_id FROM classifications c
-               WHERE c.classified_at < ?
-                 AND NOT EXISTS (SELECT 1 FROM deals d WHERE d.node_id = c.node_id)
+               WHERE NOT EXISTS (SELECT 1 FROM deals d WHERE d.node_id = c.node_id)
                LIMIT ?
              )`,
           )
-          .bind(dealsCutoff, limit),
+          .bind(limit),
       );
     }
     if (opts.callsDays > 0) {
@@ -634,6 +665,9 @@ export class Repo {
                WHERE m.fetched_at < ?
                  AND NOT EXISTS (
                    SELECT 1 FROM notifications n WHERE n.node_id = m.node_id AND n.status = 'pending'
+                 )
+                 AND NOT EXISTS (
+                   SELECT 1 FROM maybe_rechecks r WHERE r.node_id = m.node_id AND r.status = 'pending'
                  )
                LIMIT ?
              )`,
@@ -878,6 +912,32 @@ export class Repo {
     await this.enqueueNotificationStatement(nodeId, now, contextJson).run();
   }
 
+  /** Queue or revive a pending notification for a promoted maybe deal. */
+  async enqueuePromotedNotification(
+    nodeId: number,
+    now: number,
+    contextJson: string | null = null,
+  ): Promise<boolean> {
+    const res = await this.db
+      .prepare(
+        `INSERT INTO notifications (node_id, status, attempts, created_at, next_attempt_ts, alert_context)
+         VALUES (?, 'pending', 0, ?, ?, ?)
+         ON CONFLICT(node_id) DO UPDATE SET
+           status = 'pending',
+           attempts = 0,
+           created_at = excluded.created_at,
+           next_attempt_ts = excluded.next_attempt_ts,
+           alert_context = excluded.alert_context,
+           sent_at = NULL,
+           message_id = NULL,
+           error = NULL
+         WHERE notifications.status <> 'sent'`,
+      )
+      .bind(nodeId, now, now, contextJson)
+      .run();
+    return Number(res.meta?.changes ?? 0) > 0;
+  }
+
   /** Queue a discovery-lane notification once; supersede any pending maybe recheck. */
   async queueDiscoveryNotification(
     nodeId: number,
@@ -956,7 +1016,8 @@ export class Repo {
     const res = await this.db
       .prepare(
         `SELECT r.node_id AS node_id, d.title AS title, d.permalink AS permalink, d.merchant AS merchant,
-                d.posted_ts AS posted_ts, COALESCE(d.expired, 0) AS expired,
+                COALESCE(d.posted_ts, d.first_seen_at) AS posted_ts,
+                COALESCE(d.expired, 0) AS expired,
                 m.votes_up AS votes_up, m.votes_down AS votes_down, m.comment_count AS comment_count,
                 m.expires_at AS expires_at, m.fetched_at AS fetched_at,
                 r.product_key AS product_key, r.price_cents AS price_cents,
@@ -1256,6 +1317,7 @@ export class Repo {
       )
       .bind(nodeId, signal, now)
       .run();
+    await this.setKV("shopper_signals_changed_at", String(now));
   }
 
   async getFeedback(nodeId: number): Promise<FeedbackRow | null> {
@@ -1278,8 +1340,11 @@ export class Repo {
       .first<FeedbackWithDeal>();
   }
 
-  async deleteFeedback(id: number): Promise<void> {
-    await this.db.prepare("DELETE FROM feedback WHERE id = ?").bind(id).run();
+  async deleteFeedback(id: number, now = Math.floor(Date.now() / 1000)): Promise<void> {
+    const res = await this.db.prepare("DELETE FROM feedback WHERE id = ?").bind(id).run();
+    if (Number(res.meta?.changes ?? 0) > 0) {
+      await this.setKV("shopper_signals_changed_at", String(now));
+    }
   }
 
   /** Signal counts across all stored feedback. */
@@ -1367,12 +1432,15 @@ export class Repo {
   }
 
   /** Wipe all learned signals (feedback, preferences, mutes) and return the removed counts. */
-  async clearShopperSignals(): Promise<{ feedback: number; preferences: number; mutes: number }> {
+  async clearShopperSignals(
+    now = Math.floor(Date.now() / 1000),
+  ): Promise<{ feedback: number; preferences: number; mutes: number }> {
     const results = await this.db.batch([
       this.db.prepare("DELETE FROM feedback"),
       this.db.prepare("DELETE FROM preferences"),
       this.db.prepare("DELETE FROM mutes"),
     ]);
+    await this.setKV("shopper_signals_changed_at", String(now));
     return {
       feedback: Number(results[0]?.meta?.changes ?? 0),
       preferences: Number(results[1]?.meta?.changes ?? 0),
@@ -1453,6 +1521,7 @@ export class Repo {
            SELECT MAX(created_at) AS ts FROM feedback
            UNION ALL SELECT MAX(created_at) FROM preferences
            UNION ALL SELECT MAX(created_at) FROM mutes
+           UNION ALL SELECT CAST(value AS INTEGER) FROM kv WHERE key = 'shopper_signals_changed_at'
          )`,
       )
       .first<{ ts: number | null }>();
@@ -1558,7 +1627,8 @@ export class Repo {
     const res = await this.db
       .prepare(
         `SELECT product_key, product_label, first_seen_at, last_seen_at, last_price_cents,
-                last_node_id, observations, best_seen_price_cents, best_seen_node_id, best_seen_at
+                last_node_id, observations, best_seen_price_cents, best_seen_node_id, best_seen_at,
+                previous_best_price_cents, previous_best_node_id
          FROM product_prices WHERE product_key IN (${placeholders})`,
       )
       .bind(...unique)
@@ -1573,6 +1643,8 @@ export class Repo {
         best_seen_price_cents: number;
         best_seen_node_id: number;
         best_seen_at: number;
+        previous_best_price_cents: number | null;
+        previous_best_node_id: number | null;
       }>();
     for (const row of rowsOf(res)) {
       out.set(row.product_key, {
@@ -1586,6 +1658,14 @@ export class Repo {
         bestSeenPriceCents: Number(row.best_seen_price_cents),
         bestSeenNodeId: Number(row.best_seen_node_id),
         bestSeenAt: Number(row.best_seen_at),
+        previousBestPriceCents:
+          row.previous_best_price_cents === null || row.previous_best_price_cents === undefined
+            ? null
+            : Number(row.previous_best_price_cents),
+        previousBestNodeId:
+          row.previous_best_node_id === null || row.previous_best_node_id === undefined
+            ? null
+            : Number(row.previous_best_node_id),
       });
     }
     return out;
@@ -1604,8 +1684,9 @@ export class Repo {
       .prepare(
         `INSERT INTO product_prices (
            product_key, product_label, first_seen_at, last_seen_at, last_price_cents,
-           last_node_id, observations, best_seen_price_cents, best_seen_node_id, best_seen_at
-         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+           last_node_id, observations, best_seen_price_cents, best_seen_node_id, best_seen_at,
+           previous_best_price_cents, previous_best_node_id
+         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
          ON CONFLICT(product_key) DO UPDATE SET
            product_label = excluded.product_label,
            first_seen_at = excluded.first_seen_at,
@@ -1615,7 +1696,9 @@ export class Repo {
            observations = excluded.observations,
            best_seen_price_cents = excluded.best_seen_price_cents,
            best_seen_node_id = excluded.best_seen_node_id,
-           best_seen_at = excluded.best_seen_at`,
+           best_seen_at = excluded.best_seen_at,
+           previous_best_price_cents = excluded.previous_best_price_cents,
+           previous_best_node_id = excluded.previous_best_node_id`,
       )
       .bind(
         p.productKey,
@@ -1628,6 +1711,8 @@ export class Repo {
         p.bestSeenPriceCents,
         p.bestSeenNodeId,
         p.bestSeenAt,
+        p.previousBestPriceCents ?? null,
+        p.previousBestNodeId ?? null,
       );
   }
 
@@ -1725,8 +1810,9 @@ export class Repo {
           .prepare(
             `INSERT INTO product_prices (
                product_key, product_label, first_seen_at, last_seen_at, last_price_cents,
-               last_node_id, observations, best_seen_price_cents, best_seen_node_id, best_seen_at
-             ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+               last_node_id, observations, best_seen_price_cents, best_seen_node_id, best_seen_at,
+               previous_best_price_cents, previous_best_node_id
+             ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
              ON CONFLICT(product_key) DO UPDATE SET
                product_label = excluded.product_label,
                first_seen_at = excluded.first_seen_at,
@@ -1736,7 +1822,9 @@ export class Repo {
                observations = excluded.observations,
                best_seen_price_cents = excluded.best_seen_price_cents,
                best_seen_node_id = excluded.best_seen_node_id,
-               best_seen_at = excluded.best_seen_at`,
+               best_seen_at = excluded.best_seen_at,
+               previous_best_price_cents = excluded.previous_best_price_cents,
+               previous_best_node_id = excluded.previous_best_node_id`,
           )
           .bind(
             p.productKey,
@@ -1749,6 +1837,8 @@ export class Repo {
             p.bestSeenPriceCents,
             p.bestSeenNodeId,
             p.bestSeenAt,
+            p.previousBestPriceCents ?? null,
+            p.previousBestNodeId ?? null,
           ),
       ),
     );
@@ -1768,13 +1858,16 @@ export class Repo {
       )
       .bind(key, merchant.trim().slice(0, 80), now, expiresAt)
       .run();
+    await this.setKV("shopper_signals_changed_at", String(now));
   }
 
-  async removeMute(merchant: string): Promise<boolean> {
+  async removeMute(merchant: string, now = Math.floor(Date.now() / 1000)): Promise<boolean> {
     const key = merchantKey(merchant);
     if (!key) return false;
     const res = await this.db.prepare("DELETE FROM mutes WHERE merchant_key = ?").bind(key).run();
-    return Number(res.meta?.changes ?? 0) > 0;
+    const removed = Number(res.meta?.changes ?? 0) > 0;
+    if (removed) await this.setKV("shopper_signals_changed_at", String(now));
+    return removed;
   }
 
   async listMutes(now: number = Math.floor(Date.now() / 1000)): Promise<MuteRow[]> {
@@ -1823,16 +1916,23 @@ export class Repo {
       .prepare("INSERT OR IGNORE INTO preferences (kind, text, created_at) VALUES (?, ?, ?)")
       .bind(kind, clean, now)
       .run();
+    await this.setKV("shopper_signals_changed_at", String(now));
     return "added";
   }
 
-  async removePreference(kind: "want" | "avoid", text: string): Promise<boolean> {
+  async removePreference(
+    kind: "want" | "avoid",
+    text: string,
+    now = Math.floor(Date.now() / 1000),
+  ): Promise<boolean> {
     const clean = text.replace(/\s+/g, " ").trim();
     const res = await this.db
       .prepare("DELETE FROM preferences WHERE kind = ? AND text = ? COLLATE NOCASE")
       .bind(kind, clean)
       .run();
-    return Number(res.meta?.changes ?? 0) > 0;
+    const removed = Number(res.meta?.changes ?? 0) > 0;
+    if (removed) await this.setKV("shopper_signals_changed_at", String(now));
+    return removed;
   }
 
   async listPreferences(): Promise<{ want: string[]; avoid: string[] }> {

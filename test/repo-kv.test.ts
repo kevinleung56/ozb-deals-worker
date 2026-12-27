@@ -68,9 +68,35 @@ describe("cycle KV batching", () => {
     const start = await repo.beginCycle(now, 55, []);
     expect(start).toEqual({
       locked: true,
+      token: expect.any(String),
       state: { unclassified: true, maybeDue: true, notificationsDue: true },
     });
     expect(db.subrequests).toBe(1);
+  });
+
+  it("owns the cycle lock, supports renewal, and never clears a newer lock", async () => {
+    const db = new MemoryD1();
+    const repo = new Repo(db.asD1());
+    const now = 1_800_000_000;
+
+    const first = await repo.beginCycle(now, 55, []);
+    expect(first.locked).toBe(true);
+    expect(typeof first.token).toBe("string");
+
+    expect(await repo.renewCycleLock(first.token, now + 50)).toBe(true);
+    const concurrent = await repo.beginCycle(now + 100, 55, []);
+    expect(concurrent.locked).toBe(false);
+
+    await repo.releaseCycleLock(first.token);
+    expect(await repo.getKV("cycle_lock")).toBe("0");
+
+    const older = await repo.beginCycle(now + 200, 55, []);
+    expect(older.locked).toBe(true);
+    const newer = await repo.beginCycle(now + 300, 55, []);
+    expect(newer.locked).toBe(true);
+    await repo.releaseCycleLock(older.token);
+    expect(await repo.getKV("cycle_lock")).not.toBe("0");
+    expect(await repo.renewCycleLock(newer.token, now + 360)).toBe(true);
   });
 
   it("skips idle classification, maybe, discovery and notification queries", async () => {

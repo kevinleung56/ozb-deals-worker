@@ -35,15 +35,36 @@ const ATTR_RE = /([A-Za-z0-9:_-]+)\s*=\s*"([^"]*)"/g;
 const LINK_RE = /<link>([\s\S]*?)<\/link>/i;
 const TITLE_MSG_RE = /<ozb:title-msg\b([^>]*)>([\s\S]*?)<\/ozb:title-msg>/i;
 
+function decodeCodePoint(codePoint: number): string {
+  if (
+    !Number.isInteger(codePoint) ||
+    codePoint <= 0 ||
+    codePoint > 0x10ffff ||
+    (codePoint >= 0xd800 && codePoint <= 0xdfff)
+  ) {
+    return "\uFFFD";
+  }
+  return String.fromCodePoint(codePoint);
+}
+
+const NAMED_ENTITIES: Record<string, string> = {
+  apos: "'",
+  quot: '"',
+  amp: "&",
+  lt: "<",
+  gt: ">",
+};
+
 function decodeEntities(text: string): string {
-  return text
-    .replace(/&#0*39;|&apos;/g, "'")
-    .replace(/&quot;/g, '"')
-    .replace(/&amp;/g, "&")
-    .replace(/&lt;/g, "<")
-    .replace(/&gt;/g, ">")
-    .replace(/&#x([0-9a-f]+);/gi, (_m, hex: string) => String.fromCodePoint(parseInt(hex, 16)))
-    .replace(/&#(\d+);/g, (_m, dec: string) => String.fromCodePoint(Number(dec)));
+  return text.replace(
+    /&#x([0-9a-f]+);|&#(\d+);|&(apos|quot|amp|lt|gt);/gi,
+    (match: string, hex?: string, dec?: string, name?: string) => {
+      if (hex !== undefined) return decodeCodePoint(parseInt(hex, 16));
+      if (dec !== undefined) return decodeCodePoint(Number(dec));
+      if (name !== undefined) return NAMED_ENTITIES[name.toLowerCase()] ?? match;
+      return match;
+    },
+  );
 }
 
 function intAttr(attrs: Record<string, string>, name: string): number {

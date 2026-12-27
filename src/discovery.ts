@@ -131,6 +131,9 @@ export async function processDiscoveryLane(
 
   for (const { candidate, info, merchant } of hot) {
     if (merchant && mutes.has(merchantKey(merchant))) continue;
+    if (candidate.postedTs !== null && now - candidate.postedTs > config.maxAlertAgeSeconds) {
+      continue;
+    }
     if (config.dryRun) {
       log("info", "dry run: would queue community hot deal", {
         node_id: candidate.nodeId,
@@ -178,9 +181,21 @@ export async function processDiscoveryLane(
       }
       const recorded = prices.get(key);
       // classifyPending records each deal's own observation before this lane
-      // runs. When this deal is now the recorded best (first sighting or a new
-      // low), its own row is the baseline — compare against no baseline instead.
-      previous = recorded && recorded.bestSeenNodeId !== candidate.nodeId ? recorded : undefined;
+      // runs. If this deal is now the recorded best, its prior baseline was the
+      // previous best (or null for a genuine first sighting).
+      if (recorded) {
+        if (recorded.bestSeenNodeId === candidate.nodeId) {
+          if (recorded.previousBestPriceCents !== null && recorded.previousBestNodeId !== null) {
+            previous = {
+              ...recorded,
+              bestSeenPriceCents: recorded.previousBestPriceCents,
+              bestSeenNodeId: recorded.previousBestNodeId,
+            };
+          }
+        } else {
+          previous = recorded;
+        }
+      }
       if (previous && !priceGateAllows(price, previous.bestSeenPriceCents)) {
         await repo.suppressDiscoveryNotification(
           candidate.nodeId,

@@ -1860,3 +1860,636 @@ describe("community-hot discovery lane", () => {
     expect(aiCalls).toBe(1);
   });
 });
+
+describe("audit regression fixes", () => {
+  it("does not reuse a pre-clear cached verdict after the learning phase restarts", async () => {
+    const { repo, env } = setup();
+    const now = 1_800_000_000;
+    await repo.upsertLiveDeal(
+      liveRecord(9731, "Samsung 990 Pro 2TB SSD $149 @ Amazon AU", now - 4000),
+      now - 4000,
+    );
+    await repo.saveClassification(
+      9731,
+      okResult("alert", 0.92, 4, "electronics") as never,
+      now - 3500,
+    );
+    await repo.upsertFeedback(9731, "like", now - 1000);
+    await repo.clearShopperSignals();
+    await repo.setKV("learning_started_at", String(now - 100));
+    const { impl } = feedFetch({
+      timestamp: now - 5,
+      records: [rawDeal(9732, "Samsung 990 Pro 2TB SSD $149 @ Amazon AU", now - 10)],
+    });
+    let aiCalls = 0;
+    const ai: AiRunner = async () => {
+      aiCalls += 1;
+      return {
+        response: JSON.stringify({
+          verdict: "alert",
+          confidence: 0.9,
+          match: 4,
+          category: "electronics",
+        }),
+      };
+    };
+    const summary = await runCycle(
+      env,
+      now,
+      depsWith(impl, ai, new FakeTelegram(), makeConfig({ learningPhaseDays: 14 })),
+    );
+    expect(summary).toMatchObject({ classified: 1, alerts_queued: 1 });
+    expect(aiCalls).toBe(1);
+  });
+
+  it("invalidates cached verdicts when feedback is removed", async () => {
+    const { repo, env } = setup();
+    const now = 1_800_000_000;
+    await repo.upsertLiveDeal(
+      liveRecord(9733, "Samsung 990 Pro 2TB SSD $149 @ Amazon AU", now - 4000),
+      now - 4000,
+    );
+    await repo.saveClassification(
+      9733,
+      okResult("alert", 0.92, 4, "electronics") as never,
+      now - 3500,
+    );
+    await repo.upsertFeedback(9733, "like", now - 1000);
+    const fb = await repo.getFeedback(9733);
+    await repo.deleteFeedback(fb!.id, now - 500);
+    const { impl } = feedFetch({
+      timestamp: now - 5,
+      records: [rawDeal(9734, "Samsung 990 Pro 2TB SSD $149 @ Amazon AU", now - 10)],
+    });
+    let aiCalls = 0;
+    const ai: AiRunner = async () => {
+      aiCalls += 1;
+      return {
+        response: JSON.stringify({
+          verdict: "alert",
+          confidence: 0.9,
+          match: 4,
+          category: "electronics",
+        }),
+      };
+    };
+    await runCycle(env, now, depsWith(impl, ai, new FakeTelegram(), makeConfig()));
+    expect(aiCalls).toBe(1);
+  });
+
+  it("does not promote a maybe deal whose store was muted before the recheck", async () => {
+    const { db, repo, env } = setup();
+    const now = 1_800_000_000;
+    const title = "Retro arcade cabinet $499 @ JB Hi-Fi";
+    await repo.upsertLiveDeal(liveRecord(9801, title, now - 100), now - 100);
+    await repo.saveClassification(9801, okResult("maybe", 0.8, 2, "other") as never, now - 90);
+    await repo.upsertDealMetadata(
+      [
+        {
+          nodeId: 9801,
+          votesUp: 10,
+          votesDown: 0,
+          commentCount: 2,
+          clickCount: 1,
+          expiresAt: null,
+          expiredFlag: false,
+          titleNote: "",
+        },
+      ],
+      now - 30,
+    );
+    await repo.scheduleMaybeRecheck(9801, now - 90, now, {
+      productKey: productKey(title),
+      priceCents: 49900,
+      previousBestPriceCents: null,
+      previousBestNodeId: null,
+    });
+    await repo.addMute("JB Hi-Fi", now - 10);
+    const { impl } = feedFetch({ timestamp: now - 5, records: [] });
+    const telegram = new FakeTelegram();
+    const config = makeConfig({
+      learningPhaseDays: 0,
+      rssUrl: "",
+      maybeRecheckSeconds: 1800,
+      maxAlertAgeSeconds: 100000,
+    });
+    const summary = await runCycle(env, now, depsWith(impl, alwaysAlertAi, telegram, config));
+    expect(summary).toMatchObject({ maybe_promoted: 0, notifications_sent: 0 });
+    expect(telegram.sentAlerts).toHaveLength(0);
+    const row = await db
+      .prepare("SELECT status FROM maybe_rechecks WHERE node_id = 9801")
+      .first<{ status: string }>();
+    expect(row?.status).toBe("muted");
+  });
+
+  it("rechecks a maybe deal against the current price baseline", async () => {
+    const { db, repo, env } = setup();
+    const now = 1_800_000_000;
+    const title = "LG C4 65-inch OLED TV $1,000 @ JB Hi-Fi";
+    const key = productKey(title)!;
+    await repo.upsertLiveDeal(liveRecord(9802, title, now - 100), now - 100);
+    await repo.saveClassification(
+      9802,
+      okResult("maybe", 0.8, 2, "electronics") as never,
+      now - 90,
+    );
+    await repo.upsertDealMetadata(
+      [
+        {
+          nodeId: 9802,
+          votesUp: 12,
+          votesDown: 0,
+          commentCount: 3,
+          clickCount: 1,
+          expiresAt: null,
+          expiredFlag: false,
+          titleNote: "",
+        },
+      ],
+      now - 30,
+    );
+    await repo.scheduleMaybeRecheck(9802, now - 90, now, {
+      productKey: key,
+      priceCents: 100000,
+      previousBestPriceCents: 110000,
+      previousBestNodeId: 9998,
+    });
+    await repo.savePriceUpdates([
+      {
+        productKey: key,
+        productLabel: title,
+        firstSeenAt: now - 7200,
+        lastSeenAt: now - 10,
+        lastPriceCents: 90000,
+        lastNodeId: 9999,
+        observations: 2,
+        bestSeenPriceCents: 90000,
+        bestSeenNodeId: 9999,
+        bestSeenAt: now - 10,
+      },
+    ]);
+    const { impl } = feedFetch({ timestamp: now - 5, records: [] });
+    const telegram = new FakeTelegram();
+    const config = makeConfig({
+      learningPhaseDays: 0,
+      rssUrl: "",
+      maybeRecheckSeconds: 1800,
+      maxAlertAgeSeconds: 100000,
+    });
+    const summary = await runCycle(env, now, depsWith(impl, alwaysAlertAi, telegram, config));
+    expect(summary).toMatchObject({ maybe_promoted: 0, notifications_sent: 0 });
+    const row = await db
+      .prepare("SELECT status FROM maybe_rechecks WHERE node_id = 9802")
+      .first<{ status: string }>();
+    expect(row?.status).toBe("price_gated");
+  });
+
+  it("revives a suppressed notification when a maybe deal is promoted", async () => {
+    const { db, repo, env } = setup();
+    const now = 1_800_000_000;
+    const title = "Garden hose 30m $20 @ Bunnings";
+    await repo.upsertLiveDeal(liveRecord(9803, title, now - 100), now - 100);
+    await repo.saveClassification(9803, okResult("maybe", 0.8, 2, "home") as never, now - 90);
+    await repo.upsertDealMetadata(
+      [
+        {
+          nodeId: 9803,
+          votesUp: 12,
+          votesDown: 0,
+          commentCount: 3,
+          clickCount: 1,
+          expiresAt: null,
+          expiredFlag: false,
+          titleNote: "",
+        },
+      ],
+      now - 30,
+    );
+    await repo.scheduleMaybeRecheck(9803, now - 90, now, {
+      productKey: null,
+      priceCents: null,
+      previousBestPriceCents: null,
+      previousBestNodeId: null,
+    });
+    await repo.suppressDiscoveryNotification(9803, now - 50, "near-duplicate of #9800");
+    const { impl } = feedFetch({ timestamp: now - 5, records: [] });
+    const telegram = new FakeTelegram();
+    const config = makeConfig({
+      learningPhaseDays: 0,
+      rssUrl: "",
+      maybeRecheckSeconds: 1800,
+      maxAlertAgeSeconds: 100000,
+    });
+    const summary = await runCycle(env, now, depsWith(impl, alwaysAlertAi, telegram, config));
+    expect(summary).toMatchObject({ maybe_promoted: 1, notifications_sent: 1 });
+    expect(telegram.sentAlerts.map((s) => s.ctx.nodeId)).toEqual([9803]);
+    const row = await db
+      .prepare("SELECT status FROM notifications WHERE node_id = 9803")
+      .first<{ status: string }>();
+    expect(row?.status).toBe("sent");
+  });
+
+  it("does not promote or queue maybe rechecks during a dry run", async () => {
+    const { db, repo, env } = setup();
+    const now = 1_800_000_000;
+    const title = "Garden hose 30m $20 @ Bunnings";
+    await repo.upsertLiveDeal(liveRecord(9804, title, now - 100), now - 100);
+    await repo.saveClassification(9804, okResult("maybe", 0.8, 2, "home") as never, now - 90);
+    await repo.upsertDealMetadata(
+      [
+        {
+          nodeId: 9804,
+          votesUp: 12,
+          votesDown: 0,
+          commentCount: 3,
+          clickCount: 1,
+          expiresAt: null,
+          expiredFlag: false,
+          titleNote: "",
+        },
+      ],
+      now - 30,
+    );
+    await repo.scheduleMaybeRecheck(9804, now - 90, now, {
+      productKey: null,
+      priceCents: null,
+      previousBestPriceCents: null,
+      previousBestNodeId: null,
+    });
+    const { impl } = feedFetch({ timestamp: now - 5, records: [] });
+    const config = makeConfig({
+      learningPhaseDays: 0,
+      rssUrl: "",
+      dryRun: true,
+      maybeRecheckSeconds: 1800,
+      maxAlertAgeSeconds: 100000,
+    });
+    const summary = await runCycle(
+      env,
+      now,
+      depsWith(impl, alwaysAlertAi, new FakeTelegram(), config),
+    );
+    expect(summary).toMatchObject({ maybe_promoted: 0, notifications_sent: 0 });
+    const notes = await db
+      .prepare("SELECT COUNT(*) AS n FROM notifications WHERE node_id = 9804")
+      .first<{ n: number }>();
+    expect(notes).toEqual({ n: 0 });
+    const row = await db
+      .prepare("SELECT status FROM maybe_rechecks WHERE node_id = 9804")
+      .first<{ status: string }>();
+    expect(row?.status).toBe("pending");
+    const cls = await db
+      .prepare("SELECT verdict FROM classifications WHERE node_id = 9804")
+      .first<{ verdict: string }>();
+    expect(cls?.verdict).toBe("maybe");
+  });
+
+  it("does not let a price-gated alert suppress a cheaper same-cycle deal as duplicate", async () => {
+    const { repo, env } = setup();
+    const now = 1_800_000_000;
+    const baseline = "LG C4 65-inch OLED TV $100 @ JB Hi-Fi";
+    await repo.savePriceUpdates([
+      {
+        productKey: productKey(baseline)!,
+        productLabel: baseline,
+        firstSeenAt: now - 7200,
+        lastSeenAt: now - 7200,
+        lastPriceCents: 10000,
+        lastNodeId: 9998,
+        observations: 1,
+        bestSeenPriceCents: 10000,
+        bestSeenNodeId: 9998,
+        bestSeenAt: now - 7200,
+      },
+    ]);
+    const { impl } = feedFetch({
+      timestamp: now - 10,
+      records: [
+        rawDeal(9811, "LG C4 65-inch OLED TV $96 @ JB Hi-Fi", now - 30),
+        rawDeal(9812, "LG C4 65-inch OLED TV $93 @ JB Hi-Fi", now - 20),
+      ],
+    });
+    const telegram = new FakeTelegram();
+    const config = makeConfig({
+      learningPhaseDays: 0,
+      rssUrl: "",
+      priceHistoryDays: 90,
+      duplicateWindowHours: 6,
+    });
+    const summary = await runCycle(env, now, depsWith(impl, alwaysAlertAi, telegram, config));
+    expect(summary).toMatchObject({
+      classified: 2,
+      alerts_queued: 1,
+      price_gated_suppressed: 1,
+      notifications_sent: 1,
+    });
+    expect(telegram.sentAlerts.map((s) => s.ctx.nodeId)).toEqual([9812]);
+  });
+
+  it("does not let a cached verdict reset the primary-model failure breaker", async () => {
+    const { repo, env } = setup();
+    const now = 1_800_000_000;
+    const config = makeConfig({
+      classifyConcurrency: 1,
+      fallbackClassifierModel: "@cf/ibm/granite-fallback",
+      learningPhaseDays: 0,
+      priceHistoryDays: 0,
+    });
+    const cachedTitle = "Anker 65W USB-C Charger $29 @ Amazon AU";
+    await repo.upsertLiveDeal(liveRecord(9820, cachedTitle, now - 4000), now - 4000);
+    await repo.saveClassification(
+      9820,
+      okResult("ignore", 1, 0, "electronics") as never,
+      now - 100,
+    );
+    const { impl } = feedFetch({
+      timestamp: now - 10,
+      records: [
+        rawDeal(9821, "Dell 27-inch 4K Monitor $399 @ JB Hi-Fi", now - 40),
+        rawDeal(9822, "LG UltraGear 27-inch Monitor $299 @ Mwave", now - 35),
+        rawDeal(9823, cachedTitle, now - 30),
+        rawDeal(9824, "Sony WH-1000XM5 Headphones $399 @ Amazon AU", now - 25),
+      ],
+    });
+    const models: string[] = [];
+    const ai: AiRunner = async (model) => {
+      models.push(model);
+      if (model === config.classifierModel) throw new Error("primary down");
+      return {
+        response: JSON.stringify({
+          verdict: "alert",
+          confidence: 0.9,
+          match: 4,
+          category: "electronics",
+        }),
+      };
+    };
+    const summary = await runCycle(env, now, depsWith(impl, ai, new FakeTelegram(), config));
+    expect(summary).toMatchObject({ classified: 4 });
+    expect(models.filter((m) => m === config.classifierModel)).toHaveLength(2);
+  });
+
+  it("does not alert a stale game via the hot discovery lane", async () => {
+    const { repo, env } = setup();
+    const now = 1_800_000_000;
+    const postedTs = now - 9000;
+    await repo.upsertLiveDeal(
+      liveRecord(9831, "Retro arcade cabinet $499 @ JB Hi-Fi", postedTs),
+      postedTs,
+    );
+    await repo.upsertDealMetadata(
+      [
+        {
+          nodeId: 9831,
+          votesUp: 30,
+          votesDown: 1,
+          commentCount: 5,
+          clickCount: 10,
+          expiresAt: null,
+          expiredFlag: false,
+          titleNote: "",
+        },
+      ],
+      now - 30,
+    );
+    const { impl } = feedFetch({ timestamp: now - 10, records: [] });
+    const telegram = new FakeTelegram();
+    const config = makeConfig({
+      learningPhaseDays: 0,
+      rssUrl: "",
+      hotWindowSeconds: 3 * 3600,
+      maxAlertAgeSeconds: 7200,
+    });
+    const summary = await runCycle(env, now, depsWith(impl, alwaysAlertAi, telegram, config));
+    expect(summary).toMatchObject({
+      stale: 1,
+      classified: 0,
+      discovery_queued: 0,
+      notifications_sent: 0,
+    });
+    expect(telegram.sentAlerts).toHaveLength(0);
+  });
+
+  it("does not bypass the discovery price gate when a hot ignore deal lowers the baseline", async () => {
+    const { db, repo, env } = setup();
+    const now = 1_800_000_000;
+    const baseline = "LG C4 65-inch OLED TV $1,200 @ JB Hi-Fi";
+    await repo.savePriceUpdates([
+      {
+        productKey: productKey(baseline)!,
+        productLabel: baseline,
+        firstSeenAt: now - 7200,
+        lastSeenAt: now - 7200,
+        lastPriceCents: 120000,
+        lastNodeId: 8299,
+        observations: 1,
+        bestSeenPriceCents: 120000,
+        bestSeenNodeId: 8299,
+        bestSeenAt: now - 7200,
+      },
+    ]);
+    const candidate = "LG C4 65-inch OLED TV $1,180 @ JB Hi-Fi";
+    await repo.upsertLiveDeal(liveRecord(9841, candidate, now - 600), now - 600);
+    await repo.upsertDealMetadata(
+      [
+        {
+          nodeId: 9841,
+          votesUp: 25,
+          votesDown: 1,
+          commentCount: 4,
+          clickCount: 10,
+          expiresAt: null,
+          expiredFlag: false,
+          titleNote: "",
+        },
+      ],
+      now - 30,
+    );
+    const { impl } = feedFetch({ timestamp: now - 10, records: [] });
+    const ai: AiRunner = async () => ({
+      response: JSON.stringify({
+        verdict: "ignore",
+        confidence: 1,
+        match: 0,
+        category: "electronics",
+      }),
+    });
+    const config = makeConfig({ learningPhaseDays: 0, rssUrl: "", priceHistoryDays: 90 });
+    const summary = await runCycle(env, now, depsWith(impl, ai, new FakeTelegram(), config));
+    expect(summary).toMatchObject({ discovery_queued: 0, notifications_sent: 0 });
+    const note = await db
+      .prepare("SELECT status, error FROM notifications WHERE node_id = 9841")
+      .first<{ status: string; error: string }>();
+    expect(note?.status).toBe("suppressed");
+    expect(note?.error).toContain("not a new low");
+  });
+});
+
+describe("audit regression fixes 2", () => {
+  it("suppresses pending notifications when the store is muted before delivery", async () => {
+    const { db, repo, env } = setup();
+    const now = 1_800_000_000;
+    const title = "Dyson V15 Vacuum $899 @ Harvey Norman";
+    await repo.upsertLiveDeal(liveRecord(9851, title, now - 100), now - 100);
+    await repo.saveClassification(
+      9851,
+      okResult("alert", 0.9, 4, "electronics") as never,
+      now - 90,
+    );
+    await repo.enqueueNotification(9851, now, null);
+    await repo.addMute("Harvey Norman", now - 10);
+    const { impl } = feedFetch({ timestamp: now - 5, records: [] });
+    const telegram = new FakeTelegram();
+    const config = makeConfig({
+      learningPhaseDays: 0,
+      rssUrl: "",
+      quietHoursStart: null,
+      quietHoursEnd: null,
+    });
+    const summary = await runCycle(env, now, depsWith(impl, alwaysAlertAi, telegram, config));
+    expect(summary).toMatchObject({ notifications_sent: 0, notifications_suppressed: 1 });
+    expect(telegram.sentAlerts).toHaveLength(0);
+    const row = await db
+      .prepare("SELECT status, error FROM notifications WHERE node_id = 9851")
+      .first<{ status: string; error: string }>();
+    expect(row?.status).toBe("suppressed");
+    expect(row?.error).toContain("muted");
+  });
+
+  it("does not reuse onboarding verdicts after the learning phase ends", async () => {
+    const { repo, env } = setup();
+    const now = 1_800_000_000;
+    const endsAt = now - 60;
+    const startedAt = endsAt - 14 * 86_400;
+    await repo.setKV("learning_started_at", String(startedAt));
+    await repo.upsertLiveDeal(
+      liveRecord(9861, "Samsung 990 Pro 2TB SSD $149 @ Amazon AU", now - 10000),
+      now - 10000,
+    );
+    await repo.saveClassification(
+      9861,
+      okResult("alert", 0.92, 4, "electronics") as never,
+      endsAt - 300,
+    );
+    const { impl } = feedFetch({
+      timestamp: now - 5,
+      records: [rawDeal(9862, "Samsung 990 Pro 2TB SSD $149 @ Amazon AU", now - 10)],
+    });
+    let aiCalls = 0;
+    const ai: AiRunner = async () => {
+      aiCalls += 1;
+      return {
+        response: JSON.stringify({
+          verdict: "alert",
+          confidence: 0.9,
+          match: 4,
+          category: "electronics",
+        }),
+      };
+    };
+    await runCycle(
+      env,
+      now,
+      depsWith(impl, ai, new FakeTelegram(), makeConfig({ learningPhaseDays: 14 })),
+    );
+    expect(aiCalls).toBe(1);
+  });
+
+  it("does not let cached verdicts reset the consecutive classifier error breaker", async () => {
+    const { repo, env } = setup();
+    const now = 1_800_000_000;
+    const cachedTitle = "Anker 65W USB-C Charger $29 @ Amazon AU";
+    await repo.upsertLiveDeal(liveRecord(9863, cachedTitle, now - 5000), now - 5000);
+    await repo.saveClassification(
+      9863,
+      okResult("ignore", 1, 0, "electronics") as never,
+      now - 100,
+    );
+    const { impl } = feedFetch({
+      timestamp: now - 5,
+      records: [
+        rawDeal(9864, "Dell 27-inch 4K Monitor $399 @ JB Hi-Fi", now - 50),
+        rawDeal(9865, cachedTitle, now - 45),
+        rawDeal(9866, "LG UltraGear 27-inch Monitor $299 @ Mwave", now - 40),
+        rawDeal(9867, "Sony WH-1000XM5 Headphones $399 @ Amazon AU", now - 35),
+      ],
+    });
+    let aiCalls = 0;
+    const ai: AiRunner = async () => {
+      aiCalls += 1;
+      throw new Error("AI down");
+    };
+    const config = makeConfig({
+      learningPhaseDays: 0,
+      rssUrl: "",
+      classifyConcurrency: 1,
+      fallbackClassifierModel: "",
+    });
+    const summary = await runCycle(env, now, depsWith(impl, ai, new FakeTelegram(), config));
+    expect(summary).toMatchObject({ classifier_errors: 2, classified: 1 });
+    expect(aiCalls).toBe(2);
+  });
+
+  it("marks due maybe rechecks disabled when the feature is turned off", async () => {
+    const { db, repo, env } = setup();
+    const now = 1_800_000_000;
+    await repo.upsertLiveDeal(
+      liveRecord(9871, "Garden hose 30m $20 @ Bunnings", now - 100),
+      now - 100,
+    );
+    await repo.saveClassification(9871, okResult("maybe", 0.8, 2, "home") as never, now - 90);
+    await repo.scheduleMaybeRecheck(9871, now - 90, now);
+    const { impl } = feedFetch({ timestamp: now - 5, records: [] });
+    const summary = await runCycle(
+      env,
+      now,
+      depsWith(impl, alwaysAlertAi, new FakeTelegram(), makeConfig({ maybeRecheckSeconds: 0 })),
+    );
+    expect(summary.maybe_promoted).toBe(0);
+    const row = await db
+      .prepare("SELECT status FROM maybe_rechecks WHERE node_id = 9871")
+      .first<{ status: string }>();
+    expect(row?.status).toBe("disabled");
+  });
+
+  it("uses first_seen_at when a hot discovery candidate has no posted timestamp", async () => {
+    const { repo, env } = setup();
+    const now = 1_800_000_000;
+    await repo.upsertLiveDeal(
+      {
+        nodeId: 9881,
+        title: "Retro arcade cabinet $499 @ JB Hi-Fi",
+        permalink: "https://www.ozbargain.com.au/node/9881",
+        dealType: "Deal",
+        action: "Post",
+        postedTs: 0,
+        author: "",
+      },
+      now - 30,
+    );
+    await repo.saveClassification(9881, okResult("ignore", 0.7, 1, "other") as never, now - 20);
+    await repo.upsertDealMetadata(
+      [
+        {
+          nodeId: 9881,
+          votesUp: 25,
+          votesDown: 1,
+          commentCount: 3,
+          clickCount: 1,
+          expiresAt: null,
+          expiredFlag: false,
+          titleNote: "",
+        },
+      ],
+      now - 20,
+    );
+    const { impl } = feedFetch({ timestamp: now - 5, records: [] });
+    const telegram = new FakeTelegram();
+    const summary = await runCycle(
+      env,
+      now,
+      depsWith(impl, alwaysAlertAi, telegram, makeConfig({ learningPhaseDays: 0, rssUrl: "" })),
+    );
+    expect(summary).toMatchObject({ discovery_queued: 1, notifications_sent: 1 });
+  });
+});

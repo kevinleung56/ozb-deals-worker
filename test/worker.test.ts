@@ -398,7 +398,8 @@ describe("admin routes", () => {
       secret_token: "webhook-secret",
       allowed_updates: ["message", "callback_query"],
     });
-    expect(calls[1].url).toContain("/getWebhookInfo");
+    expect(calls.some((call) => call.url.endsWith("/setMyCommands"))).toBe(true);
+    expect(calls[calls.length - 1].url).toContain("/getWebhookInfo");
   });
 
   it("registers the Telegram command menu via /admin/telegram-commands", async () => {
@@ -510,7 +511,7 @@ describe("scheduled heartbeat and poller admin", () => {
     const db = new MemoryD1();
     const calls: string[] = [];
     const { namespace, stub } = fakePollerNamespace(calls);
-    const env = makeEnv(db, { POLLER: namespace });
+    const env = makeEnv(db, { POLLER: namespace, TELEGRAM_BOT_TOKEN: "" });
     const fetchMock = vi.fn(async () => new Response("{}", { status: 200 }));
     vi.stubGlobal("fetch", fetchMock);
     const { ctx, flush } = waitUntilContext();
@@ -610,13 +611,60 @@ describe("scheduled heartbeat and poller admin", () => {
     expect(feedAlerts()).toHaveLength(1);
   });
 
+  it("does not count stale cron fallback streaks across a healthy poller period", async () => {
+    const db = new MemoryD1();
+    let pollerHealthy = false;
+    const { namespace } = fakePollerNamespace([], () => {
+      if (!pollerHealthy) throw new Error("poller unavailable");
+      return new Response(JSON.stringify({ enabled: true, interval_seconds: 20, alarm_at: 123 }), {
+        status: 200,
+        headers: { "content-type": "application/json" },
+      });
+    });
+    const env = makeEnv(db, { POLLER: namespace });
+    const messages: string[] = [];
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+        const url = String(input);
+        if (url.includes("api.telegram.org")) {
+          if (url.endsWith("/sendMessage")) {
+            const body = JSON.parse(String(init?.body ?? "{}")) as { text?: string };
+            messages.push(String(body.text ?? ""));
+          }
+          return new Response(JSON.stringify({ ok: true, result: { message_id: 1 } }), {
+            status: 200,
+            headers: { "content-type": "application/json" },
+          });
+        }
+        throw new Error("feed timeout");
+      }),
+    );
+    const runCron = async (at: number) => {
+      const { ctx, flush } = waitUntilContext();
+      await worker.scheduled!(scheduledController(at * 1000), env, ctx);
+      await flush();
+    };
+    const base = 1_800_000_000;
+    await runCron(base);
+    await runCron(base + 60);
+    expect(messages.filter((m) => m.includes("OzBargain feed failed"))).toHaveLength(0);
+
+    pollerHealthy = true;
+    await runCron(base + 120);
+    pollerHealthy = false;
+    await runCron(base + 600);
+
+    expect(messages.filter((m) => m.includes("OzBargain feed failed"))).toHaveLength(0);
+  });
+
   it("does nothing in cron when the poller is disabled by admin", async () => {
     const db = new MemoryD1();
     const { namespace } = fakePollerNamespace(
       [],
       () => new Response(JSON.stringify({ enabled: false }), { status: 200 }),
     );
-    const env = makeEnv(db, { POLLER: namespace });
+    const env = makeEnv(db, { POLLER: namespace, TELEGRAM_BOT_TOKEN: "" });
     const fetchMock = vi.fn(async () => new Response("{}", { status: 200 }));
     vi.stubGlobal("fetch", fetchMock);
     const { ctx, flush } = waitUntilContext();
@@ -668,17 +716,18 @@ describe("scheduled heartbeat and poller admin", () => {
     await worker.scheduled!(scheduledController(now * 1000), env, first.ctx);
     await first.flush();
 
-    expect(calls).toHaveLength(1);
-    expect(calls[0].url).toBe("https://api.telegram.org/bot123:test-token/sendMessage");
-    expect(calls[0].body).toMatchObject({ chat_id: "12345" });
-    expect(String(calls[0].body.text)).toContain(
+    const messages = calls.filter((call) => call.url.endsWith("/sendMessage"));
+    expect(messages).toHaveLength(1);
+    expect(messages[0].url).toBe("https://api.telegram.org/bot123:test-token/sendMessage");
+    expect(messages[0].body).toMatchObject({ chat_id: "12345" });
+    expect(String(messages[0].body.text)).toContain(
       "⚠️ ozb-deals: Workers AI classification failed 2 times in one cycle",
     );
 
     const second = waitUntilContext();
     await worker.scheduled!(scheduledController((now + 30) * 1000), env, second.ctx);
     await second.flush();
-    expect(calls).toHaveLength(1);
+    expect(calls.filter((call) => call.url.endsWith("/sendMessage"))).toHaveLength(1);
   });
 
   it("includes the last RSS metadata error in the cron health alert", async () => {
@@ -714,8 +763,9 @@ describe("scheduled heartbeat and poller admin", () => {
     await worker.scheduled!(scheduledController(now * 1000), env, ctx);
     await flush();
 
-    expect(calls).toHaveLength(1);
-    expect(String(calls[0].body.text)).toContain(
+    const messages = calls.filter((call) => call.url.endsWith("/sendMessage"));
+    expect(messages).toHaveLength(1);
+    expect(String(messages[0].body.text)).toContain(
       "⚠️ ozb-deals: RSS metadata refresh failed 5 times in a row: RSS returned HTTP 503",
     );
   });
@@ -856,9 +906,13 @@ describe("scheduled heartbeat and poller admin", () => {
     await worker.scheduled!(scheduledController(now * 1000), env, ctx);
     await flush();
 
-    const calls = (globalThis.fetch as unknown as ReturnType<typeof vi.fn>).mock.calls;
+    const calls = (
+      (globalThis.fetch as unknown as ReturnType<typeof vi.fn>).mock.calls as Array<
+        [string, RequestInit]
+      >
+    ).filter(([url]) => String(url).endsWith("/sendMessage"));
     expect(calls).toHaveLength(1);
-    const body = JSON.parse(String((calls[0] as unknown as [string, RequestInit])[1].body)) as {
+    const body = JSON.parse(String(calls[0][1].body)) as {
       text: string;
     };
     expect(body.text).toContain("daily digest — 2026-12-25");

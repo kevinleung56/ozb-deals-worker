@@ -151,20 +151,56 @@ describe("runRetention", () => {
       meta: 0,
       prices: 0,
       maybe: 0,
-      deals: 2,
-      classifications: 1,
+      deals: 1,
+      classifications: 0,
     });
     const deals = await db.prepare("SELECT node_id FROM deals ORDER BY node_id").all();
-    expect(deals.results.map((r) => (r as { node_id: number }).node_id)).toEqual([11, 12, 13]);
+    expect(deals.results.map((r) => (r as { node_id: number }).node_id)).toEqual([10, 11, 12, 13]);
     const classifications = await db
       .prepare("SELECT node_id FROM classifications ORDER BY node_id")
       .all();
     expect(classifications.results.map((r) => (r as { node_id: number }).node_id)).toEqual([
-      11, 12, 13,
+      10, 11, 12, 13,
     ]);
     const calls = await db.prepare("SELECT node_id FROM classifier_calls").all();
     expect(calls.results).toEqual([]);
     expect((await repo.getFeedback(10))?.signal).toBe("like");
+    expect((await repo.loadClassifierInputs(now)).learned.likedExamples).toContain(
+      "Deal 10 $10 @ Store",
+    );
+    expect((await repo.getLatestFeedbackWithDeal())?.merchant).toBe("Store");
     expect((await repo.listPreferences()).want).toEqual(["SSDs"]);
+  });
+
+  it("removes classifications orphaned because their deal aged out at the cutoff", async () => {
+    const db = new MemoryD1();
+    const repo = new Repo(db.asD1());
+    const now = 2_000_000_000;
+    const cutoff = now - 90 * 86_400;
+    await repo.upsertLiveDeal(
+      {
+        nodeId: 15,
+        title: "Boundary deal $10 @ Store",
+        permalink: "https://www.ozbargain.com.au/node/15",
+        dealType: "Deal",
+        action: "Post",
+        postedTs: cutoff - 1,
+        author: "",
+      },
+      cutoff - 1,
+    );
+    await repo.saveClassification(15, RESULT, cutoff + 1);
+    const res = await repo.runRetention(now, {
+      callsDays: 30,
+      notificationsDays: 90,
+      metaDays: 30,
+      dealsDays: 90,
+    });
+    expect(res.deals).toBe(1);
+    expect(res.classifications).toBe(1);
+    const left = await db
+      .prepare("SELECT COUNT(*) AS n FROM classifications WHERE node_id = 15")
+      .first<{ n: number }>();
+    expect(left).toEqual({ n: 0 });
   });
 });

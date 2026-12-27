@@ -216,7 +216,11 @@ export function parseClassificationPayload(input: unknown): ParsedClassification
   let category = String(fields.category ?? "other")
     .trim()
     .toLowerCase();
-  if (!CATEGORY_NAMES.includes(category)) category = CATEGORY_ALIASES[category] ?? "other";
+  if (!CATEGORY_NAMES.includes(category)) {
+    category = Object.prototype.hasOwnProperty.call(CATEGORY_ALIASES, category)
+      ? CATEGORY_ALIASES[category]
+      : "other";
+  }
 
   const reason =
     typeof fields.reason === "string"
@@ -292,12 +296,42 @@ export function extractAiOutput(output: unknown): {
 
 export type AiRunner = (model: string, inputs: Record<string, unknown>) => Promise<unknown>;
 
+function withTimeout(ai: AiRunner, timeoutMs: number | undefined): AiRunner {
+  if (!timeoutMs || timeoutMs <= 0 || !Number.isFinite(timeoutMs)) return ai;
+  return (model, inputs) =>
+    new Promise((resolve, reject) => {
+      let settled = false;
+      const timer = setTimeout(() => {
+        if (settled) return;
+        settled = true;
+        reject(new Error(`Workers AI call timed out after ${timeoutMs} ms`));
+      }, timeoutMs);
+      Promise.resolve()
+        .then(() => ai(model, inputs))
+        .then(
+          (value) => {
+            if (settled) return;
+            settled = true;
+            clearTimeout(timer);
+            resolve(value);
+          },
+          (err) => {
+            if (settled) return;
+            settled = true;
+            clearTimeout(timer);
+            reject(err);
+          },
+        );
+    });
+}
+
 export interface ClassifyOptions {
   ai: AiRunner;
   model: string;
   shopperState: string;
   deal: DealPromptInput;
   now: number;
+  timeoutMs?: number;
   learningMode?: boolean;
   community?: CommunityContext | null;
 }
@@ -309,6 +343,7 @@ export async function classifyDeal(opts: ClassifyOptions): Promise<Classificatio
     { learningMode: opts.learningMode, community: opts.community },
   );
   const started = Date.now();
+  const ai = withTimeout(opts.ai, opts.timeoutMs);
   const baseInputs: Record<string, unknown> = {
     messages,
     max_tokens: 512,
@@ -321,7 +356,7 @@ export async function classifyDeal(opts: ClassifyOptions): Promise<Classificatio
 
   let output: unknown;
   try {
-    output = await opts.ai(opts.model, withSchema);
+    output = await ai(opts.model, withSchema);
   } catch (err) {
     const message = err instanceof Error ? err.message : String(err);
     // Some models reject response_format. Retry once without it; the prompt still asks for JSON.
@@ -331,7 +366,7 @@ export async function classifyDeal(opts: ClassifyOptions): Promise<Classificatio
       )
     ) {
       try {
-        output = await opts.ai(opts.model, baseInputs);
+        output = await ai(opts.model, baseInputs);
       } catch (err2) {
         throw new ClassifierError(
           `Workers AI error: ${err2 instanceof Error ? err2.message : String(err2)}`,

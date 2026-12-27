@@ -15,7 +15,9 @@ export function liveUrlWithLast(baseUrl: string, lastTs: number): string {
 }
 
 function toInt(value: unknown, fallback = 0): number {
-  const n = Number(String(value ?? "").trim());
+  const raw = String(value ?? "").trim();
+  if (raw === "") return fallback;
+  const n = Number(raw);
   return Number.isFinite(n) ? Math.floor(n) : fallback;
 }
 

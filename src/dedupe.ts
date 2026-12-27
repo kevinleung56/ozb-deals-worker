@@ -1,4 +1,5 @@
 /** Near-duplicate alert detection: normalised title fingerprints + store sanity check. */
+import { lowestDealPriceCents } from "./price-parse";
 import { merchantKey } from "./util";
 
 export interface AlertRef {
@@ -17,8 +18,6 @@ export const DUPLICATE_TITLE_THRESHOLD = 0.85;
 
 /** A repost must be at least this much cheaper (5%) to count as a fresh deal. */
 export const PRICE_IMPROVEMENT_RATIO = 0.05;
-
-const PRICE_PATTERN = /\$\s*(\d[\d,]*(?:\.\d+)?)/g;
 
 // Boilerplate words that don't identify a product or variant.
 const NOISE_WORDS = new Set([
@@ -212,14 +211,10 @@ export function sameStore(a: string, b: string): boolean {
   return ka.includes(kb) || kb.includes(ka);
 }
 
-/** Lowest dollar amount mentioned in a title (the best proxy for the deal price). */
+/** Lowest deal dollar amount mentioned in a title (ignores savings/credits). */
 export function titlePrice(title: string): number | null {
-  let lowest: number | null = null;
-  for (const match of title.matchAll(PRICE_PATTERN)) {
-    const value = Number(match[1].replace(/,/g, ""));
-    if (Number.isFinite(value) && value > 0 && (lowest === null || value < lowest)) lowest = value;
-  }
-  return lowest;
+  const cents = lowestDealPriceCents(title);
+  return cents === null ? null : cents / 100;
 }
 
 /** Find the strongest already-sent/in-flight alert that the candidate duplicates. */

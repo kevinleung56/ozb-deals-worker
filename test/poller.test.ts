@@ -341,6 +341,115 @@ describe("DealPoller alarm", () => {
     expect(fetchMock).not.toHaveBeenCalled();
     expect(storage.alarm).toBeNull();
   });
+
+  it("keeps the poller stopped when stop is called during an in-flight cycle", async () => {
+    const db = new MemoryD1();
+    const storage = new FakeDurableStorage();
+    const poller = makePoller(storage, pollerEnv(db));
+    let markStarted!: () => void;
+    const started = new Promise<void>((resolve) => {
+      markStarted = resolve;
+    });
+    let release!: () => void;
+    const gate = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    const fetchMock = vi.fn(async () => {
+      markStarted();
+      await gate;
+      return new Response(
+        JSON.stringify({ timestamp: Math.floor(Date.now() / 1000), records: [] }),
+        { status: 200, headers: { "content-type": "application/json" } },
+      );
+    });
+    vi.stubGlobal("fetch", fetchMock);
+
+    const alarmPromise = poller.alarm();
+    await started;
+    const stopped = await poller.fetch(new Request("https://poller/stop", { method: "POST" }));
+    expect(((await stopped.json()) as { enabled: boolean }).enabled).toBe(false);
+    release();
+    await alarmPromise;
+
+    const state = (await storage.get<Record<string, unknown>>("state"))!;
+    expect(state.enabled).toBe(false);
+    expect(storage.alarm).toBeNull();
+  });
+
+  it("preserves failure streaks and issues when a cycle is skipped due to the lock", async () => {
+    const db = new MemoryD1();
+    const storage = new FakeDurableStorage();
+    await storage.put("state", {
+      enabled: true,
+      runs: 4,
+      consecutiveFeedFailures: 2,
+      issues: [{ key: "feed_error", message: "prior", at: Math.floor(Date.now() / 1000) }],
+    });
+    const repo = new Repo(db.asD1());
+    await repo.setKV("cycle_lock", String(Math.floor(Date.now() / 1000)));
+    const poller = makePoller(storage, pollerEnv(db));
+    const fetchMock = vi.fn();
+    vi.stubGlobal("fetch", fetchMock);
+
+    await poller.alarm();
+
+    expect(fetchMock).not.toHaveBeenCalled();
+    const state = (await storage.get<Record<string, unknown>>("state"))!;
+    expect(state.consecutiveFeedFailures).toBe(2);
+    expect(state.issues).toEqual([
+      expect.objectContaining({ key: "feed_error", message: "prior" }),
+    ]);
+    expect(storage.alarm).not.toBeNull();
+  });
+
+  it("counts single-deal classifier failures toward the consecutive failure alert", async () => {
+    const db = new MemoryD1();
+    const storage = new FakeDurableStorage();
+    const env = pollerEnv(db, {
+      AI: {
+        run: async () => {
+          throw new Error("AI unavailable");
+        },
+      },
+    });
+    const poller = makePoller(storage, env);
+    let nextId = 5401;
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async () => {
+        const now = Math.floor(Date.now() / 1000);
+        return new Response(
+          JSON.stringify({
+            timestamp: now,
+            records: [
+              {
+                action: "Post",
+                type: "Deal",
+                title: "Samsung 990 Pro 2TB SSD $149 @ Amazon AU",
+                link: `/node/${nextId++}`,
+                timestamp: now - 5,
+              },
+            ],
+          }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        );
+      }),
+    );
+    const status = async () =>
+      (await (await poller.fetch(new Request("https://poller/status"))).json()) as {
+        recent_issues: Array<{ key: string }>;
+        consecutive_classifier_failure_cycles: number;
+        last_summary: { classifier_errors: number };
+      };
+
+    await poller.alarm();
+    expect((await status()).last_summary.classifier_errors).toBe(1);
+    expect((await status()).consecutive_classifier_failure_cycles).toBe(1);
+
+    await poller.alarm();
+    expect((await status()).consecutive_classifier_failure_cycles).toBe(2);
+    expect((await status()).recent_issues.some((i) => i.key === "classifier_errors")).toBe(true);
+  });
 });
 
 describe("DealPoller control endpoints", () => {

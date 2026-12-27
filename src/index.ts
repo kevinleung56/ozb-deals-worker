@@ -11,7 +11,7 @@ import { classifyDeal, type AiRunner } from "./classifier";
 import { loadConfig, type AppConfig } from "./config";
 import { buildShopperState } from "./learning";
 import { fetchLive } from "./ozbargain";
-import { defaultLogger, MAX_CONSECUTIVE_CLASSIFIER_ERRORS, runCycle } from "./pipeline";
+import { defaultLogger, runCycle } from "./pipeline";
 import { maybeSendSummaries } from "./summary";
 import {
   CLASSIFIER_ALERT_AFTER_CYCLES,
@@ -40,6 +40,9 @@ function errorMessage(err: unknown): string {
 function nowSeconds(): number {
   return Math.floor(Date.now() / 1000);
 }
+
+// Cron fallback streaks older than this are not consecutive.
+const CRON_STREAK_STALE_SECONDS = 300;
 
 function adminAuthorized(request: Request, config: AppConfig): boolean {
   if (!config.adminKey) return false;
@@ -183,43 +186,61 @@ async function heartbeat(env: Env, now: number): Promise<void> {
     return;
   }
 
-  const streaks = { feed: 0, classifier: 0, crash: 0 };
+  const streaks = { feed: 0, classifier: 0, crash: 0, updated_at: 0 };
   try {
     const raw = await repo.getKV("cron_issue_streaks");
-    if (raw) Object.assign(streaks, JSON.parse(raw) as Partial<typeof streaks>);
+    if (raw) {
+      const stored = JSON.parse(raw) as Partial<typeof streaks>;
+      const fresh =
+        typeof stored.updated_at === "number" &&
+        now >= stored.updated_at &&
+        now - stored.updated_at <= CRON_STREAK_STALE_SECONDS;
+      if (fresh) {
+        streaks.feed = stored.feed ?? 0;
+        streaks.classifier = stored.classifier ?? 0;
+        streaks.crash = stored.crash ?? 0;
+      }
+    }
   } catch {
     // start counters fresh if state is unreadable
   }
+  let locked = false;
   try {
     const summary = await runCycle(env, now);
-    defaultLogger("info", "cycle complete", { source: "cron", ...summary });
-    const feedFailed = summary.feed.startsWith("error:");
-    const classifierFailed = summary.classifier_errors >= MAX_CONSECUTIVE_CLASSIFIER_ERRORS;
-    streaks.feed = feedFailed ? streaks.feed + 1 : 0;
-    streaks.classifier = classifierFailed ? streaks.classifier + 1 : 0;
-    streaks.crash = 0;
-    if (classifierFailed && streaks.classifier >= CLASSIFIER_ALERT_AFTER_CYCLES) {
-      problems.push({
-        key: "classifier_errors",
-        message: `Workers AI classification failed in ${streaks.classifier} consecutive cron fallback cycles`,
-      });
-    }
-    if (summary.notifications_failed > 0) {
-      problems.push({
-        key: "notification_failed",
-        message: `${summary.notifications_failed} Telegram alert(s) failed permanently`,
-      });
-    }
-    if (feedFailed && streaks.feed >= FEED_ALERT_AFTER_FAILURES) {
-      problems.push({
-        key: "feed_error",
-        message: `OzBargain feed failed ${streaks.feed} cron fallback cycles in a row: ${summary.feed.slice(0, 180)}`,
-      });
+    if (summary.feed === "locked") {
+      locked = true;
+      defaultLogger("info", "cron fallback cycle skipped: another cycle is still running");
+    } else {
+      defaultLogger("info", "cycle complete", { source: "cron", ...summary });
+      const feedFailed = summary.feed.startsWith("error:");
+      const classifierFailed = summary.classifier_errors > 0;
+      streaks.feed = feedFailed ? streaks.feed + 1 : 0;
+      streaks.classifier = classifierFailed ? streaks.classifier + 1 : 0;
+      streaks.crash = 0;
+      if (classifierFailed && streaks.classifier >= CLASSIFIER_ALERT_AFTER_CYCLES) {
+        problems.push({
+          key: "classifier_errors",
+          message: `Workers AI classification failed in ${streaks.classifier} consecutive cron fallback cycles`,
+        });
+      }
+      if (summary.notifications_failed > 0) {
+        problems.push({
+          key: "notification_failed",
+          message: `${summary.notifications_failed} Telegram alert(s) failed permanently`,
+        });
+      }
+      if (feedFailed && streaks.feed >= FEED_ALERT_AFTER_FAILURES) {
+        problems.push({
+          key: "feed_error",
+          message: `OzBargain feed failed ${streaks.feed} cron fallback cycles in a row: ${summary.feed.slice(0, 180)}`,
+        });
+      }
     }
   } catch (err) {
     const message = errorMessage(err);
     defaultLogger("error", "scheduled cycle crashed", { error: message });
     streaks.crash += 1;
+    streaks.updated_at = now;
     if (streaks.crash >= CRASH_ALERT_AFTER_FAILURES) {
       problems.push({
         key: "cron_cycle_crashed",
@@ -227,10 +248,13 @@ async function heartbeat(env: Env, now: number): Promise<void> {
       });
     }
   }
-  try {
-    await repo.setKV("cron_issue_streaks", JSON.stringify(streaks));
-  } catch {
-    // counter persistence is best-effort
+  if (!locked) {
+    streaks.updated_at = now;
+    try {
+      await repo.setKV("cron_issue_streaks", JSON.stringify(streaks));
+    } catch {
+      // counter persistence is best-effort
+    }
   }
   await sendHealthAlerts(env, config, now, problems);
   await maybeSendSummaries(env, config, now);
@@ -310,6 +334,7 @@ async function runSmoke(
       shopperState: buildShopperState({ profile: config.profile }),
       deal: { title: sampleTitle, merchant: extractMerchant(sampleTitle) },
       now,
+      timeoutMs: config.aiTimeoutMs,
     });
     ai = {
       ok: true,
@@ -392,6 +417,7 @@ async function handleAdmin(
       if (request.method === "POST") {
         const url = `${new URL(request.url).origin}/telegram/webhook`;
         await tg.setWebhook(url, config.telegramWebhookSecret);
+        await syncTelegramCommands(env, config, nowSeconds(), true);
         return json({ ok: true, webhook: await tg.getWebhookInfo() });
       }
       return json({ ok: false, error: "method not allowed" }, 405);

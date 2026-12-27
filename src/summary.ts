@@ -9,6 +9,7 @@ import { htmlEscape, truncate } from "./util";
 
 export const DAILY_DIGEST_KEY = "digest_sent_date";
 export const WEEKLY_SUMMARY_KEY = "weekly_sent_date";
+const MAX_SUMMARY_CHARS = 4000;
 
 function errorMessage(err: unknown): string {
   return err instanceof Error ? err.message : String(err);
@@ -20,29 +21,42 @@ function hasActivity(summary: PeriodSummary): boolean {
 }
 
 function formatSummary(header: string, summary: PeriodSummary): string {
-  const lines = [
+  const baseLines = [
     header,
     `New deals: ${summary.newDeals} · Alerts sent: ${summary.alertsSent}`,
     `Verdicts: alert ${summary.verdicts.alert ?? 0} · maybe ${summary.verdicts.maybe ?? 0} · ignore ${summary.verdicts.ignore ?? 0}`,
   ];
-  if (summary.alerts.length > 0) {
-    lines.push("", "Alerts:");
-    for (const alert of summary.alerts.slice(0, 8)) {
-      const link = alert.permalink || `https://www.ozbargain.com.au/node/${alert.nodeId}`;
-      lines.push(`• <a href="${htmlEscape(link)}">${htmlEscape(truncate(alert.title, 100))}</a>`);
-    }
-    if (summary.alertsSent > 8) lines.push(`…and ${summary.alertsSent - 8} more`);
-  }
-  lines.push(
+  const footerLines = [
     "",
     `Feedback: 👍 ${summary.feedback.like} · 👎 ${summary.feedback.nope} · 🔕 ${summary.feedback.mute}`,
-  );
-  return lines.join("\n");
+  ];
+  const alertLines = summary.alerts.slice(0, 8).map((alert) => {
+    const link = alert.permalink || `https://www.ozbargain.com.au/node/${alert.nodeId}`;
+    return `• <a href="${htmlEscape(link)}">${htmlEscape(truncate(alert.title, 100))}</a>`;
+  });
+
+  const build = (shown: number): string => {
+    const lines = [...baseLines];
+    const remaining = summary.alertsSent - shown;
+    if (shown > 0 || (alertLines.length > 0 && remaining > 0)) {
+      lines.push("", "Alerts:");
+      lines.push(...alertLines.slice(0, shown));
+      if (remaining > 0) lines.push(`…and ${remaining} more`);
+    }
+    lines.push(...footerLines);
+    return lines.join("\n");
+  };
+
+  for (let shown = alertLines.length; shown >= 0; shown -= 1) {
+    const text = build(shown);
+    if (text.length <= MAX_SUMMARY_CHARS) return text;
+  }
+  return baseLines.concat(footerLines).join("\n");
 }
 
 async function sendSummary(env: Env, config: AppConfig, text: string): Promise<void> {
   const tg = new TelegramClient(config.telegramBotToken);
-  await tg.sendHtml(config.telegramChatId, truncate(text, 4000));
+  await tg.sendHtml(config.telegramChatId, text);
 }
 
 /**

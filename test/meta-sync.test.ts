@@ -89,4 +89,46 @@ describe("refreshDealMetadata", () => {
     expect(await repo.getIntKV("meta_last_failure_at")).toBe(now);
     expect(await repo.getKV("meta_last_error")).toContain("RSS returned HTTP 503");
   });
+
+  it("throttles retries after a failure while preserving cached validators", async () => {
+    const db = new MemoryD1();
+    const repo = new Repo(db.asD1());
+    const now = 1_800_000_000;
+    await seedPendingDeal(repo, now);
+    await repo.setKV(
+      "rss_sync_state",
+      JSON.stringify({ etag: "old-etag", lastModified: "old-date", checkedAt: 0 }),
+    );
+    let calls = 0;
+    const failingFetch = (async () => {
+      calls += 1;
+      return new Response("down", { status: 503 });
+    }) as typeof fetch;
+    const config = makeConfig({ rssUrl, metaRefreshMinSeconds: 60 });
+
+    await refreshDealMetadata(repo, config, failingFetch, now, emptySummary(), log);
+    expect(calls).toBe(1);
+    const state1 = JSON.parse((await repo.getKV("rss_sync_state"))!) as {
+      etag: string;
+      lastModified: string;
+      checkedAt: number;
+    };
+    expect(state1).toEqual({ etag: "old-etag", lastModified: "old-date", checkedAt: now });
+
+    const throttled = await refreshDealMetadata(
+      repo,
+      config,
+      failingFetch,
+      now + 20,
+      emptySummary(),
+      log,
+    );
+    expect(throttled).toBe(false);
+    expect(calls).toBe(1);
+    expect(await repo.getIntKV("meta_failure_count")).toBe(1);
+
+    await refreshDealMetadata(repo, config, failingFetch, now + 61, emptySummary(), log);
+    expect(calls).toBe(2);
+    expect(await repo.getIntKV("meta_failure_count")).toBe(2);
+  });
 });

@@ -36,14 +36,14 @@ export async function refreshDealMetadata(
 ): Promise<boolean> {
   if (!config.rssUrl) return false;
   let state: RssSyncState = {};
+  try {
+    const raw = await repo.getKV("rss_sync_state");
+    if (raw) state = JSON.parse(raw) as RssSyncState;
+  } catch {
+    state = {};
+  }
   const newDeals = summary.new_deals > 0;
   if (!newDeals) {
-    try {
-      const raw = await repo.getKV("rss_sync_state");
-      if (raw) state = JSON.parse(raw) as RssSyncState;
-    } catch {
-      state = {};
-    }
     if (state.checkedAt && now - state.checkedAt < config.metaRefreshMinSeconds) return false;
     const needed = await repo.needsDealMetaRefresh(
       now,
@@ -90,6 +90,14 @@ export async function refreshDealMetadata(
     await repo.setKV("meta_failure_count", String(failures + 1));
     await repo.setKV("meta_last_failure_at", String(now));
     await repo.setKV("meta_last_error", message.slice(0, 300));
+    await repo.setKV(
+      "rss_sync_state",
+      JSON.stringify({
+        etag: state.etag ?? null,
+        lastModified: state.lastModified ?? null,
+        checkedAt: now,
+      }),
+    );
     log("warn", "deal metadata refresh failed", {
       error: message,
       consecutive_failures: failures + 1,

@@ -61,6 +61,20 @@ describe("parseDealsFeed", () => {
     ]);
   });
 
+  it("decodes XML entities once instead of double-decoding escaped text", () => {
+    const xml = `<item><link>/node/302</link><ozb:meta votes-pos="5" /><ozb:title-msg type="expired">&amp;lt;b&amp;gt; &amp;amp; &#x26;lt;</ozb:title-msg></item>`;
+    const metas = parseDealsFeed(xml);
+    expect(metas[0].titleNote).toBe("&lt;b&gt; &amp; &lt;");
+  });
+
+  it("does not throw on out-of-range numeric entities", () => {
+    const xml = `<item><link>/node/301</link><ozb:meta votes-pos="5" /><ozb:title-msg type="expired">Broken &#x110000; and &#99999999; &amp; OK &#x1F600;</ozb:title-msg></item>`;
+    const metas = parseDealsFeed(xml);
+    expect(metas).toHaveLength(1);
+    expect(metas[0].titleNote).toContain("OK");
+    expect(metas[0].titleNote).toContain("😀");
+  });
+
   it("tolerates bad numbers/expiry and decodes entities", () => {
     const xml = `<item><link>/node/201</link><ozb:meta votes-pos="-4" votes-neg="x" comment-count="" expiry="not-a-date" /><ozb:title-msg type="expired">A &amp; B</ozb:title-msg></item>`;
     expect(parseDealsFeed(xml)).toEqual([

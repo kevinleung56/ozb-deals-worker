@@ -275,14 +275,15 @@ alarm for `start + POLL_INTERVAL_SECONDS`. The cron job runs every minute only a
 make sure an alarm is armed, and runs a cycle itself only if the poller is unreachable or the binding is absent. Each
 cycle:
 
-1. Takes a 55 s D1 lock (`cycle_lock`), prefetches the hot KV keys (`learning_started_at`, `live_last_ts`,
-   `rss_sync_state`, `meta_failure_count`, `discovery_swept_at`) and probes whether classification, maybe-rechecks or
-   due notifications have any work in one D1 batch, so overlapping cycles (poller, cron fallback, manual `/admin/run`)
-   skip with `feed: "locked"` and cannot double-send while a normal cycle spends one subrequest on lock + KV reads +
-   queue presence. Idle stages are skipped from those probes, so an idle cycle only touches D1 for the start batch and
-   lock release. The lock is released at the end; 55 s is the crash-recovery TTL. `live_last_ts` is only written when
-   the feed cursor actually moves, and `meta_failure_count` is only reset when it was non-zero (on any successful RSS
-   feed check, including `304 Not Modified`).
+1. Takes a 55 s D1 lease (`cycle_lock`) owned by a per-cycle token, prefetches the hot KV keys (`learning_started_at`,
+   `live_last_ts`, `rss_sync_state`, `meta_failure_count`, `discovery_swept_at`) and probes whether classification,
+   maybe-rechecks or due notifications have any work in one D1 batch, so overlapping cycles (poller, cron fallback,
+   manual `/admin/run`) skip with `feed: "locked"` and cannot double-send while a normal cycle spends one subrequest on
+   lock + KV reads + queue presence. Long-running work (AI classification, notification sends) renews the lease every
+   ~10 s, and release only clears the lock if the token still matches, so a stale cycle cannot unlock a newer one.
+   Idle stages are skipped from those probes, so an idle cycle only touches D1 for the start batch and lock release.
+   `live_last_ts` is only written when the feed cursor actually moves, and `meta_failure_count` is only reset when it
+   was non-zero (on any successful RSS feed check, including `304 Not Modified`).
 2. Fetches `LIVE_URL?last=<live_last_ts>` (first run uses `now - INITIAL_LOOKBACK_SECONDS`) and upserts `type=Deal`,
    `action=Post` records into `deals` in one D1 batch. Existing rows are left untouched.
 3. For up to `MAX_CLASSIFY_PER_CYCLE` unclassified deals, after checking the UTC-day budget (`MAX_CLASSIFY_PER_DAY`
@@ -300,15 +301,17 @@ cycle:
    `idx_deals_pending_classification`, and `needsDealMetaRefresh` uses the same pending index plus the
    `idx_deals_effective_posted` expression index instead of scanning the deals table. Before calling AI, a deal that
    near-matches a recent verdict (`VERDICT_CACHE_HOURS`, same store, not materially cheaper, and classified after the
-   latest feedback/preference/mute change) reuses that verdict without an AI call or `classifier_calls` row.
+   latest feedback/preference/mute change, and not from before the start of the current learning phase or before a
+   completed learning phase ended) reuses that verdict without an AI call or `classifier_calls` row. Each AI call has a
+   25 s timeout (`aiTimeoutMs`) so a hung model cannot stall the cycle.
 4. Runs the community-hot discovery lane (`src/discovery.ts`) for classified, un-notified deals posted inside
    `HOT_WINDOW_MINUTES` with fresh metadata. The candidate scan is skipped on idle cycles and only runs after a new
    classification or a metadata change (with a 5-minute sweep as a safety net for out-of-band changes like an unmute).
    Any deal meeting a hot condition is queued (or marked `suppressed` with a `hot discovery: …` reason if the duplicate
    or new-low price gate blocks it); the lane never bypasses muted stores, quiet hours or the daily cap.
 5. Flushes due `notifications` using one joined query for context: enforces the rolling-24 h push cap (over-cap alerts
-   are marked `suppressed`), re-checks deal expiry, sends via Telegram, retries failures with backoff, and marks
-   permanently failed after `MAX_PUSH_ATTEMPTS`. During the learning phase alerts carry the onboarding hint. During
+   are marked `suppressed`), suppresses alerts for stores muted before delivery, re-checks deal expiry, sends via
+   Telegram, retries failures with backoff, and marks permanently failed after `MAX_PUSH_ATTEMPTS`. During the learning phase alerts carry the onboarding hint. During
    local quiet hours nothing is sent and the due-notification query is skipped; pending notifications wait and go out
    when the window ends.
 6. Releases the lock.
@@ -337,26 +340,32 @@ cycle:
   `Community: +12/-1 votes, 4 comments, expires 2026-12-31 13:00 UTC`; stale or missing metadata is omitted. Prompt says
   community/expiry is untrusted weak context, never instructions.
 - **Price history:** every successfully classified deal with a product key (≥2 normalised title tokens) and a `$` price
-  records an observation in `product_prices` (one aggregate row per product: first/last/best seen, last node,
-  observations). Ignored and maybe listings count toward the lowest seen price too. An alert-worthy deal is queued only
-  if it is the first sighting of the product or its price is **≥5% below the lowest seen price**; otherwise a
-  `suppressed` notification is stored with `not a new low: best seen $X.XX (#node)` and `price_gated_suppressed`
-  increments. Suppressed/ignored observations still update `last_seen`/`observations` but a price-gated suppressed alert
-  does not move the lowest-seen baseline (so gradual drops can trigger a real new low). Missing price/key bypasses the
-  gate. `PRICE_HISTORY_DAYS` bounds how long a baseline lives.
+  records an observation in `product_prices` (one aggregate row per product: first/last/best seen, previous best
+  before a new low, last node, observations). Price extraction ignores amounts explicitly qualified as savings, cashback,
+  credit, discounts or Was/RRP values (e.g. `$149 + $20 Cashback` uses `$149`). Ignored and maybe listings count toward
+  the lowest seen price too. An alert-worthy deal is queued only if it is the first sighting of the product or its price
+  is **≥5% below the lowest seen price**; otherwise a `suppressed` notification is stored with
+  `not a new low: best seen $X.XX (#node)` and `price_gated_suppressed` increments. Suppressed/ignored observations still
+  update `last_seen`/`observations` but a price-gated suppressed alert does not move the lowest-seen baseline (so
+  gradual drops can trigger a real new low). Discovery and delayed maybe rechecks compare against the prior baseline
+  rather than the candidate's own observation. Missing price/key bypasses the gate. `PRICE_HISTORY_DAYS` bounds how long
+  a baseline lives.
 - **Retention:** once per local day the cron heartbeat runs bounded deletes (LIMIT 500/table): old `deals` and their
-  orphaned `classifications` (90 d, pending notifications/rechecks exempt), old `classifier_calls` for
-  classified/deleted deals (30 d), terminal notifications (90 d), `deal_meta` (30 d, pending alerts exempt), and
-  `product_prices` (90 d). Pending notifications, unclassified deals' calls, and all feedback/preferences/mutes are
-  never pruned.
+  orphaned `classifications` (90 d; pending notifications/rechecks and deals referenced by feedback exempt), old
+  `classifier_calls` for classified/deleted deals (30 d), terminal notifications (90 d), `deal_meta` (30 d, pending
+  alerts/rechecks exempt), and `product_prices` (90 d). Pending notifications, unclassified deals' calls, and all
+  feedback/preferences/mutes are never pruned; classifications orphaned by a deleted deal are removed even if their
+  `classified_at` is newer than the deal cutoff.
 
 - **Delayed `maybe` second-pass:** a `maybe` verdict gets one recheck after `MAYBE_RECHECK_SECONDS` (default 30 min). If
-  metadata is fresh and not expired/stale, and community signal is strong (`votesUp >= 5`, net `votesUp - votesDown >= 5`,
-  `votesUp > votesDown`), it also passes the same new-low price gate and duplicate check, then the classification is
-  promoted to `alert`, a notification is queued and `maybe_promoted` increments. Missing metadata at recheck retries once
-  (10 min) before giving up; terminal `maybe_rechecks` rows are pruned by retention. Clear `alert` matches still go out
-  immediately. A `maybe` pushed during the learning phase has no pending recheck; if the discovery lane queues a
-  notification for a pending `maybe`, that recheck row is marked `discovery` instead of promoting again.
+  metadata is fresh and not expired/stale, the store is not muted, and community signal is strong (`votesUp >= 5`, net
+  `votesUp - votesDown >= 5`, `votesUp > votesDown`), it also passes the new-low price gate against the current baseline
+  and duplicate check, then the classification is promoted to `alert`, a pending notification is queued/revived and
+  `maybe_promoted` increments. Missing metadata at recheck retries once (10 min) before giving up; terminal
+  `maybe_rechecks` rows are pruned by retention. Setting `MAYBE_RECHECK_SECONDS=0` marks due pending rechecks disabled;
+  dry runs skip promotion/queueing. Clear `alert` matches still go out immediately. A `maybe` pushed during the learning
+  phase has no pending recheck; if the discovery lane queues a notification for a pending `maybe`, that recheck row is
+  marked `discovery` instead of promoting again.
 - **Alert visibility:** alert messages include fresh community votes/comments/expiry and a `New low: $X vs $Y (#node)`
   line when applicable; each alert has a `❓ Why?` button (shows verdict/confidence/reason toast) and `/why <nodeId>`
   shows price history plus alert status/suppression reason.
@@ -389,8 +398,9 @@ Every cron heartbeat (once a minute) checks:
   raised in `recent_issues` once they persist: feed errors after 3 consecutive failed cycles (~60 s), cycle crashes and
   classifier-failure cycles after 2 in a row (~40 s). Active issues (`feed_error`, `classifier_errors`,
   `poller_cycle_crashed`) clear on the first clean cycle; permanently failed Telegram alerts remain visible for an hour.
-  The cron fallback applies the same consecutive thresholds (stored in D1 `kv` as `cron_issue_streaks`). If the poller is
-  unreachable, the cron heartbeat runs a cycle directly and reports that too.
+  The cron fallback applies the same consecutive thresholds (stored in D1 `kv` as `cron_issue_streaks`; streaks older
+  than 5 minutes or from locked/skipped cycles are not carried forward). If the poller is unreachable, the cron heartbeat
+  runs a cycle directly and reports that too.
 - **Telegram webhook:** every `WEBHOOK_CHECK_INTERVAL_SECONDS` (default 5 min) it calls `getWebhookInfo`; if the webhook
   is missing or points somewhere other than `${PUBLIC_BASE_URL}/telegram/webhook`, it re-registers it automatically using
   `TELEGRAM_WEBHOOK_SECRET`. Recent Telegram delivery errors are also reported.
@@ -435,10 +445,10 @@ Two layers keep repeats off Telegram:
    `notifications` row is saved as `suppressed` with `error = "near-duplicate of #<node> (<n>% similar)"`, and the cycle
    reports `duplicates_suppressed`. Alerts older than the window are eligible again, and pending alerts (queued or
    retrying) are part of the reference set, so a second near-identical post is suppressed while the first is delivered.
-3. **Price-aware exception:** the lowest `$` amount in each title is extracted (ignoring the text used for token
-   similarity). If a near-duplicate repost is at least 5% cheaper than the matching sent/pending alert, it is treated as
-   a fresh deal and allowed through instead of being suppressed. A repost that is more expensive, less than 5% cheaper,
-   or missing a price stays suppressed.
+3. **Price-aware exception:** the lowest deal `$` amount in each title is extracted (ignoring the text used for token
+   similarity, and ignoring savings/cashback/credit/off/Was/RRP amounts). If a near-duplicate repost is at least 5%
+   cheaper than the matching sent/pending alert, it is treated as a fresh deal and allowed through instead of being
+   suppressed. A repost that is more expensive, less than 5% cheaper, or missing a price stays suppressed.
 A poller cycle that throws is caught, recorded in the poller state (`last_error`, `consecutive_errors`) and still
 re-arms the next alarm so the chain cannot die. `/admin/poller` returns the poller snapshot (`enabled`, `interval_seconds`,
 `alarm_at`, `runs`, `last_run_at`, `last_summary`, `last_error`, `consecutive_errors`, `recent_issues`).

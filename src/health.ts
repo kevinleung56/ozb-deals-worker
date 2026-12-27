@@ -39,8 +39,8 @@ export async function sendHealthAlerts(
     try {
       const last = await repo.getIntKV(kvKey);
       if (last !== null && now - last < config.healthAlertCooldownSeconds) continue;
-      await repo.setKV(kvKey, String(now));
       await tg.sendText(config.telegramChatId, `⚠️ ozb-deals: ${problem.message}`);
+      await repo.setKV(kvKey, String(now));
       sent.push(problem.key);
     } catch (err) {
       defaultLogger("warn", "health alert failed", { key: problem.key, error: errorMessage(err) });
@@ -95,7 +95,7 @@ export async function autoSyncTelegramCommands(
   config: AppConfig,
   now: number,
 ): Promise<boolean> {
-  if (!config.telegramBotToken || !config.publicBaseUrl) return false;
+  if (!config.telegramBotToken) return false;
   try {
     const repo = new Repo(env.DB);
     if ((await repo.getKV("telegram_commands_hash")) === commandsHash()) return false;
@@ -124,7 +124,16 @@ export async function checkTelegramWebhook(
     return [];
   }
   const repo = new Repo(env.DB);
-  const lastChecked = await repo.getIntKV("webhook_checked_at");
+  let lastChecked: number | null;
+  try {
+    lastChecked = await repo.getIntKV("webhook_checked_at");
+  } catch (err) {
+    const message = errorMessage(err);
+    defaultLogger("warn", "telegram webhook health check failed", { error: message });
+    return [
+      { key: "webhook_check_failed", message: `Telegram webhook health check failed: ${message}` },
+    ];
+  }
   if (lastChecked !== null && now - lastChecked < config.webhookCheckIntervalSeconds) return [];
   try {
     await repo.setKV("webhook_checked_at", String(now));

@@ -295,7 +295,7 @@ async function handleCommand(update: TelegramUpdate, ctx: BotContext): Promise<s
         reply = `Usage: /${command} <exact text you added>`;
         break;
       }
-      const removed = await ctx.repo.removePreference(kind, args);
+      const removed = await ctx.repo.removePreference(kind, args, ctx.now);
       reply = removed
         ? `Removed from ${kind}s: ${truncate(args, 200)}`
         : `Not found in ${kind}s: ${truncate(args, 200)}`;
@@ -334,7 +334,7 @@ async function handleCommand(update: TelegramUpdate, ctx: BotContext): Promise<s
         reply = "Usage: /unmute <store name>";
         break;
       }
-      const removed = await ctx.repo.removeMute(args);
+      const removed = await ctx.repo.removeMute(args, ctx.now);
       reply = removed
         ? `Unmuted store: ${truncate(args, 80)}`
         : `Not in the mute list: ${truncate(args, 80)}`;
@@ -361,10 +361,10 @@ async function handleCommand(update: TelegramUpdate, ctx: BotContext): Promise<s
         reply = "Nothing to undo.";
         break;
       }
-      await ctx.repo.deleteFeedback(latest.id);
+      await ctx.repo.deleteFeedback(latest.id, ctx.now);
       let extra = "";
       if (latest.signal === "mute" && latest.merchant) {
-        const unmuted = await ctx.repo.removeMute(latest.merchant);
+        const unmuted = await ctx.repo.removeMute(latest.merchant, ctx.now);
         if (unmuted) extra = ` Also unmuted ${latest.merchant}.`;
       }
       reply = `Undid last feedback: ${SIGNAL_LABEL[latest.signal]} on "${truncate(latest.title, 90)}".${extra}`;
@@ -447,7 +447,7 @@ async function handleCommand(update: TelegramUpdate, ctx: BotContext): Promise<s
           "This deletes ALL feedback, wants/avoids and muted stores.\nSend /clear confirm to proceed.";
         break;
       }
-      const cleared = await ctx.repo.clearShopperSignals();
+      const cleared = await ctx.repo.clearShopperSignals(ctx.now);
       if (ctx.config.learningPhaseDays > 0) {
         await ctx.repo.setKV("learning_started_at", String(ctx.now));
       }

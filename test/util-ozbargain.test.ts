@@ -123,6 +123,16 @@ describe("OzBargain live feed", () => {
     expect(empty.records).toEqual([]);
   });
 
+  it("uses the payload timestamp for records with a missing timestamp", () => {
+    const res = parseLivePayload({
+      timestamp: 2000,
+      records: [
+        { action: "Post", type: "Deal", title: "No timestamp $10 @ Store", link: "/node/11" },
+      ],
+    });
+    expect(res.records[0].postedTs).toBe(2000);
+  });
+
   it("rejects non-object payloads", () => {
     expect(() => parseLivePayload([])).toThrow(FeedError);
     expect(() => parseLivePayload("nope")).toThrow(FeedError);
