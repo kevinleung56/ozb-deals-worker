@@ -1,13 +1,31 @@
 /** Telegram update handling: inline feedback buttons + text commands. */
 import type { AppConfig } from "./config";
-import { formatLearningPhase, learningPhaseInfo, parseLearningCompletion } from "./learning";
+import {
+  formatLearningPhase,
+  learningPhaseInfo,
+  parseLearningCompletion,
+  type LearningPhase,
+} from "./learning";
 import { localParts } from "./schedule";
-import { feedbackFooter, parseCallbackData, TelegramError, type TelegramClient } from "./telegram";
-import type { Repo } from "./repo";
+import {
+  buildAlertKeyboard,
+  feedbackFooter,
+  parseCallbackData,
+  TelegramError,
+  type TelegramClient,
+} from "./telegram";
+import type { ClassificationDetail, Repo } from "./repo";
 import type { FeedbackSignal, TelegramUpdate } from "./types";
 import type { Logger } from "./pipeline";
 import { productKey } from "./pricing";
-import { categoryLabel, extractMerchant, nodeIdFromLink, truncate } from "./util";
+import {
+  categoryLabel,
+  extractMerchant,
+  knownCategoryKeys,
+  merchantKey,
+  nodeIdFromLink,
+  truncate,
+} from "./util";
 
 export interface BotContext {
   repo: Repo;
@@ -55,6 +73,8 @@ export const BOT_COMMANDS: Array<{ command: string; description: string }> = [
   { command: "profile", description: "Show your learned profile and how to tweak it" },
   { command: "cancel", description: "Cancel a pending profile edit prompt" },
   { command: "limit", description: "Show or set the daily alert cap, e.g. /limit 10" },
+  { command: "pause", description: "Pause alerts for a while, e.g. /pause 4h or /pause 2" },
+  { command: "resume", description: "Resume paused alerts" },
   { command: "mute", description: "Mute a store forever, or temporarily e.g. /mute Store 7d" },
   { command: "unmute", description: "Allow a muted store again" },
   { command: "mutes", description: "List active muted stores" },
@@ -122,9 +142,10 @@ export const HELP_TEXT = [
   "OzBargain deal alerts — commands",
   "",
   "Profile & feedback",
-  "/profile — show your inferred profile and tweak it with buttons",
+  "/profile — what I think you're into, plus tweak buttons",
   "/cancel — cancel a pending profile edit prompt",
   "/limit [1-50|reset] — show or change the daily alert cap",
+  "/pause [4h] · /resume — pause or resume alerts",
   "/feedback — show your latest 👍 / 👎 / 🔕 feedback",
   "/undo — undo your most recent button feedback",
   "/want <text> · /avoid <text> — add a preference",
@@ -137,13 +158,17 @@ export const HELP_TEXT = [
   "Deals & stats",
   "/why <nodeId> — show verdict, scores and reason for a deal",
   "/forgetprice <nodeId> — clear the product price-history baseline",
-  "/stats — show pipeline statistics",
+  "/stats — your alert stats and system health (more detail behind a button)",
   "",
   "On each alert tap 👍 More like this, 👎 Not for me, or 🔕 Mute <store>.",
   "Those taps become examples in future classifications; mutes skip AI entirely.",
 ].join("\n");
 
-function learningPhaseStatus(s: Record<string, unknown>, config: AppConfig, now: number): string {
+function learningPhaseForStats(
+  s: Record<string, unknown>,
+  config: AppConfig,
+  now: number,
+): LearningPhase {
   const rawStarted = s.learning_started_at;
   const startedAt =
     rawStarted === null || rawStarted === undefined || rawStarted === ""
@@ -160,19 +185,74 @@ function learningPhaseStatus(s: Record<string, unknown>, config: AppConfig, now:
   const completion = parseLearningCompletion(
     typeof s.learning_completed === "string" ? s.learning_completed : null,
   );
-  const phase =
-    completion && completion.startedAt === startedAt
-      ? { ...phaseInfo, active: false, exitReason: completion.reason }
-      : phaseInfo;
+  return completion && completion.startedAt === startedAt
+    ? { ...phaseInfo, active: false, exitReason: completion.reason }
+    : phaseInfo;
+}
+
+function learningPhaseStatus(s: Record<string, unknown>, config: AppConfig, now: number): string {
+  const phase = learningPhaseForStats(s, config, now);
   const endsDate =
     phase.endsAt !== null ? localParts(phase.endsAt, config.timeZone).dateKey : undefined;
   return formatLearningPhase(phase, config.learningPhaseDays, endsDate);
+}
+
+function pauseStatusLine(
+  s: Record<string, unknown>,
+  config: AppConfig,
+  now: number,
+): string | null {
+  const pausedUntil = Number(s.alerts_paused_until ?? 0);
+  if (!Number.isFinite(pausedUntil) || pausedUntil <= now) return null;
+  return `⏸ Alerts paused until ${formatLocalDateTime(pausedUntil, config.timeZone)} · /resume`;
+}
+
+function profileConfidence(total: number, likes: number): { label: string; detail: string } {
+  const reactionWord = total === 1 ? "reaction" : "reactions";
+  const likeWord = likes === 1 ? "like" : "likes";
+  const detail =
+    total === 0 ? "no feedback yet" : `${total} ${reactionWord} · ${likes} ${likeWord}`;
+  if (total === 0) return { label: "Unknown", detail };
+  if (total < 10) return { label: "Low", detail };
+  if (total < 20 || likes < 5) return { label: "Medium", detail };
+  return { label: "High", detail };
+}
+
+interface FeedbackCategoryRow {
+  category: string;
+  likes: number;
+  nopes: number;
+}
+
+function feedbackCategoryRows(stats: Record<string, unknown>): FeedbackCategoryRow[] {
+  if (!Array.isArray(stats.feedback_by_category)) return [];
+  return (stats.feedback_by_category as Array<Record<string, unknown>>).map((row) => ({
+    category: String(row.category ?? "other"),
+    likes: Number(row.likes ?? 0),
+    nopes: Number(row.nopes ?? 0),
+  }));
 }
 
 function profileList(items: string[], max = 8, maxLen = 100): string {
   if (items.length === 0) return "(none)";
   const shown = items.slice(0, max).map((item) => truncate(item, maxLen));
   return shown.join("; ") + (items.length > max ? ` … +${items.length - max} more` : "");
+}
+
+function formatMutedStores(
+  mutes: Array<{ merchant: string; expires_at: number | null }>,
+  timeZone: string,
+  max = 5,
+): string {
+  return profileList(
+    mutes.map((m) =>
+      m.expires_at
+        ? `${m.merchant} (until ${formatLocalDateTime(m.expires_at, timeZone)})`
+        : m.merchant,
+    ),
+    max,
+    100,
+  );
 }
 
 function formatProfile(
@@ -182,9 +262,74 @@ function formatProfile(
   stats: Record<string, unknown>,
   now: number,
 ): string {
-  const lines = ["Your profile"];
+  const lines = ["🧠 Your profile — what I think you're into"];
   if (config.profile.about.trim())
     lines.push(`About: ${truncate(config.profile.about.trim(), 300)}`);
+
+  const rows = feedbackCategoryRows(stats);
+  const feedbackTotal = Number(stats.feedback_total ?? 0);
+  const feedbackLikes = Number(stats.feedback_likes ?? 0);
+  const liked = rows
+    .filter((r) => r.likes > 0 && r.likes > r.nopes)
+    .sort((a, b) => b.likes - a.likes || a.nopes - b.nopes);
+  const rejected = rows
+    .filter((r) => r.nopes > 0 && (r.likes === 0 || r.nopes >= r.likes * 2))
+    .sort((a, b) => b.nopes - a.nopes || a.likes - b.likes);
+  const mixed = rows.filter(
+    (r) => r.likes > 0 && r.nopes > 0 && !liked.includes(r) && !rejected.includes(r),
+  );
+
+  lines.push("", "What I think:");
+  if (
+    feedbackTotal === 0 &&
+    inputs.want.length === 0 &&
+    inputs.avoid.length === 0 &&
+    config.profile.want.length === 0 &&
+    config.profile.avoid.length === 0
+  ) {
+    lines.push(
+      "• Not enough evidence yet — tap 👍 / 👎 on alerts, or tell me with /want and /avoid.",
+    );
+  }
+  if (liked.length > 0) {
+    lines.push(
+      `• You lean toward ${liked
+        .slice(0, 3)
+        .map((r) => `${categoryLabel(r.category)} (${r.likes} 👍)`)
+        .join(", ")}.`,
+    );
+  }
+  if (rejected.length > 0) {
+    lines.push(
+      `• You tend to skip ${rejected
+        .slice(0, 3)
+        .map((r) => `${categoryLabel(r.category)} (${r.nopes} 👎)`)
+        .join(", ")}.`,
+    );
+  }
+  if (mixed.length > 0) {
+    lines.push(
+      `• Mixed feelings on ${mixed
+        .slice(0, 3)
+        .map((r) => `${categoryLabel(r.category)} (👍${r.likes}/👎${r.nopes})`)
+        .join(", ")}.`,
+    );
+  }
+  for (const note of inputs.learned.notes.slice(0, 3)) {
+    lines.push(`• ${truncate(note, 140)}`);
+  }
+  if (
+    feedbackTotal > 0 &&
+    liked.length === 0 &&
+    rejected.length === 0 &&
+    mixed.length === 0 &&
+    inputs.learned.notes.length === 0
+  ) {
+    lines.push(
+      `• I have ${feedbackTotal} reaction${feedbackTotal === 1 ? "" : "s"}, but not clear category patterns yet.`,
+    );
+  }
+
   const baseWants = [...config.profile.want];
   const baseAvoids = [...config.profile.avoid];
   if (baseWants.length > 0) lines.push(`Base wants: ${profileList(baseWants)}`);
@@ -194,34 +339,25 @@ function formatProfile(
     `Added avoids: ${profileList(inputs.avoid)}`,
   );
   if (mutes.length > 0) {
-    const names = mutes.map((m) =>
-      m.expires_at
-        ? `${m.merchant} (until ${formatLocalDateTime(m.expires_at, config.timeZone)})`
-        : m.merchant,
-    );
-    lines.push(`Muted stores: ${profileList(names)}`);
+    lines.push(`Muted stores: ${formatMutedStores(mutes, config.timeZone, 6)}`);
   } else {
     lines.push("Muted stores: (none)");
   }
 
-  const learned = inputs.learned;
-  const feedbackTotal = Number(stats.feedback_total ?? 0);
-  lines.push(
-    "",
-    `Inferred from feedback (${feedbackTotal} reaction${feedbackTotal === 1 ? "" : "s"}, ${Number(stats.feedback_likes ?? 0)} likes):`,
-  );
+  const confidence = profileConfidence(feedbackTotal, feedbackLikes);
+  lines.push("", `Confidence: ${confidence.label} — ${confidence.detail}.`);
+  const seenCategories = new Set(rows.filter((r) => r.likes + r.nopes > 0).map((r) => r.category));
+  const unknown = knownCategoryKeys().filter((key) => !seenCategories.has(key));
   if (feedbackTotal === 0) {
-    lines.push("No feedback yet — tap 👍 / 👎 on alerts or use /want and /avoid.");
-  } else {
-    lines.push(`Liked deals: ${profileList(learned.likedExamples, 3, 100)}`);
-    lines.push(`Disliked deals: ${profileList(learned.dislikedExamples, 3, 100)}`);
-    if (learned.notes.length > 0) {
-      lines.push("Learned notes:");
-      for (const note of learned.notes.slice(0, 5)) lines.push(`• ${truncate(note, 160)}`);
-    }
+    lines.push("Still unknown: almost everything.");
+  } else if (unknown.length > 0) {
+    lines.push(`Still unknown: ${unknown.map(categoryLabel).join(", ")}.`);
   }
   lines.push("", learningPhaseStatus(stats, config, now));
+  const pauseLine = pauseStatusLine(stats, config, now);
+  if (pauseLine) lines.push(pauseLine);
   lines.push(
+    "",
     "Tweak on the fly:",
     "/want <text> · /avoid <text>",
     "/unwant <text> · /unavoid <text>",
@@ -231,22 +367,53 @@ function formatProfile(
   return lines.join("\n");
 }
 
+function formatProfileEvidence(
+  config: AppConfig,
+  inputs: Awaited<ReturnType<Repo["loadClassifierInputs"]>>,
+  mutes: Array<{ merchant: string; expires_at: number | null }>,
+): string {
+  const lines = ["📋 Evidence behind your profile"];
+  const learned = inputs.learned;
+  lines.push(`Liked deals: ${profileList(learned.likedExamples, 5, 100)}`);
+  lines.push(`Disliked deals: ${profileList(learned.dislikedExamples, 5, 100)}`);
+  if (learned.notes.length > 0) {
+    lines.push("Learned notes:");
+    for (const note of learned.notes.slice(0, 5)) lines.push(`• ${truncate(note, 160)}`);
+  }
+  if (config.profile.want.length > 0) lines.push(`Base wants: ${profileList(config.profile.want)}`);
+  if (config.profile.avoid.length > 0)
+    lines.push(`Base avoids: ${profileList(config.profile.avoid)}`);
+  lines.push(`Added wants: ${profileList(inputs.want)}`);
+  lines.push(`Added avoids: ${profileList(inputs.avoid)}`);
+  lines.push(
+    mutes.length > 0
+      ? `Muted stores: ${formatMutedStores(mutes, config.timeZone, 8)}`
+      : "Muted stores: (none)",
+  );
+  return lines.join("\n");
+}
+
+const MAX_MUTE_BUTTONS = 10;
+
 function formatMutesText(
   mutes: Array<{ merchant: string; expires_at: number | null }>,
   timeZone: string,
 ): string {
   if (mutes.length === 0) return "No muted stores.";
-  return (
-    "Muted stores:\n" +
-    mutes
+  const lines = [
+    "Muted stores:",
+    ...mutes
       .slice(0, 40)
       .map((m) =>
         m.expires_at
           ? `• ${m.merchant} (until ${formatLocalDateTime(m.expires_at, timeZone)})`
           : `• ${m.merchant}`,
-      )
-      .join("\n")
-  );
+      ),
+  ];
+  if (mutes.length > MAX_MUTE_BUTTONS) {
+    lines.push("", "Use /unmute <store> for stores without a button.");
+  }
+  return lines.join("\n");
 }
 
 function buildMutesKeyboard(
@@ -254,7 +421,7 @@ function buildMutesKeyboard(
 ): Record<string, unknown> | undefined {
   const encoder = new TextEncoder();
   const rows: Array<Array<{ text: string; callback_data: string }>> = [];
-  for (const mute of mutes) {
+  for (const mute of mutes.slice(0, MAX_MUTE_BUTTONS)) {
     const callbackData = `unmute:${mute.merchant_key}`;
     if (encoder.encode(callbackData).length > 64) continue;
     rows.push([{ text: `♻️ Unmute ${truncate(mute.merchant, 25)}`, callback_data: callbackData }]);
@@ -262,14 +429,31 @@ function buildMutesKeyboard(
   return rows.length > 0 ? { inline_keyboard: rows } : undefined;
 }
 
-function profileKeyboard(): Record<string, unknown> {
+function profileKeyboard(evidence = false): Record<string, unknown> {
+  if (evidence) {
+    return {
+      inline_keyboard: [
+        [
+          { text: "🔙 Hide evidence", callback_data: "profile:summary" },
+          { text: "♻️ Refresh", callback_data: "profile:refresh" },
+        ],
+      ],
+    };
+  }
   return {
     inline_keyboard: [
       [
         { text: "➕ Add want", callback_data: "profile:add:want" },
         { text: "🚫 Add avoid", callback_data: "profile:add:avoid" },
       ],
-      [{ text: "🔕 Mute store", callback_data: "profile:add:mute" }],
+      [
+        { text: "➖ Remove want", callback_data: "profile:remove:want" },
+        { text: "➖ Remove avoid", callback_data: "profile:remove:avoid" },
+      ],
+      [
+        { text: "🔕 Mute store", callback_data: "profile:add:mute" },
+        { text: "📋 Show evidence", callback_data: "profile:evidence" },
+      ],
       [{ text: "♻️ Refresh", callback_data: "profile:refresh" }],
     ],
   };
@@ -277,6 +461,7 @@ function profileKeyboard(): Record<string, unknown> {
 
 async function buildProfileReply(
   ctx: BotContext,
+  evidence = false,
 ): Promise<{ text: string; replyMarkup: Record<string, unknown> }> {
   const [stats, inputs, mutes] = await Promise.all([
     ctx.repo.stats(ctx.now),
@@ -284,9 +469,20 @@ async function buildProfileReply(
     ctx.repo.listMutes(ctx.now),
   ]);
   return {
-    text: formatProfile(ctx.config, inputs, mutes, stats, ctx.now),
-    replyMarkup: profileKeyboard(),
+    text: evidence
+      ? formatProfileEvidence(ctx.config, inputs, mutes)
+      : formatProfile(ctx.config, inputs, mutes, stats, ctx.now),
+    replyMarkup: profileKeyboard(evidence),
   };
+}
+
+async function sendProfileWithConfirmation(
+  ctx: BotContext,
+  chatId: string,
+  confirmation: string,
+): Promise<void> {
+  const profile = await buildProfileReply(ctx);
+  await ctx.telegram.sendText(chatId, `${confirmation}\n\n${profile.text}`, profile.replyMarkup);
 }
 
 async function handleProfileInput(update: TelegramUpdate, ctx: BotContext): Promise<string> {
@@ -306,7 +502,11 @@ async function handleProfileInput(update: TelegramUpdate, ctx: BotContext): Prom
   }
   if (!pending.expiresAt || pending.expiresAt < ctx.now) {
     await ctx.repo.deleteKV(key);
-    return "ignored";
+    await ctx.telegram.sendText(
+      chatId,
+      "That profile edit prompt expired — open /profile to try again.",
+    );
+    return "profile:input_expired";
   }
   await ctx.repo.deleteKV(key);
   let reply: string;
@@ -319,6 +519,12 @@ async function handleProfileInput(update: TelegramUpdate, ctx: BotContext): Prom
     } else {
       reply = `Added to ${pending.mode}s: ${truncate(text, 200)}`;
     }
+  } else if (pending.mode === "remove:want" || pending.mode === "remove:avoid") {
+    const kind = pending.mode === "remove:want" ? "want" : "avoid";
+    const removed = await ctx.repo.removePreference(kind, text, ctx.now);
+    reply = removed
+      ? `Removed from ${kind}s: ${truncate(text, 200)}`
+      : `Not found in ${kind}s: ${truncate(text, 200)}`;
   } else if (pending.mode === "mute") {
     const parsed = parseMuteCommand(text);
     if (!parsed) {
@@ -333,13 +539,18 @@ async function handleProfileInput(update: TelegramUpdate, ctx: BotContext): Prom
           : `Muted store: ${store}.`;
     }
   } else {
-    reply = "Unknown profile edit. Use /profile.";
+    await ctx.telegram.sendText(chatId, "Unknown profile edit. Use /profile.");
+    return `profile:input:${pending.mode ?? "unknown"}`;
   }
-  await ctx.telegram.sendText(chatId, reply);
+  if (pending.mode !== "mute" || !reply.startsWith("Usage:")) {
+    await sendProfileWithConfirmation(ctx, chatId, reply);
+  } else {
+    await ctx.telegram.sendText(chatId, reply);
+  }
   return `profile:input:${pending.mode ?? "unknown"}`;
 }
 
-function formatStats(
+function formatStatsDetail(
   s: Record<string, unknown>,
   config?: AppConfig,
   now = 0,
@@ -357,12 +568,17 @@ function formatStats(
     Object.entries(notes)
       .map(([k, v]) => `${k} ${v}`)
       .join(", ") || "none";
+  const learningActive = config !== undefined && learningPhaseForStats(s, config, now).active;
+  const sentLine =
+    learningActive && pushCap !== undefined
+      ? `Sent last 24h: ${s.sent_last_24h ?? 0} · learning: alerts unlimited, maybes ${s.maybe_sent_24h ?? 0}/${pushCap}`
+      : `Sent last 24h: ${s.sent_last_24h ?? 0}${pushCap !== undefined ? ` / ${pushCap}` : ""}`;
   const lines = [
     "ozb-deals stats",
     `Deals: ${s.deals_total ?? 0} (unclassified: ${s.unclassified ?? 0})`,
     `Verdicts: ${verdictText}`,
     `Notifications: ${noteText}`,
-    `Sent last 24h: ${s.sent_last_24h ?? 0}${pushCap !== undefined ? ` / ${pushCap}` : ""}`,
+    sentLine,
     `Classifier calls 24h: ${s.classifier_calls_24h ?? 0} (failures: ${s.classifier_failures_24h ?? 0})`,
     `Feedback: ${s.feedback_total ?? 0} · Mutes: ${s.mutes_total ?? 0} · Preferences: ${s.preferences_total ?? 0}`,
     `Metadata: ${s.meta_total ?? 0} (fresh ${s.meta_fresh ?? 0}) · Prices: ${s.prices_total ?? 0} · Maybe pending: ${s.maybe_pending ?? 0}`,
@@ -377,38 +593,176 @@ function formatStats(
     lines.push(`Feedback by category: ${parts}`);
   }
   if (config) lines.push(learningPhaseStatus(s, config, now));
+  if (config) {
+    const pause = pauseStatusLine(s, config, now);
+    if (pause) lines.push(pause);
+  }
   return lines.join("\n");
+}
+
+function formatAgeShort(seconds: number): string {
+  if (seconds < 60) return `${Math.max(0, Math.round(seconds))}s`;
+  if (seconds < 3600) return `${Math.round(seconds / 60)}m`;
+  if (seconds < 86_400) return `${Math.round(seconds / 3600)}h`;
+  return `${Math.round(seconds / 86_400)}d`;
+}
+
+async function buildStatsReplies(ctx: BotContext): Promise<{
+  summary: string;
+  detail: string;
+  summaryMarkup: Record<string, unknown>;
+  detailMarkup: Record<string, unknown>;
+}> {
+  const storedCap = await ctx.repo.getIntKV("max_pushes_per_day");
+  const pushCap =
+    storedCap !== null && storedCap >= 1 ? Math.min(50, storedCap) : ctx.config.maxPushesPerDay;
+  const s = await ctx.repo.stats(ctx.now);
+  const phase = learningPhaseForStats(s, ctx.config, ctx.now);
+  const notes =
+    typeof s.notifications === "object" && s.notifications !== null
+      ? (s.notifications as Record<string, number>)
+      : {};
+  const total = Number(s.feedback_total ?? 0);
+  const likes = Number(s.feedback_likes ?? 0);
+  const confidence = profileConfidence(total, likes);
+  const sentLine = phase.active
+    ? `Sent last 24h: ${s.sent_last_24h ?? 0} · learning: alerts unlimited, maybes ${s.maybe_sent_24h ?? 0}/${pushCap}`
+    : `Sent last 24h: ${s.sent_last_24h ?? 0} / ${pushCap}`;
+  const lines = [
+    "📊 Stats (last 24h)",
+    sentLine,
+    `Suppressed: ${notes.suppressed ?? 0} total`,
+    learningPhaseStatus(s, ctx.config, ctx.now),
+    `Profile confidence: ${confidence.label} — ${confidence.detail}`,
+  ];
+  const pause = pauseStatusLine(s, ctx.config, ctx.now);
+  if (pause) lines.push(pause);
+  const failures = Number(s.classifier_failures_24h ?? 0);
+  const heartbeat = Number(s.last_heartbeat_at ?? 0);
+  const heartbeatAge = heartbeat > 0 ? Math.max(0, ctx.now - heartbeat) : null;
+  const healthy = failures === 0 && heartbeatAge !== null && heartbeatAge <= 300;
+  const heartbeatText =
+    heartbeatAge === null ? "heartbeat unknown" : `heartbeat ${formatAgeShort(heartbeatAge)} ago`;
+  lines.push(
+    `Health: ${healthy ? "ok" : "warn"} · ${heartbeatText} · classifier failures 24h: ${failures} · maybe pending: ${s.maybe_pending ?? 0}`,
+  );
+  return {
+    summary: lines.join("\n"),
+    detail: formatStatsDetail(s, ctx.config, ctx.now, pushCap),
+    summaryMarkup: { inline_keyboard: [[{ text: "📊 More stats", callback_data: "stats:more" }]] },
+    detailMarkup: {
+      inline_keyboard: [[{ text: "🔙 Summary", callback_data: "stats:summary" }]],
+    },
+  };
+}
+
+async function buildLimitStatus(ctx: BotContext): Promise<string> {
+  const stored = await ctx.repo.getIntKV("max_pushes_per_day");
+  const current =
+    stored !== null && stored >= 1 ? Math.min(50, stored) : ctx.config.maxPushesPerDay;
+  return [
+    `Daily alert cap: ${current}${stored !== null ? " (custom)" : ` (default ${ctx.config.maxPushesPerDay})`}.`,
+    "Use /limit <1-50> to change it or /limit reset to use the default.",
+  ].join("\n");
+}
+
+function parsePauseDuration(raw: string): { seconds: number; label: string } | null {
+  const trimmed = raw.trim().toLowerCase();
+  if (!trimmed) return { seconds: 4 * 3600, label: "4 hours" };
+  const match = /^(\d+)\s*([mhdw])?$/.exec(trimmed);
+  if (!match) return null;
+  const amount = Number(match[1]);
+  if (!Number.isFinite(amount) || amount <= 0) return null;
+  const unit = match[2] ?? "h";
+  const unitName: Record<string, string> = { m: "minute", h: "hour", d: "day", w: "week" };
+  const seconds = amount * MUTE_UNIT_SECONDS[unit];
+  return {
+    seconds,
+    label: `${amount} ${unitName[unit]}${amount === 1 ? "" : "s"}`,
+  };
+}
+
+function formatWhyDetail(detail: ClassificationDetail, priceLine: string): string {
+  const alertLine = `Alert: ${detail.notificationStatus ?? "not queued"}${detail.notificationError ? ` (${detail.notificationError})` : ""}`;
+  return [
+    `#${detail.nodeId} — ${truncate(detail.title || "(unknown title)", 140)}`,
+    `Verdict: ${detail.verdict} · ${Math.round(detail.confidence * 100)}% confident · match ${detail.matchScore.toFixed(1)}/4 · ${categoryLabel(detail.category || "other")}`,
+    `Model: ${detail.model || "unknown"}`,
+    `Why: ${detail.reason || "(no reason recorded)"}`,
+    priceLine,
+    alertLine,
+  ].join("\n");
+}
+
+async function buildWhyReply(nodeId: number, ctx: BotContext): Promise<string> {
+  const detail = await ctx.repo.getClassificationDetail(nodeId);
+  if (!detail) return `No classification found for #${nodeId}.`;
+  const key = productKey(detail.title);
+  let priceLine = "Price history: none";
+  if (key && ctx.config.priceHistoryDays > 0) {
+    const price = (await ctx.repo.loadProductPrices([key])).get(key);
+    if (price) {
+      priceLine = `Price history: best seen $${(price.bestSeenPriceCents / 100).toFixed(2)} (#${price.bestSeenNodeId}) · ${price.observations} observation(s)`;
+    }
+  }
+  return formatWhyDetail(detail, priceLine);
 }
 
 async function handleCallback(update: TelegramUpdate, ctx: BotContext): Promise<string> {
   const cq = update.callback_query!;
-  const profileMatch = /^profile:(.+)$/.exec((cq.data ?? "").trim());
+  const data = (cq.data ?? "").trim();
+  const chatId = cq.message?.chat?.id;
+  const messageId = cq.message?.message_id;
+
+  const profileMatch = /^profile:(.+)$/.exec(data);
   if (profileMatch) {
     const action = profileMatch[1];
-    const chatId = cq.message?.chat?.id;
-    const messageId = cq.message?.message_id;
-    if (action === "refresh") {
-      const profile = await buildProfileReply(ctx);
-      await safeAnswer(ctx, cq.id, "Profile refreshed");
+    if (action === "refresh" || action === "evidence" || action === "summary") {
+      const evidence = action === "evidence";
+      const profile = await buildProfileReply(ctx, evidence);
+      await safeAnswer(
+        ctx,
+        cq.id,
+        action === "refresh"
+          ? "Profile refreshed"
+          : evidence
+            ? "Showing evidence"
+            : "Showing summary",
+      );
       if (chatId !== undefined && messageId !== undefined) {
         try {
           await ctx.telegram.editText(String(chatId), messageId, profile.text, profile.replyMarkup);
         } catch (err) {
-          ctx.log("warn", "profile refresh edit failed", { error: errorMessage(err) });
+          ctx.log("warn", "profile edit failed", { error: errorMessage(err) });
         }
       }
-      return "profile:refresh";
+      return `profile:${action}`;
     }
-    if (action === "add:want" || action === "add:avoid" || action === "add:mute") {
-      const mode = action.slice(4);
+    if (
+      action === "add:want" ||
+      action === "add:avoid" ||
+      action === "add:mute" ||
+      action === "remove:want" ||
+      action === "remove:avoid"
+    ) {
+      const remove = action.startsWith("remove:");
+      const mode = remove ? action : action.slice(4);
+      const kind = mode.endsWith("want") ? "want" : mode.endsWith("avoid") ? "avoid" : "mute";
       const key = `profile_input:${chatId ?? ""}`;
       await ctx.repo.setKV(key, JSON.stringify({ mode, expiresAt: ctx.now + 300 }));
-      await safeAnswer(ctx, cq.id, mode === "mute" ? "Send the store name" : `Send the ${mode}`);
+      const toast = remove
+        ? `Send the ${kind} to remove`
+        : kind === "mute"
+          ? "Send the store name"
+          : `Send the ${kind}`;
+      await safeAnswer(ctx, cq.id, toast);
       if (chatId !== undefined) {
         const prompt =
-          mode === "mute"
+          kind === "mute"
             ? "Send the store name to mute (optional duration like 7d), or /cancel."
-            : `Send the text to add to your ${mode}s, or /cancel.`;
+            : remove
+              ? `Send the exact ${kind} text to remove, or /cancel.`
+              : `Send the text to add to your ${kind}s, or /cancel.`;
         try {
           await ctx.telegram.sendText(String(chatId), prompt, {
             force_reply: true,
@@ -423,13 +777,18 @@ async function handleCallback(update: TelegramUpdate, ctx: BotContext): Promise<
     await safeAnswer(ctx, cq.id, "Unsupported profile action");
     return "profile:unsupported";
   }
-  const unmuteMatch = /^unmute:(.+)$/.exec((cq.data ?? "").trim());
+
+  const unmuteMatch = /^unmute:(.+)$/.exec(data);
   if (unmuteMatch) {
     const key = unmuteMatch[1];
+    const before = await ctx.repo.listMutes(ctx.now);
+    const target = before.find((mute) => mute.merchant_key === key);
     const removed = await ctx.repo.removeMuteByKey(key, ctx.now);
-    await safeAnswer(ctx, cq.id, removed ? "Store unmuted" : "Store was not muted");
-    const chatId = cq.message?.chat?.id;
-    const messageId = cq.message?.message_id;
+    await safeAnswer(
+      ctx,
+      cq.id,
+      removed ? `Unmuted ${truncate(target?.merchant ?? key, 40)}` : "Store was not muted",
+    );
     if (chatId !== undefined && messageId !== undefined) {
       const mutes = await ctx.repo.listMutes(ctx.now);
       try {
@@ -447,16 +806,101 @@ async function handleCallback(update: TelegramUpdate, ctx: BotContext): Promise<
     }
     return `unmute:${key}`;
   }
-  const whyMatch = /^why:(\d+)$/.exec((cq.data ?? "").trim());
+
+  const whyMatch = /^why:(\d+)$/.exec(data);
   if (whyMatch) {
     const nodeId = Number(whyMatch[1]);
-    const detail = await ctx.repo.getClassificationDetail(nodeId);
-    const text = detail
-      ? `#${nodeId} ${detail.verdict} ${Math.round(detail.confidence * 100)}% · match ${detail.matchScore.toFixed(1)}/4 · ${truncate(detail.reason || "no reason recorded", 120)}`
-      : `No classification found for #${nodeId}.`;
-    await safeAnswer(ctx, cq.id, truncate(text, 200));
+    const text = await buildWhyReply(nodeId, ctx);
+    await safeAnswer(ctx, cq.id, "Details sent");
+    if (chatId !== undefined) {
+      await ctx.telegram.sendText(String(chatId), text);
+    }
     return `why:${nodeId}`;
   }
+
+  const undoMatch = /^undo:(\d+)$/.exec(data);
+  if (undoMatch) {
+    const nodeId = Number(undoMatch[1]);
+    const feedback = await ctx.repo.getFeedback(nodeId);
+    if (!feedback) {
+      await safeAnswer(ctx, cq.id, "Nothing to undo");
+      return `undo:none:${nodeId}`;
+    }
+    await ctx.repo.deleteFeedback(feedback.id, ctx.now);
+    let extra = "";
+    if (feedback.signal === "mute") {
+      const deal = await ctx.repo.getDeal(nodeId);
+      const merchant = deal ? (deal.merchant || extractMerchant(deal.title)).trim() : "";
+      if (merchant && (await ctx.repo.removeMuteByKey(merchantKey(merchant), ctx.now))) {
+        extra = ` · unmuted ${truncate(merchant, 30)}`;
+      }
+    }
+    await safeAnswer(ctx, cq.id, `Undone${extra}`);
+    const alertCtx = await ctx.repo.getAlertContext(nodeId);
+    if (alertCtx && chatId !== undefined && messageId !== undefined) {
+      try {
+        await ctx.telegram.editAlertText(
+          String(chatId),
+          messageId,
+          alertCtx,
+          "",
+          buildAlertKeyboard(alertCtx),
+        );
+      } catch (err) {
+        ctx.log("warn", "undo saved but message edit failed", {
+          node_id: nodeId,
+          error: errorMessage(err),
+        });
+      }
+    }
+    return `undo:${nodeId}`;
+  }
+
+  const menuMatch = /^menu:(profile|stats|mutes|limit)$/.exec(data);
+  if (menuMatch) {
+    const action = menuMatch[1];
+    await safeAnswer(ctx, cq.id, "Opening…");
+    if (chatId === undefined) return `menu:${action}`;
+    if (action === "profile") {
+      const profile = await buildProfileReply(ctx);
+      await ctx.telegram.sendText(String(chatId), profile.text, profile.replyMarkup);
+    } else if (action === "stats") {
+      const stats = await buildStatsReplies(ctx);
+      await ctx.telegram.sendText(String(chatId), stats.summary, stats.summaryMarkup);
+    } else if (action === "mutes") {
+      const mutes = await ctx.repo.listMutes(ctx.now);
+      await ctx.telegram.sendText(
+        String(chatId),
+        formatMutesText(mutes, ctx.config.timeZone),
+        mutes.length > 0
+          ? buildMutesKeyboard(mutes as Array<{ merchant_key: string; merchant: string }>)
+          : undefined,
+      );
+    } else {
+      await ctx.telegram.sendText(String(chatId), await buildLimitStatus(ctx));
+    }
+    return `menu:${action}`;
+  }
+
+  if (data === "stats:more" || data === "stats:summary") {
+    const stats = await buildStatsReplies(ctx);
+    const detail = data === "stats:more";
+    await safeAnswer(ctx, cq.id, detail ? "Detailed stats" : "Stats summary");
+    if (chatId !== undefined && messageId !== undefined) {
+      try {
+        await ctx.telegram.editText(
+          String(chatId),
+          messageId,
+          detail ? stats.detail : stats.summary,
+          detail ? stats.detailMarkup : stats.summaryMarkup,
+        );
+      } catch (err) {
+        ctx.log("warn", "stats edit failed", { error: errorMessage(err) });
+      }
+    }
+    return data;
+  }
+
   const parsed = parseCallbackData(cq.data);
   if (!parsed) {
     await safeAnswer(ctx, cq.id, "Unsupported action");
@@ -487,8 +931,6 @@ async function handleCallback(update: TelegramUpdate, ctx: BotContext): Promise<
 
   // Update the message so the buttons disappear and the recorded choice is visible.
   const alertCtx = await ctx.repo.getAlertContext(nodeId);
-  const chatId = cq.message?.chat?.id;
-  const messageId = cq.message?.message_id;
   if (alertCtx && chatId !== undefined && messageId !== undefined) {
     try {
       await ctx.telegram.editAlertText(
@@ -496,6 +938,7 @@ async function handleCallback(update: TelegramUpdate, ctx: BotContext): Promise<
         messageId,
         alertCtx,
         feedbackFooter(signal, merchant),
+        { inline_keyboard: [[{ text: "↩︎ Undo", callback_data: `undo:${nodeId}` }]] },
       );
     } catch (err) {
       ctx.log("warn", "feedback saved but message edit failed", {
@@ -601,9 +1044,27 @@ async function handleCommand(update: TelegramUpdate, ctx: BotContext): Promise<s
         reply = "Usage: /unmute <store name>";
         break;
       }
-      const removed = await ctx.repo.removeMute(args, ctx.now);
+      const key = merchantKey(args);
+      const active = await ctx.repo.listMutes(ctx.now);
+      let target = active.find((mute) => mute.merchant_key === key);
+      if (!target && key) {
+        const partial = active.filter((mute) => mute.merchant_key.includes(key));
+        if (partial.length > 1) {
+          reply = `Multiple muted stores match "${truncate(args, 60)}": ${partial
+            .slice(0, 8)
+            .map((mute) => mute.merchant)
+            .join(", ")}. Use a more specific name.`;
+          break;
+        }
+        if (partial.length === 1) target = partial[0];
+      }
+      if (!target) {
+        reply = `Not in the mute list: ${truncate(args, 80)}`;
+        break;
+      }
+      const removed = await ctx.repo.removeMuteByKey(target.merchant_key, ctx.now);
       reply = removed
-        ? `Unmuted store: ${truncate(args, 80)}`
+        ? `Unmuted store: ${truncate(target.merchant, 80)}`
         : `Not in the mute list: ${truncate(args, 80)}`;
       break;
     }
@@ -657,28 +1118,7 @@ async function handleCommand(update: TelegramUpdate, ctx: BotContext): Promise<s
         reply = "Usage: /why <nodeId>  (e.g. /why 990411 or paste the OzBargain deal URL)";
         break;
       }
-      const detail = await ctx.repo.getClassificationDetail(nodeId);
-      if (!detail) {
-        reply = `No classification found for #${nodeId}.`;
-        break;
-      }
-      const key = productKey(detail.title);
-      let priceLine = "Price history: none";
-      if (key && ctx.config.priceHistoryDays > 0) {
-        const price = (await ctx.repo.loadProductPrices([key])).get(key);
-        if (price) {
-          priceLine = `Price history: best seen $${(price.bestSeenPriceCents / 100).toFixed(2)} (#${price.bestSeenNodeId}) · ${price.observations} observation(s)`;
-        }
-      }
-      const alertLine = `Alert: ${detail.notificationStatus ?? "not queued"}${detail.notificationError ? ` (${detail.notificationError})` : ""}`;
-      reply = [
-        `#${detail.nodeId} — ${truncate(detail.title || "(unknown title)", 140)}`,
-        `Verdict: ${detail.verdict} · ${Math.round(detail.confidence * 100)}% confident · match ${detail.matchScore.toFixed(1)}/4 · ${categoryLabel(detail.category || "other")}`,
-        `Model: ${detail.model || "unknown"}`,
-        `Why: ${detail.reason || "(no reason recorded)"}`,
-        priceLine,
-        alertLine,
-      ].join("\n");
+      reply = await buildWhyReply(nodeId, ctx);
       break;
     }
     case "forgetprice": {
@@ -721,15 +1161,9 @@ async function handleCommand(update: TelegramUpdate, ctx: BotContext): Promise<s
       break;
     }
     case "limit": {
-      const stored = await ctx.repo.getIntKV("max_pushes_per_day");
-      const current =
-        stored !== null && stored >= 1 ? Math.min(50, stored) : ctx.config.maxPushesPerDay;
       const raw = args.trim().toLowerCase();
       if (!raw) {
-        reply = [
-          `Daily alert cap: ${current}${stored !== null ? " (custom)" : ` (default ${ctx.config.maxPushesPerDay})`}.`,
-          "Use /limit <1-50> to change it or /limit reset to use the default.",
-        ].join("\n");
+        reply = await buildLimitStatus(ctx);
         break;
       }
       if (raw === "reset") {
@@ -748,6 +1182,28 @@ async function handleCommand(update: TelegramUpdate, ctx: BotContext): Promise<s
       }
       await ctx.repo.setKV("max_pushes_per_day", String(n));
       reply = `Daily alert cap set to ${n}.`;
+      break;
+    }
+    case "pause": {
+      const parsed = parsePauseDuration(args);
+      if (!parsed) {
+        reply = "Usage: /pause [hours|2h|30m|1d] (default 4 hours)";
+        break;
+      }
+      const until = ctx.now + parsed.seconds;
+      await ctx.repo.setKV("alerts_paused_until", String(until));
+      reply = `Alerts paused for ${parsed.label} (until ${formatLocalDateTime(until, ctx.config.timeZone)}). Send /resume to resume sooner.`;
+      break;
+    }
+    case "resume": {
+      const until = await ctx.repo.getIntKV("alerts_paused_until");
+      if (until === null || until <= ctx.now) {
+        await ctx.repo.deleteKV("alerts_paused_until");
+        reply = "Alerts are not paused.";
+        break;
+      }
+      await ctx.repo.deleteKV("alerts_paused_until");
+      reply = "Alerts resumed.";
       break;
     }
     case "clear": {
@@ -770,10 +1226,9 @@ async function handleCommand(update: TelegramUpdate, ctx: BotContext): Promise<s
       break;
     }
     case "stats": {
-      const storedCap = await ctx.repo.getIntKV("max_pushes_per_day");
-      const pushCap =
-        storedCap !== null && storedCap >= 1 ? Math.min(50, storedCap) : ctx.config.maxPushesPerDay;
-      reply = formatStats(await ctx.repo.stats(ctx.now), ctx.config, ctx.now, pushCap);
+      const stats = await buildStatsReplies(ctx);
+      reply = stats.summary;
+      replyMarkup = stats.summaryMarkup;
       break;
     }
     default:

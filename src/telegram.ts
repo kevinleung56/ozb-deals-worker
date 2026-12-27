@@ -28,6 +28,8 @@ export function alertSummaryLine(ctx: AlertContext): string {
 export interface AlertRenderOptions {
   /** First alerts before any taste signal: add a hint explaining the buttons. */
   learningMode?: boolean;
+  learningDay?: number;
+  feedbackTotal?: number;
 }
 
 function formatExpiryRelative(expiresAt: number): string {
@@ -85,10 +87,13 @@ export function formatAlertHtml(ctx: AlertContext, opts: AlertRenderOptions = {}
     );
   }
   if (opts.learningMode) {
-    lines.push(
-      "",
-      "<i>Onboarding — tap 👍 or 👎 to teach me · /profile to review · /limit to tune.</i>",
-    );
+    const early = (opts.learningDay ?? 1) <= 1 && (opts.feedbackTotal ?? 0) < 10;
+    if (early) {
+      lines.push(
+        "",
+        "<i>Onboarding — tap 👍 or 👎 to teach me · /profile to review · /limit to tune.</i>",
+      );
+    }
   }
   return lines.join("\n");
 }
@@ -298,12 +303,17 @@ export class TelegramClient {
     });
   }
 
-  async sendHtml(chatId: string, text: string): Promise<void> {
+  async sendHtml(
+    chatId: string,
+    text: string,
+    replyMarkup?: Record<string, unknown>,
+  ): Promise<void> {
     await this.call("sendMessage", {
       chat_id: chatId,
       text,
       parse_mode: "HTML",
       disable_web_page_preview: true,
+      ...(replyMarkup ? { reply_markup: replyMarkup } : {}),
     });
   }
 
@@ -316,8 +326,10 @@ export class TelegramClient {
     messageId: number,
     ctx: AlertContext,
     footer: string,
+    replyMarkup?: Record<string, unknown>,
   ): Promise<void> {
     const text = formatAlertHtml(ctx) + footer;
+    const markup = replyMarkup ?? { inline_keyboard: [] };
     const editText = () =>
       this.call("editMessageText", {
         chat_id: chatId,
@@ -325,7 +337,7 @@ export class TelegramClient {
         text,
         parse_mode: "HTML",
         disable_web_page_preview: true,
-        reply_markup: { inline_keyboard: [] },
+        reply_markup: markup,
       });
     const editCaption = () =>
       this.call("editMessageCaption", {
@@ -333,7 +345,7 @@ export class TelegramClient {
         message_id: messageId,
         caption: text,
         parse_mode: "HTML",
-        reply_markup: { inline_keyboard: [] },
+        reply_markup: markup,
       });
     if (isAllowedImageUrl(ctx.imageUrl)) {
       try {

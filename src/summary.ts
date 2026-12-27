@@ -81,9 +81,22 @@ function formatSummary(header: string, summary: PeriodSummary, extraLines: strin
   return baseLines.concat(extraLines, footerLines).join("\n");
 }
 
+const DIGEST_ACTIONS = {
+  inline_keyboard: [
+    [
+      { text: "👤 Profile", callback_data: "menu:profile" },
+      { text: "📊 Stats", callback_data: "menu:stats" },
+    ],
+    [
+      { text: "🔕 Mutes", callback_data: "menu:mutes" },
+      { text: "🎚 Limit", callback_data: "menu:limit" },
+    ],
+  ],
+};
+
 async function sendSummary(env: Env, config: AppConfig, text: string): Promise<void> {
   const tg = new TelegramClient(config.telegramBotToken);
-  await tg.sendHtml(config.telegramChatId, text);
+  await tg.sendHtml(config.telegramChatId, text, DIGEST_ACTIONS);
 }
 
 /**

@@ -33,6 +33,18 @@ describe("alert HTML", () => {
     expect(buildAlertPayload(ctx, "12345").text).not.toContain("Onboarding");
   });
 
+  it("tapers the onboarding hint after day 1 or 10 reactions", () => {
+    expect(
+      formatAlertHtml(ctx, { learningMode: true, learningDay: 2, feedbackTotal: 0 }),
+    ).not.toContain("Onboarding");
+    expect(
+      formatAlertHtml(ctx, { learningMode: true, learningDay: 1, feedbackTotal: 10 }),
+    ).not.toContain("Onboarding");
+    expect(
+      formatAlertHtml(ctx, { learningMode: true, learningDay: 1, feedbackTotal: 9 }),
+    ).toContain("Onboarding");
+  });
+
   it("includes an escaped one-line reason when present", () => {
     const html = formatAlertHtml({
       ...ctx,

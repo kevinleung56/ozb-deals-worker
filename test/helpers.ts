@@ -162,7 +162,13 @@ export interface SentAlert {
 export class FakeTelegram {
   sentAlerts: SentAlert[] = [];
   answers: Array<{ id: string; text: string }> = [];
-  edits: Array<{ chatId: string; messageId: number; ctx: AlertContext; footer: string }> = [];
+  edits: Array<{
+    chatId: string;
+    messageId: number;
+    ctx: AlertContext;
+    footer: string;
+    replyMarkup?: Record<string, unknown>;
+  }> = [];
   texts: Array<{ chatId: string; text: string; replyMarkup?: Record<string, unknown> }> = [];
   textEdits: Array<{
     chatId: string;
@@ -193,8 +199,12 @@ export class FakeTelegram {
     this.texts.push({ chatId, text, ...(replyMarkup ? { replyMarkup } : {}) });
   }
 
-  async sendHtml(chatId: string, text: string): Promise<void> {
-    this.texts.push({ chatId, text });
+  async sendHtml(
+    chatId: string,
+    text: string,
+    replyMarkup?: Record<string, unknown>,
+  ): Promise<void> {
+    this.texts.push({ chatId, text, ...(replyMarkup ? { replyMarkup } : {}) });
   }
 
   async editText(
@@ -215,8 +225,9 @@ export class FakeTelegram {
     messageId: number,
     ctx: AlertContext,
     footer: string,
+    replyMarkup?: Record<string, unknown>,
   ): Promise<void> {
-    this.edits.push({ chatId, messageId, ctx, footer });
+    this.edits.push({ chatId, messageId, ctx, footer, replyMarkup });
   }
 }
 

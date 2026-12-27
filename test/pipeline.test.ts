@@ -2743,6 +2743,28 @@ describe("alert burst handling", () => {
     ]);
   });
 
+  it("holds pending notifications while alerts are paused", async () => {
+    const { db, repo, env } = setup();
+    const now = 1_800_000_000;
+    await seedPendingAlerts(repo, now, 2);
+    await repo.setKV("alerts_paused_until", String(now + 3600));
+    const { impl } = feedFetch({ timestamp: now - 5, records: [] });
+    const telegram = new FakeTelegram();
+    const config = makeConfig({
+      learningPhaseDays: 0,
+      rssUrl: "",
+      quietHoursStart: null,
+      quietHoursEnd: null,
+    });
+    const summary = await runCycle(env, now, depsWith(impl, alwaysAlertAi, telegram, config));
+    expect(summary).toMatchObject({ notifications_sent: 0 });
+    expect(telegram.sentAlerts).toHaveLength(0);
+    const grouped = await db
+      .prepare("SELECT status, COUNT(*) AS n FROM notifications GROUP BY status")
+      .all<{ status: string; n: number }>();
+    expect(grouped.results).toEqual([{ status: "pending", n: 2 }]);
+  });
+
   it("sends a morning header for a quiet-hours backlog", async () => {
     const { repo, env } = setup();
     const now = Date.UTC(2026, 11, 26, 20, 0, 0) / 1000; // 07:00 AEDT

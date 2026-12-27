@@ -711,6 +711,8 @@ async function flushNotifications(
   ) {
     return;
   }
+  const pausedUntil = await repo.getIntKV("alerts_paused_until");
+  if (pausedUntil !== null && pausedUntil > now) return;
   const pending = await repo.dueNotificationsWithContext(now, config.maxNotifyPerCycle);
   if (pending.length === 0) return;
   let totalDue = pending.length;
@@ -807,6 +809,15 @@ async function flushNotifications(
       log("info", "notification suppressed: store muted", { node_id: nodeId, merchant });
       continue;
     }
+    if (
+      ctx.postedTs !== null &&
+      ctx.postedTs !== undefined &&
+      now - Number(ctx.postedTs) > config.maxAlertAgeSeconds
+    ) {
+      await repo.markNotificationSuppressed(nodeId, "deal became stale before delivery");
+      summary.notifications_suppressed += 1;
+      continue;
+    }
 
     const isAlert = ctx.verdict === "alert";
     const capReached = learningMode
@@ -825,7 +836,11 @@ async function flushNotifications(
     }
 
     try {
-      const messageId = await telegram.sendAlert(ctx, config.telegramChatId, { learningMode });
+      const messageId = await telegram.sendAlert(ctx, config.telegramChatId, {
+        learningMode,
+        learningDay: learning.day,
+        feedbackTotal: learning.feedbackTotal,
+      });
       await repo.markNotificationSent(nodeId, now, messageId || null);
       sentTotal24h += 1;
       if (!isAlert) sentNonAlert24h += 1;

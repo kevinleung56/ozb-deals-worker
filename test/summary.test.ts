@@ -93,9 +93,16 @@ describe("scheduled summaries", () => {
       chat_id: string;
       text: string;
       parse_mode?: string;
+      reply_markup?: { inline_keyboard: Array<Array<{ callback_data: string }>> };
     };
     expect(body.chat_id).toBe("12345");
     expect(body.parse_mode).toBe("HTML");
+    expect(body.reply_markup?.inline_keyboard.flat().map((b) => b.callback_data)).toEqual([
+      "menu:profile",
+      "menu:stats",
+      "menu:mutes",
+      "menu:limit",
+    ]);
     expect(body.text).toContain("daily digest — 2026-12-26");
     expect(body.text).toContain("New deals: 2 · Alerts sent: 1");
     expect(body.text).toContain("Verdicts: alert 1 · maybe 0 · ignore 1");

@@ -149,7 +149,9 @@ describe("worker HTTP routes", () => {
     });
     expect(calls[1].body).toMatchObject({ chat_id: "12345", message_id: 77, parse_mode: "HTML" });
     expect(String(calls[1].body.text)).toContain("Recorded: more deals like this");
-    expect(calls[1].body.reply_markup).toEqual({ inline_keyboard: [] });
+    expect(calls[1].body.reply_markup).toEqual({
+      inline_keyboard: [[{ text: "↩︎ Undo", callback_data: "undo:1001" }]],
+    });
     expect((await repo.getFeedback(1001))?.signal).toBe("like");
   });
 

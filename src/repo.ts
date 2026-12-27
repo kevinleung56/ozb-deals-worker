@@ -2190,6 +2190,16 @@ export class Repo {
       ),
       this.db.prepare("SELECT COUNT(*) AS n FROM feedback WHERE signal = 'like'"),
       this.db.prepare("SELECT value FROM kv WHERE key = 'learning_completed'"),
+      this.db
+        .prepare(
+          `SELECT COUNT(*) AS n FROM notifications n
+           LEFT JOIN classifications c ON c.node_id = n.node_id
+           WHERE n.status = 'sent' AND n.sent_at >= ?
+             AND (c.verdict IS NULL OR c.verdict <> 'alert')`,
+        )
+        .bind(now - 86400),
+      this.db.prepare("SELECT value FROM kv WHERE key = 'alerts_paused_until'"),
+      this.db.prepare("SELECT value FROM kv WHERE key = 'last_heartbeat_at'"),
     ];
     const results = await this.db.batch(statements);
     const rowsAt = <T>(index: number): T[] => (results[index]?.results as T[] | undefined) ?? [];
@@ -2229,6 +2239,9 @@ export class Repo {
       feedback_by_category: rowsAt(2),
       feedback_likes: countAt(20),
       learning_completed: rowsAt<{ value: string }>(21)[0]?.value ?? null,
+      maybe_sent_24h: countAt(22),
+      alerts_paused_until: intKvAt(23),
+      last_heartbeat_at: intKvAt(24),
       live_last_ts: intKvAt(17),
       learning_started_at: intKvAt(18),
       discovery_total: countAt(19),

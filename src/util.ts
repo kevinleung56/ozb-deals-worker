@@ -55,7 +55,7 @@ export function truncate(value: string, max: number): string {
   return value.slice(0, max - 1).trimEnd() + "…";
 }
 
-const CATEGORY_LABELS: Record<string, string> = {
+export const CATEGORY_LABELS: Record<string, string> = {
   electronics: "Electronics",
   gaming: "Gaming",
   home: "Home",
@@ -73,6 +73,10 @@ const CATEGORY_LABELS: Record<string, string> = {
 export function categoryLabel(category: string): string {
   const key = category.trim().toLowerCase();
   return CATEGORY_LABELS[key] ?? (category.trim() || "Other");
+}
+
+export function knownCategoryKeys(): string[] {
+  return Object.keys(CATEGORY_LABELS).filter((key) => key !== "other");
 }
 
 export function fitLabel(matchScore: number): string {
