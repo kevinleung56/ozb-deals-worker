@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { buildAlertPayload, formatAlertHtml } from "../src/telegram";
+import { buildAlertPayload, formatAlertHtml, TelegramClient } from "../src/telegram";
 import type { AlertContext } from "../src/types";
 
 const ctx: AlertContext = {
@@ -96,5 +96,68 @@ describe("alert HTML", () => {
     expect(hot).toContain("Community: +24/-11 votes · 8 comments");
     expect(hot).toContain("COMMUNITY HOT · outside your usual picks");
     expect(hot).not.toContain("IGNORE");
+  });
+});
+
+describe("photo alerts", () => {
+  function mockTelegramApi(responses: Array<() => Response>) {
+    const calls: Array<{ url: string; body: Record<string, unknown> }> = [];
+    const fetchImpl = discoverFetch(async (input, init) => {
+      calls.push({
+        url: String(input),
+        body: JSON.parse(String(init?.body ?? "{}")) as Record<string, unknown>,
+      });
+      const next = responses.shift();
+      if (!next) throw new Error("unexpected Telegram call");
+      return next();
+    });
+    return { calls, client: new TelegramClient("123:token", { fetchImpl }) };
+  }
+  function discoverFetch(impl: typeof fetch): typeof fetch {
+    return impl;
+  }
+  const ok =
+    (id = 1) =>
+    () =>
+      new Response(JSON.stringify({ ok: true, result: { message_id: id } }), {
+        status: 200,
+        headers: { "content-type": "application/json" },
+      });
+
+  it("sends a photo with an HTML caption when an image URL is present", async () => {
+    const { calls, client } = mockTelegramApi([ok(9)]);
+    const photoCtx = { ...ctx, imageUrl: "https://files.ozbargain.com.au/n/1.jpg" };
+    const id = await client.sendAlert(photoCtx, "12345");
+    expect(id).toBe(9);
+    expect(calls[0].url).toContain("/sendPhoto");
+    expect(calls[0].body).toMatchObject({
+      chat_id: "12345",
+      photo: photoCtx.imageUrl,
+      parse_mode: "HTML",
+      caption: expect.stringContaining("<b>Samsung"),
+    });
+  });
+
+  it("falls back to a text alert when sendPhoto fails", async () => {
+    const { calls, client } = mockTelegramApi([
+      () =>
+        new Response(JSON.stringify({ ok: false, description: "wrong type of the web page" }), {
+          status: 400,
+          headers: { "content-type": "application/json" },
+        }),
+      ok(10),
+    ]);
+    const photoCtx = { ...ctx, imageUrl: "https://files.ozbargain.com.au/n/broken.jpg" };
+    const id = await client.sendAlert(photoCtx, "12345");
+    expect(id).toBe(10);
+    expect(calls.map((c) => c.url.split("/").pop())).toEqual(["sendPhoto", "sendMessage"]);
+  });
+
+  it("edits a photo alert caption after feedback", async () => {
+    const { calls, client } = mockTelegramApi([ok()]);
+    const photoCtx = { ...ctx, imageUrl: "https://files.ozbargain.com.au/n/1.jpg" };
+    await client.editAlertText("12345", 77, photoCtx, "\n\n<b>Recorded</b>");
+    expect(calls[0].url).toContain("/editMessageCaption");
+    expect(calls[0].body).toMatchObject({ message_id: 77 });
   });
 });

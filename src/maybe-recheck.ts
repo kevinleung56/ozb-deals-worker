@@ -109,6 +109,7 @@ export async function processMaybeRechecks(
       priceCents: item.priceCents,
       previousBestPriceCents: baselinePrice,
       previousBestNodeId: baselineNodeId,
+      imageUrl: item.imageUrl ?? null,
     });
     const queued = await repo.enqueuePromotedNotification(item.nodeId, now, contextJson);
     if (!queued) {

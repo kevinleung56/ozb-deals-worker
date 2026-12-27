@@ -708,7 +708,7 @@ describe("runCycle", () => {
     const { db, env } = setup();
     const now = 1_800_000_000;
     const rssUrl = "https://www.ozbargain.com.au/deals/feed";
-    const xml = `<rss><channel><item><link>https://www.ozbargain.com.au/node/9901</link><ozb:meta votes-pos="12" votes-neg="1" comment-count="4" click-count="50" expiry="2027-02-01T00:00:00+11:00"/></item></channel></rss>`;
+    const xml = `<rss><channel><item><link>https://www.ozbargain.com.au/node/9901</link><ozb:meta votes-pos="12" votes-neg="1" comment-count="4" click-count="50" expiry="2027-02-01T00:00:00+11:00" image="https://files.ozbargain.com.au/n/1/9901l.jpg?h=abc"/></item></channel></rss>`;
     const payload = {
       timestamp: now - 10,
       records: [rawDeal(9901, "Samsung 990 Pro 2TB SSD $149 @ Amazon AU", now - 30)],
@@ -741,6 +741,9 @@ describe("runCycle", () => {
       votesDown: 1,
       commentCount: 4,
     });
+    expect(telegram.sentAlerts[0]?.ctx.imageUrl).toBe(
+      "https://files.ozbargain.com.au/n/1/9901l.jpg?h=abc",
+    );
     const meta = await db
       .prepare(
         "SELECT votes_up, votes_down, comment_count, expires_at FROM deal_meta WHERE node_id = 9901",

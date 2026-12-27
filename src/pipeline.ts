@@ -378,6 +378,7 @@ async function classifyPending(
       priceCents: info?.price ?? null,
       previousBestPriceCents: existingPrice?.bestSeenPriceCents ?? null,
       previousBestNodeId: existingPrice?.bestSeenNodeId ?? null,
+      imageUrl: row.image_url ?? null,
     });
     const push = learningMode
       ? learningPushEligible(result, config.alertMinConfidence)

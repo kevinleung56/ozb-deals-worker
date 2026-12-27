@@ -460,6 +460,32 @@ describe("Telegram commands", () => {
     expect(telegram.texts[2].text).toContain("Also unmuted Harvey Norman.");
   });
 
+  it("shows learned likes/dislikes and tweak hints with /profile", async () => {
+    const { repo, telegram, ctxFor } = await setup({
+      profile: EMPTY_PROFILE,
+      learningPhaseDays: 7,
+    });
+    await repo.setKV("learning_started_at", String(NOW - 100));
+    await seedAlert(repo, 1040, "Samsung 990 Pro 2TB SSD $149 @ Amazon AU");
+    await seedAlert(repo, 1041, "Garden hose 30m $20 @ Bunnings", NOW, "home");
+    await handleTelegramUpdate(commandUpdate("/want 4K monitors"), ctxFor());
+    await handleTelegramUpdate(commandUpdate("/avoid Air fryers"), ctxFor());
+    await handleTelegramUpdate(callbackUpdate("fb:like:1040"), ctxFor());
+    await handleTelegramUpdate(callbackUpdate("fb:nope:1041"), ctxFor());
+    await handleTelegramUpdate(commandUpdate("/mute Kogan 7d"), ctxFor(NOW + 10));
+
+    await handleTelegramUpdate(commandUpdate("/profile"), ctxFor(NOW + 20));
+    const reply = telegram.texts[telegram.texts.length - 1].text;
+    expect(reply).toContain("Your profile");
+    expect(reply).toContain("Added wants: 4K monitors");
+    expect(reply).toContain("Added avoids: Air fryers");
+    expect(reply).toContain("Muted stores: Kogan");
+    expect(reply).toContain("Liked deals: Samsung 990 Pro 2TB SSD $149 @ Amazon AU");
+    expect(reply).toContain("Disliked deals: Garden hose 30m $20 @ Bunnings");
+    expect(reply).toContain("Tweak on the fly: /want");
+    expect(reply).toContain("Learning phase: day 1 of 7");
+  });
+
   it("shows and updates the daily alert cap with /limit", async () => {
     const { repo, telegram, ctxFor } = await setup({ maxPushesPerDay: 15 });
 

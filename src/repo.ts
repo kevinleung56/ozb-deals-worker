@@ -63,6 +63,7 @@ export interface HotDiscoveryCandidate {
   commentCount: number;
   expiresAt: number | null;
   fetchedAt: number;
+  imageUrl: string | null;
 }
 
 export interface ProductPrice {
@@ -372,7 +373,7 @@ export class Repo {
         `SELECT d.*, m.votes_up AS votes_up, m.votes_down AS votes_down,
                 m.comment_count AS comment_count, m.click_count AS click_count,
                 m.expires_at AS expires_at, m.expired_flag AS expired_flag,
-                m.title_note AS title_note, m.fetched_at AS meta_fetched_at
+                m.title_note AS title_note, m.image_url AS image_url, m.fetched_at AS meta_fetched_at
          FROM deals d
          LEFT JOIN deal_meta m ON m.node_id = d.node_id
          WHERE d.classified = 0 AND d.expired = 0
@@ -413,8 +414,8 @@ export class Repo {
           .prepare(
             `INSERT INTO deal_meta (
                node_id, votes_up, votes_down, comment_count, click_count,
-               expires_at, expired_flag, title_note, fetched_at
-             ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+               expires_at, expired_flag, title_note, image_url, fetched_at
+             ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
              ON CONFLICT(node_id) DO UPDATE SET
                votes_up = excluded.votes_up,
                votes_down = excluded.votes_down,
@@ -423,6 +424,7 @@ export class Repo {
                expires_at = excluded.expires_at,
                expired_flag = excluded.expired_flag,
                title_note = excluded.title_note,
+               image_url = excluded.image_url,
                fetched_at = excluded.fetched_at
              WHERE deal_meta.votes_up IS NOT excluded.votes_up
                 OR deal_meta.votes_down IS NOT excluded.votes_down
@@ -431,6 +433,7 @@ export class Repo {
                 OR deal_meta.expires_at IS NOT excluded.expires_at
                 OR deal_meta.expired_flag IS NOT excluded.expired_flag
                 OR deal_meta.title_note IS NOT excluded.title_note
+                OR deal_meta.image_url IS NOT excluded.image_url
                 OR deal_meta.fetched_at <= ?`,
           )
           .bind(
@@ -442,6 +445,7 @@ export class Repo {
             meta.expiresAt,
             effectiveExpired,
             meta.titleNote.slice(0, 100),
+            meta.imageUrl ?? null,
             now,
             heartbeatBefore,
           ),
@@ -527,7 +531,7 @@ export class Repo {
                 c.match_score AS match_score, c.category AS category,
                 m.votes_up AS votes_up, m.votes_down AS votes_down,
                 m.comment_count AS comment_count, m.expires_at AS expires_at,
-                m.fetched_at AS fetched_at
+                m.fetched_at AS fetched_at, m.image_url AS image_url
          FROM deals d
          JOIN classifications c ON c.node_id = d.node_id
          JOIN deal_meta m ON m.node_id = d.node_id
@@ -562,6 +566,7 @@ export class Repo {
         comment_count: number | null;
         expires_at: number | null;
         fetched_at: number | null;
+        image_url: string | null;
       }>();
     return rowsOf(res).map((row) => ({
       nodeId: Number(row.node_id),
@@ -578,6 +583,7 @@ export class Repo {
       commentCount: Number(row.comment_count ?? 0),
       expiresAt: row.expires_at ?? null,
       fetchedAt: Number(row.fetched_at ?? 0),
+      imageUrl: row.image_url ?? null,
     }));
   }
 
@@ -1030,6 +1036,7 @@ export class Repo {
       commentCount: number;
       expiresAt: number | null;
       fetchedAt: number | null;
+      imageUrl: string | null;
       productKey: string | null;
       priceCents: number | null;
       previousBestPriceCents: number | null;
@@ -1043,7 +1050,7 @@ export class Repo {
                 COALESCE(d.posted_ts, d.first_seen_at) AS posted_ts,
                 COALESCE(d.expired, 0) AS expired,
                 m.votes_up AS votes_up, m.votes_down AS votes_down, m.comment_count AS comment_count,
-                m.expires_at AS expires_at, m.fetched_at AS fetched_at,
+                m.expires_at AS expires_at, m.fetched_at AS fetched_at, m.image_url AS image_url,
                 r.product_key AS product_key, r.price_cents AS price_cents,
                 r.previous_best_price_cents AS previous_best_price_cents,
                 r.previous_best_node_id AS previous_best_node_id, r.attempts AS attempts
@@ -1066,6 +1073,7 @@ export class Repo {
         comment_count: number | null;
         expires_at: number | null;
         fetched_at: number | null;
+        image_url: string | null;
         product_key: string | null;
         price_cents: number | null;
         previous_best_price_cents: number | null;
@@ -1084,6 +1092,7 @@ export class Repo {
       commentCount: Number(row.comment_count ?? 0),
       expiresAt: row.expires_at ?? null,
       fetchedAt: row.fetched_at ?? null,
+      imageUrl: row.image_url ?? null,
       productKey: row.product_key ?? null,
       priceCents:
         row.price_cents === null || row.price_cents === undefined ? null : Number(row.price_cents),
@@ -1206,6 +1215,7 @@ export class Repo {
             previousBestPriceCents: parsed.previousBestPriceCents ?? null,
             previousBestNodeId: parsed.previousBestNodeId ?? null,
             discovery: parsed.discovery ?? null,
+            imageUrl: typeof parsed.imageUrl === "string" ? parsed.imageUrl : null,
           };
         } catch {
           extra = {};
@@ -1301,6 +1311,7 @@ export class Repo {
           previousBestPriceCents: parsed.previousBestPriceCents ?? null,
           previousBestNodeId: parsed.previousBestNodeId ?? null,
           discovery: parsed.discovery ?? null,
+          imageUrl: typeof parsed.imageUrl === "string" ? parsed.imageUrl : null,
         };
       } catch {
         extra = {};

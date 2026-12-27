@@ -126,7 +126,9 @@ If commands stop after rotating the bot token, re-register the webhook with
 
 ## Telegram UX
 
-Each alert looks like:
+When the RSS item has a valid OzBargain-hosted image (`https://files.ozbargain.com.au/...`), the alert is sent as a
+Telegram photo with the HTML alert as its caption; if Telegram can’t fetch/send the photo it falls back to a normal text
+alert. Each alert looks like:
 
 > **Samsung 990 Pro 2TB NVMe SSD $149 Delivered @ Amazon AU**
 >
@@ -177,6 +179,7 @@ about them, even when the classifier says `ignore` for your taste. Evaluated fro
 | `/unwant <text>` / `/unavoid <text>` | Remove an added entry (case-insensitive exact text) |
 | `/prefs` | Show added wants/avoids and muted stores |
 | `/feedback` | Show your latest 10 👍/👎/🔕 feedback records |
+| `/profile` | Show the inferred profile: base profile, added wants/avoids, likes/dislikes, learned notes, mutes and learning progress, plus commands to tweak it |
 | `/limit [1-50\|reset]` | Show or change the daily alert cap override stored in D1 `kv` (`reset` returns to `MAX_PUSHES_PER_DAY`) |
 | `/clear confirm` | Delete all feedback, wants/avoids and mutes and restart the learning phase (up to 7 days; `/clear` alone only shows a warning) |
 | `/mute <store> [duration]` | Never classify or alert deals from this store; optional duration like `7d`/`12h`/`30m`/`2w` makes it temporary (default permanent) |
@@ -196,7 +199,9 @@ after **20 feedback reactions with at least 5 likes**, or after **7 days** maxim
 deals never count as negative feedback. A seed `PROFILE_*` env profile can still be set in `cloudflare.config.ts` and
 is included in the prompt alongside learned preferences.
 
-Feedback is stored in D1 (`feedback`, `mutes`, `preferences`) and injected into every classification prompt:
+Feedback is stored in D1 (`feedback`, `mutes`, `preferences`) and injected into every classification prompt. `/profile`
+shows the current base profile, added wants/avoids, recent likes/dislikes, learned notes, mutes and learning progress so
+you can adjust it live with `/want`, `/avoid`, `/unwant`, `/unavoid`, `/mute`, `/unmute` or `/clear confirm`.
 
 - **Liked** and **rejected** deal titles (up to 4 each, most recent first).
 - **Learned notes** from the last 30 days: stores you repeatedly rejected (≥2 rejections, 0 likes) and categories with a

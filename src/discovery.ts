@@ -222,6 +222,7 @@ export async function processDiscoveryLane(
       previousBestPriceCents: previous?.bestSeenPriceCents ?? null,
       previousBestNodeId: previous?.bestSeenNodeId ?? null,
       discovery: info,
+      imageUrl: candidate.imageUrl ?? null,
     });
     const queued = await repo.queueDiscoveryNotification(candidate.nodeId, now, contextJson);
     if (queued) {

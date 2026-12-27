@@ -12,6 +12,8 @@ export interface DealMeta {
   expiredFlag: boolean;
   /** Short note from <ozb:title-msg type="expired">, e.g. "out of stock". */
   titleNote: string;
+  /** Validated OzBargain-hosted image URL, or null. */
+  imageUrl: string | null;
 }
 
 export interface CommunityContext {
@@ -82,6 +84,26 @@ function parseAttrs(raw: string): Record<string, string> {
   return attrs;
 }
 
+function normalizeImageUrl(raw: string | null | undefined): string | null {
+  const value = (raw ?? "").trim();
+  if (!value) return null;
+  try {
+    const url = new URL(decodeEntities(value));
+    if (url.protocol !== "https:" || url.hostname !== "files.ozbargain.com.au") return null;
+    return url.toString();
+  } catch {
+    return null;
+  }
+}
+
+function imageFromItem(item: string, attrs: Record<string, string>): string | null {
+  const metaImage = normalizeImageUrl(attrs.image);
+  if (metaImage) return metaImage;
+  const desc = /<description\b[^>]*>([\s\S]*?)<\/description>/i.exec(item)?.[1] ?? "";
+  const src = /<img\b[^>]*\bsrc\s*=\s*(?:"([^"]+)"|'([^']+)')/i.exec(desc);
+  return normalizeImageUrl(src?.[1] ?? src?.[2]);
+}
+
 function nodeIdFromItem(item: string): number | null {
   const link = LINK_RE.exec(item)?.[1] ?? "";
   const match = /\/node\/(\d+)/.exec(link);
@@ -125,6 +147,7 @@ export function parseDealsFeed(xml: string): DealMeta[] {
       expiresAt,
       expiredFlag,
       titleNote,
+      imageUrl: imageFromItem(item, attrs),
     });
   }
   return out;

@@ -124,6 +124,7 @@ export interface DealRow {
   expires_at?: number | null;
   expired_flag?: number | null;
   title_note?: string | null;
+  image_url?: string | null;
   meta_fetched_at?: number | null;
 }
 
@@ -139,6 +140,8 @@ export interface AlertContext {
   postedTs: number | null;
   /** Short model explanation from the classification (untrusted text, escaped before display). */
   reason?: string | null;
+  /** OzBargain-hosted image for the deal (validated RSS URL). */
+  imageUrl?: string | null;
   community?: {
     votesUp: number;
     votesDown: number;

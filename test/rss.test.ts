@@ -37,6 +37,7 @@ describe("parseDealsFeed", () => {
         expiresAt: Date.parse("2026-12-29T00:00:00+11:00") / 1000,
         expiredFlag: false,
         titleNote: "",
+        imageUrl: null,
       },
       {
         nodeId: 102,
@@ -47,6 +48,7 @@ describe("parseDealsFeed", () => {
         expiresAt: null,
         expiredFlag: false,
         titleNote: "",
+        imageUrl: null,
       },
       {
         nodeId: 103,
@@ -57,6 +59,7 @@ describe("parseDealsFeed", () => {
         expiresAt: Date.parse("2026-12-25T16:43:46+11:00") / 1000,
         expiredFlag: true,
         titleNote: "out of stock",
+        imageUrl: null,
       },
     ]);
   });
@@ -75,6 +78,19 @@ describe("parseDealsFeed", () => {
     expect(metas[0].titleNote).toContain("😀");
   });
 
+  it("parses and validates OzBargain feed image URLs", () => {
+    const xml = `<item><link>/node/401</link><ozb:meta votes-pos="1" image="https://files.ozbargain.com.au/n/401l.jpg?h=abc" /></item>
+      <item><link>/node/402</link><ozb:meta votes-pos="1" /><description><![CDATA[<div><img src="https://files.ozbargain.com.au/upload/402.jpg?x=1&y=2"></div>]]></description></item>
+      <item><link>/node/403</link><ozb:meta votes-pos="1" image="http://files.ozbargain.com.au/n/403.jpg" /></item>
+      <item><link>/node/404</link><ozb:meta votes-pos="1" image="https://evil.example/x.jpg" /></item>`;
+    expect(parseDealsFeed(xml).map((m) => m.imageUrl)).toEqual([
+      "https://files.ozbargain.com.au/n/401l.jpg?h=abc",
+      "https://files.ozbargain.com.au/upload/402.jpg?x=1&y=2",
+      null,
+      null,
+    ]);
+  });
+
   it("tolerates bad numbers/expiry and decodes entities", () => {
     const xml = `<item><link>/node/201</link><ozb:meta votes-pos="-4" votes-neg="x" comment-count="" expiry="not-a-date" /><ozb:title-msg type="expired">A &amp; B</ozb:title-msg></item>`;
     expect(parseDealsFeed(xml)).toEqual([
@@ -87,6 +103,7 @@ describe("parseDealsFeed", () => {
         expiresAt: null,
         expiredFlag: true,
         titleNote: "A & B",
+        imageUrl: null,
       },
     ]);
   });

@@ -57,6 +57,7 @@ export const BOT_COMMANDS: Array<{ command: string; description: string }> = [
   { command: "unavoid", description: "Remove an added avoid" },
   { command: "prefs", description: "Show added preferences and muted stores" },
   { command: "feedback", description: "Show your latest thumbs up/down/mute feedback" },
+  { command: "profile", description: "Show your learned profile and how to tweak it" },
   { command: "limit", description: "Show or set the daily alert cap, e.g. /limit 10" },
   { command: "mute", description: "Mute a store forever, or temporarily e.g. /mute Store 7d" },
   { command: "unmute", description: "Allow a muted store again" },
@@ -118,6 +119,7 @@ export const HELP_TEXT = [
   "/unwant <text> or /unavoid <text> — remove an added preference",
   "/prefs — show added preferences and muted stores",
   "/feedback — show your latest 👍 / 👎 / 🔕 feedback",
+  "/profile — show your learned profile and tweak it on the fly",
   "/limit [1-50|reset] — show or change the daily alert cap",
   "/clear — reset learned data (send /clear confirm)",
   "/mute <store> [7d] — never alert deals from this store (optional duration: m/h/d/w)",
@@ -131,6 +133,96 @@ export const HELP_TEXT = [
   "On each alert tap 👍 More like this, 👎 Not for me, or 🔕 Mute <store>.",
   "Those taps become examples in future classifications; mutes skip AI entirely.",
 ].join("\n");
+
+function learningPhaseStatus(s: Record<string, unknown>, config: AppConfig, now: number): string {
+  const rawStarted = s.learning_started_at;
+  const startedAt =
+    rawStarted === null || rawStarted === undefined || rawStarted === ""
+      ? null
+      : Number(rawStarted);
+  const feedbackTotal = Number(s.feedback_total ?? 0);
+  const feedbackLikes = Number(s.feedback_likes ?? 0);
+  const phaseInfo = learningPhaseInfo(
+    startedAt !== null && Number.isFinite(startedAt) ? startedAt : null,
+    config.learningPhaseDays,
+    now,
+    { total: feedbackTotal, likes: feedbackLikes },
+  );
+  const completion = parseLearningCompletion(
+    typeof s.learning_completed === "string" ? s.learning_completed : null,
+  );
+  const phase =
+    completion && completion.startedAt === startedAt
+      ? { ...phaseInfo, active: false, exitReason: completion.reason }
+      : phaseInfo;
+  if (phase.active && phase.endsAt !== null) {
+    return `Learning phase: day ${phase.day} of ${config.learningPhaseDays} (ends ${localParts(phase.endsAt, config.timeZone).dateKey}) · feedback ${feedbackTotal}/${LEARNING_FEEDBACK_TARGET} · likes ${feedbackLikes}/${LEARNING_LIKE_TARGET}`;
+  }
+  if (startedAt !== null && config.learningPhaseDays > 0) {
+    const reason =
+      phase.exitReason === "feedback"
+        ? `${LEARNING_FEEDBACK_TARGET} feedback / ${LEARNING_LIKE_TARGET} likes`
+        : "time limit";
+    return `Learning phase: complete (${reason})`;
+  }
+  return "Learning phase: off";
+}
+
+function profileList(items: string[], max = 8, maxLen = 100): string {
+  if (items.length === 0) return "(none)";
+  const shown = items.slice(0, max).map((item) => truncate(item, maxLen));
+  return shown.join("; ") + (items.length > max ? ` … +${items.length - max} more` : "");
+}
+
+function formatProfile(
+  config: AppConfig,
+  inputs: Awaited<ReturnType<Repo["loadClassifierInputs"]>>,
+  mutes: Array<{ merchant: string; expires_at: number | null }>,
+  stats: Record<string, unknown>,
+  now: number,
+): string {
+  const lines = ["Your profile"];
+  if (config.profile.about.trim())
+    lines.push(`About: ${truncate(config.profile.about.trim(), 300)}`);
+  const baseWants = [...config.profile.want];
+  const baseAvoids = [...config.profile.avoid];
+  if (baseWants.length > 0) lines.push(`Base wants: ${profileList(baseWants)}`);
+  if (baseAvoids.length > 0) lines.push(`Base avoids: ${profileList(baseAvoids)}`);
+  lines.push(
+    `Added wants: ${profileList(inputs.want)}`,
+    `Added avoids: ${profileList(inputs.avoid)}`,
+  );
+  if (mutes.length > 0) {
+    const names = mutes.map((m) =>
+      m.expires_at ? `${m.merchant} (until ${formatUtc(m.expires_at)})` : m.merchant,
+    );
+    lines.push(`Muted stores: ${profileList(names)}`);
+  } else {
+    lines.push("Muted stores: (none)");
+  }
+
+  const learned = inputs.learned;
+  const feedbackTotal = Number(stats.feedback_total ?? 0);
+  lines.push(
+    "",
+    `Inferred from feedback (${feedbackTotal} reaction${feedbackTotal === 1 ? "" : "s"}, ${Number(stats.feedback_likes ?? 0)} likes):`,
+  );
+  if (feedbackTotal === 0) {
+    lines.push("No feedback yet — tap 👍 / 👎 on alerts or use /want and /avoid.");
+  } else {
+    lines.push(`Liked deals: ${profileList(learned.likedExamples, 3, 100)}`);
+    lines.push(`Disliked deals: ${profileList(learned.dislikedExamples, 3, 100)}`);
+    if (learned.notes.length > 0) {
+      lines.push("Learned notes:");
+      for (const note of learned.notes.slice(0, 5)) lines.push(`• ${truncate(note, 160)}`);
+    }
+  }
+  lines.push("", learningPhaseStatus(stats, config, now));
+  lines.push(
+    "Tweak on the fly: /want <text> · /avoid <text> · /unwant <text> · /unavoid <text> · /mute <store> [7d] · /unmute <store> · /clear confirm",
+  );
+  return lines.join("\n");
+}
 
 function formatStats(
   s: Record<string, unknown>,
@@ -169,41 +261,7 @@ function formatStats(
       .join(" · ");
     lines.push(`Feedback by category: ${parts}`);
   }
-  if (config) {
-    const rawStarted = s.learning_started_at;
-    const startedAt =
-      rawStarted === null || rawStarted === undefined || rawStarted === ""
-        ? null
-        : Number(rawStarted);
-    const feedbackTotal = Number(s.feedback_total ?? 0);
-    const feedbackLikes = Number(s.feedback_likes ?? 0);
-    const phaseInfo = learningPhaseInfo(
-      startedAt !== null && Number.isFinite(startedAt) ? startedAt : null,
-      config.learningPhaseDays,
-      now,
-      { total: feedbackTotal, likes: feedbackLikes },
-    );
-    const completion = parseLearningCompletion(
-      typeof s.learning_completed === "string" ? s.learning_completed : null,
-    );
-    const phase =
-      completion && completion.startedAt === startedAt
-        ? { ...phaseInfo, active: false, exitReason: completion.reason }
-        : phaseInfo;
-    if (phase.active && phase.endsAt !== null) {
-      lines.push(
-        `Learning phase: day ${phase.day} of ${config.learningPhaseDays} (ends ${localParts(phase.endsAt, config.timeZone).dateKey}) · feedback ${feedbackTotal}/${LEARNING_FEEDBACK_TARGET} · likes ${feedbackLikes}/${LEARNING_LIKE_TARGET}`,
-      );
-    } else if (startedAt !== null && config.learningPhaseDays > 0) {
-      const reason =
-        phase.exitReason === "feedback"
-          ? `${LEARNING_FEEDBACK_TARGET} feedback / ${LEARNING_LIKE_TARGET} likes`
-          : "time limit";
-      lines.push(`Learning phase: complete (${reason})`);
-    } else {
-      lines.push("Learning phase: off");
-    }
-  }
+  if (config) lines.push(learningPhaseStatus(s, config, now));
   return lines.join("\n");
 }
 
@@ -467,6 +525,15 @@ async function handleCommand(update: TelegramUpdate, ctx: BotContext): Promise<s
       reply = removed
         ? `Cleared price history for the product of #${nodeId}.`
         : `No price history found for the product of #${nodeId}.`;
+      break;
+    }
+    case "profile": {
+      const [stats, inputs, mutes] = await Promise.all([
+        ctx.repo.stats(ctx.now),
+        ctx.repo.loadClassifierInputs(ctx.now),
+        ctx.repo.listMutes(ctx.now),
+      ]);
+      reply = formatProfile(ctx.config, inputs, mutes, stats, ctx.now);
       break;
     }
     case "limit": {

@@ -150,6 +150,19 @@ export function webhookSecretMatches(headerValue: string | null, expected: strin
   return safeEqual(headerValue, expected);
 }
 
+function isAllowedImageUrl(value: string | null | undefined): value is string {
+  if (!value) return false;
+  try {
+    const url = new URL(value);
+    return url.protocol === "https:" && url.hostname === "files.ozbargain.com.au";
+  } catch {
+    return false;
+  }
+}
+
+const MAX_PHOTO_CAPTION = 1024;
+const IGNORABLE_EDIT_ERROR = /message is not modified|message to edit not found|can't be edited/i;
+
 export interface TelegramClientOptions {
   fetchImpl?: typeof fetch;
   timeoutMs?: number;
@@ -205,6 +218,22 @@ export class TelegramClient {
     chatId: string,
     opts: AlertRenderOptions = {},
   ): Promise<number> {
+    const caption = formatAlertHtml(ctx, opts);
+    if (isAllowedImageUrl(ctx.imageUrl) && caption.length <= MAX_PHOTO_CAPTION) {
+      try {
+        const result = await this.call("sendPhoto", {
+          chat_id: chatId,
+          photo: ctx.imageUrl,
+          caption,
+          parse_mode: "HTML",
+          reply_markup: buildAlertKeyboard(ctx),
+        });
+        const messageId = (result as { message_id?: unknown } | null)?.message_id;
+        return typeof messageId === "number" ? messageId : 0;
+      } catch {
+        // Image fetch/send can fail on Telegram's side; never drop the alert.
+      }
+    }
     const result = await this.call("sendMessage", buildAlertPayload(ctx, chatId, opts));
     const messageId = (result as { message_id?: unknown } | null)?.message_id;
     return typeof messageId === "number" ? messageId : 0;
@@ -255,21 +284,39 @@ export class TelegramClient {
     ctx: AlertContext,
     footer: string,
   ): Promise<void> {
-    try {
-      await this.call("editMessageText", {
+    const text = formatAlertHtml(ctx) + footer;
+    const editText = () =>
+      this.call("editMessageText", {
         chat_id: chatId,
         message_id: messageId,
-        text: formatAlertHtml(ctx) + footer,
+        text,
         parse_mode: "HTML",
         disable_web_page_preview: true,
         reply_markup: { inline_keyboard: [] },
       });
-    } catch (err) {
-      // Editing is cosmetic: the feedback is already saved. Ignore "not modified" and
-      // old-message edit failures, but surface anything unexpected.
-      const message = err instanceof Error ? err.message : String(err);
-      if (/message is not modified|message to edit not found|can't be edited/i.test(message))
+    const editCaption = () =>
+      this.call("editMessageCaption", {
+        chat_id: chatId,
+        message_id: messageId,
+        caption: text,
+        parse_mode: "HTML",
+        reply_markup: { inline_keyboard: [] },
+      });
+    if (isAllowedImageUrl(ctx.imageUrl)) {
+      try {
+        await editCaption();
         return;
+      } catch (err) {
+        const message = err instanceof Error ? err.message : String(err);
+        if (IGNORABLE_EDIT_ERROR.test(message)) return;
+      }
+    }
+    try {
+      await editText();
+    } catch (err) {
+      // Editing is cosmetic: the feedback is already saved.
+      const message = err instanceof Error ? err.message : String(err);
+      if (IGNORABLE_EDIT_ERROR.test(message)) return;
       throw err;
     }
   }
