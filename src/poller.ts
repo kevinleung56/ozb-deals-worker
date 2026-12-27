@@ -1,6 +1,6 @@
 /**
  * Durable Object that self-schedules an alarm to run the pipeline every
- * POLL_INTERVAL_SECONDS (default 20 s), cutting alert latency well below the
+ * POLL_INTERVAL_SECONDS (default 10 s), cutting alert latency well below the
  * 1-minute cron minimum while staying inside Workers Free limits.
  */
 import { loadConfig } from "./config";

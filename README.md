@@ -45,7 +45,7 @@ when an alert is classified, one daily-budget lookup when unclassified deals exi
 with no base profile. Raising both limits together can push a cycle over 50; the unit tests assert the default ceiling
 stays under budget.
 
-**Latency:** the Durable Object alarm polls every `POLL_INTERVAL_SECONDS` (default 20 s, min 10, max 60), so a new
+**Latency:** the Durable Object alarm polls every `POLL_INTERVAL_SECONDS` (default 10 s, min 10, max 60), so a new
 deal is typically classified and pushed within ~20–25 s of appearing. A cycle that starts late or overlaps is skipped by
 the D1 lock (`cycle_lock`), and the 1-minute cron watchdog re-arms the alarm if it ever goes missing. Adjust the cadence
 with the `POLL_INTERVAL_SECONDS` var. Manage polling with `GET /admin/poller` (status) and
@@ -259,7 +259,7 @@ Edit the `worker.env` bindings in `cloudflare.config.ts` (re-deploy with `npx cf
 | `MAX_CLASSIFY_PER_DAY` | `300` | UTC-day cap on successful AI classifications (~7.5k of the 10k free neurons; 0 disables, max 10,000) |
 | `MAX_NOTIFY_PER_CYCLE` | `8` | Per-minute Telegram send guard (min 1, max 25) |
 | `MAX_PUSH_ATTEMPTS` | `3` | Failed Telegram sends retry with 60 s → 120 s → … backoff |
-| `POLL_INTERVAL_SECONDS` | `20` | Durable Object alarm cadence (min 10, max 60); each alarm runs a full cycle |
+| `POLL_INTERVAL_SECONDS` | `10` | Durable Object alarm cadence (min 10, max 60); each alarm runs a full cycle |
 | `LIVE_URL` | OzBargain `/api/live` | The code appends/overwrites `last=<unix_ts>` |
 | `PROFILE_ABOUT`, `PROFILE_WANT`, `PROFILE_AVOID` | unset (blank) | Optional base profile seed; `WANT`/`AVOID` are `;` or newline separated. Leave unset to learn only from Telegram signals |
 | `DRY_RUN` | unset | `true` = classify and count alerts but never send/queue pushes (set as a secret or var) |

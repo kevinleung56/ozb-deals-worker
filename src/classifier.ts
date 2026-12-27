@@ -107,7 +107,7 @@ export function buildClassifierMessages(
 
   const categories = CATEGORIES.map((c) => `${c.name} (${c.description})`).join("; ");
   const antiSpam =
-    "a non-deal, a gift-card/finance/insurance/credit-card promotion, a competition, an ad, or otherwise irrelevant";
+    "a non-deal, a pure cashback/points/loyalty promotion with no concrete product price, a store-wide spend-threshold coupon, a gift-card/finance/insurance/credit-card promotion, a competition, an ad, or otherwise irrelevant";
   const instructions = options.learningMode
     ? [
         "Onboarding phase: the shopper is still building their taste profile and wants plenty of candidates to rate. Use any profile and feedback below when present, but lean permissive.",

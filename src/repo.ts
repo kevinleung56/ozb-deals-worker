@@ -131,6 +131,18 @@ function rowsOf<T>(result: D1Result<T> | undefined): T[] {
   return result?.results ?? [];
 }
 
+function reasonFromRaw(raw: unknown): string | null {
+  if (typeof raw !== "string" || raw.trim() === "") return null;
+  try {
+    const parsed = JSON.parse(raw) as { reason?: unknown };
+    if (typeof parsed?.reason !== "string") return null;
+    const reason = parsed.reason.replace(/\s+/g, " ").trim();
+    return reason ? reason.slice(0, 200) : null;
+  } catch {
+    return null;
+  }
+}
+
 export interface CycleStartState {
   unclassified: boolean;
   maybeDue: boolean;
@@ -1136,13 +1148,18 @@ export class Repo {
                 COALESCE(d.expired, 0) AS expired, m.expires_at AS expires_at,
                 d.title AS title, d.permalink AS permalink, d.merchant AS merchant, d.posted_ts AS posted_ts,
                 c.verdict AS verdict, c.verdict_confidence AS verdict_confidence,
-                c.category AS category, c.match_score AS match_score
+                c.category AS category, c.match_score AS match_score, c.raw AS raw
          FROM notifications n
          LEFT JOIN deals d ON d.node_id = n.node_id
          LEFT JOIN classifications c ON c.node_id = n.node_id
          LEFT JOIN deal_meta m ON m.node_id = n.node_id
          WHERE n.status = 'pending' AND n.next_attempt_ts <= ?
-         ORDER BY n.created_at ASC, n.node_id ASC
+         ORDER BY
+           CASE COALESCE(c.verdict, '') WHEN 'alert' THEN 0 ELSE 1 END ASC,
+           COALESCE(c.match_score, 0) DESC,
+           COALESCE(c.verdict_confidence, 0) DESC,
+           n.created_at ASC,
+           n.node_id ASC
          LIMIT ?`,
       )
       .bind(now, limit)
@@ -1160,6 +1177,7 @@ export class Repo {
         verdict_confidence: number | null;
         category: string | null;
         match_score: number | null;
+        raw: string | null;
       }>();
     return rowsOf(res).map((row) => {
       let extra: Partial<AlertContext> = {};
@@ -1189,6 +1207,7 @@ export class Repo {
               category: row.category ?? "",
               matchScore: Number(row.match_score ?? 0),
               postedTs: row.posted_ts ?? null,
+              reason: reasonFromRaw(row.raw),
               ...extra,
             }
           : null;
@@ -1217,7 +1236,7 @@ export class Repo {
     const row = await this.db
       .prepare(
         `SELECT d.node_id, d.title, d.permalink, d.merchant, d.posted_ts,
-                c.verdict, c.verdict_confidence, c.category, c.match_score,
+                c.verdict, c.verdict_confidence, c.category, c.match_score, c.raw AS raw,
                 n.alert_context AS alert_context
          FROM deals d
          JOIN classifications c ON c.node_id = d.node_id
@@ -1235,6 +1254,7 @@ export class Repo {
         verdict_confidence: number;
         category: string;
         match_score: number;
+        raw: string | null;
         alert_context: string | null;
       }>();
     if (!row) return null;
@@ -1263,6 +1283,7 @@ export class Repo {
       category: row.category ?? "",
       matchScore: Number(row.match_score ?? 0),
       postedTs: row.posted_ts ?? null,
+      reason: reasonFromRaw(row.raw),
       ...extra,
     };
   }

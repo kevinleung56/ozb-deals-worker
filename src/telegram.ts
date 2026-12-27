@@ -26,6 +26,8 @@ export interface AlertRenderOptions {
 export function formatAlertHtml(ctx: AlertContext, opts: AlertRenderOptions = {}): string {
   const lines = [`<b>${htmlEscape(ctx.title)}</b>`, "", htmlEscape(alertSummaryLine(ctx))];
   if (ctx.category) lines.push(htmlEscape(`Category: ${ctx.category}`));
+  const reason = (ctx.reason ?? "").replace(/\s+/g, " ").trim();
+  if (reason) lines.push(`<i>Why: ${htmlEscape(truncate(reason, 160))}</i>`);
   if (ctx.discovery) lines.push(htmlEscape(discoveryLine(ctx.discovery)));
   if (ctx.community) {
     const c = ctx.community;

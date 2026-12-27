@@ -193,8 +193,8 @@ export function loadConfig(env: Env): AppConfig {
     maxNotifyPerCycle: clamp(Math.floor(num(env.MAX_NOTIFY_PER_CYCLE, 8)), 1, 25),
     maxPushAttempts: Math.max(1, Math.floor(num(env.MAX_PUSH_ATTEMPTS, 3))),
     // Durable Object alarm cadence. Free plan: 100k DO requests/day (alarms
-    // included), so 20 s = 4,320 alarms/day leaves plenty of room; min 10 s.
-    pollIntervalSeconds: clamp(Math.floor(num(env.POLL_INTERVAL_SECONDS, 20)), 10, 60),
+    // included), so 10 s = 8,640 alarms/day still leaves plenty of room; min 10 s.
+    pollIntervalSeconds: clamp(Math.floor(num(env.POLL_INTERVAL_SECONDS, 10)), 10, 60),
     cycleLockSeconds: 55,
     profile: {
       about: env.PROFILE_ABOUT?.trim() || DEFAULT_PROFILE.about,

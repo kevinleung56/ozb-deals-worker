@@ -30,6 +30,16 @@ describe("alert HTML", () => {
     expect(buildAlertPayload(ctx, "12345").text).not.toContain("Onboarding");
   });
 
+  it("includes an escaped one-line reason when present", () => {
+    const html = formatAlertHtml({
+      ...ctx,
+      reason: "Clear match <script> & strong value",
+    });
+    expect(html).toContain("Why: Clear match &lt;script&gt; &amp; strong value");
+    expect(html).not.toContain("<script>");
+    expect(formatAlertHtml(ctx)).not.toContain("Why:");
+  });
+
   it("renders community-hot discovery labels", () => {
     const hot = formatAlertHtml({
       ...ctx,

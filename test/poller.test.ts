@@ -100,8 +100,8 @@ afterEach(() => {
 });
 
 describe("poller config", () => {
-  it("defaults POLL_INTERVAL_SECONDS to 20 and accepts overrides within 10-60", () => {
-    expect(loadConfig({} as Env).pollIntervalSeconds).toBe(20);
+  it("defaults POLL_INTERVAL_SECONDS to 10 and accepts overrides within 10-60", () => {
+    expect(loadConfig({} as Env).pollIntervalSeconds).toBe(10);
     expect(loadConfig({ POLL_INTERVAL_SECONDS: "30" } as Env).pollIntervalSeconds).toBe(30);
     expect(loadConfig({ POLL_INTERVAL_SECONDS: "1" } as Env).pollIntervalSeconds).toBe(10);
     expect(loadConfig({ POLL_INTERVAL_SECONDS: "999" } as Env).pollIntervalSeconds).toBe(60);

@@ -2326,6 +2326,36 @@ describe("audit regression fixes", () => {
 });
 
 describe("audit regression fixes 2", () => {
+  it("sends alerts ahead of low-match maybe notifications when the daily cap is tight", async () => {
+    const { repo, env } = setup();
+    const now = 1_800_000_000;
+    await repo.upsertLiveDeal(liveRecord(9891, "Random biscuits $3 @ Coles", now - 200), now - 200);
+    await repo.saveClassification(9891, okResult("maybe", 0.8, 1, "groceries") as never, now - 190);
+    await repo.upsertLiveDeal(
+      liveRecord(9892, "Samsung 990 Pro 2TB SSD $149 @ Amazon AU", now - 180),
+      now - 180,
+    );
+    await repo.saveClassification(
+      9892,
+      okResult("alert", 0.9, 4, "electronics") as never,
+      now - 170,
+    );
+    await repo.enqueueNotification(9891, now - 100, null);
+    await repo.enqueueNotification(9892, now - 50, null);
+    const { impl } = feedFetch({ timestamp: now - 5, records: [] });
+    const telegram = new FakeTelegram();
+    const config = makeConfig({
+      learningPhaseDays: 0,
+      rssUrl: "",
+      maxPushesPerDay: 1,
+      quietHoursStart: null,
+      quietHoursEnd: null,
+    });
+    const summary = await runCycle(env, now, depsWith(impl, alwaysAlertAi, telegram, config));
+    expect(summary).toMatchObject({ notifications_sent: 1, notifications_suppressed: 1 });
+    expect(telegram.sentAlerts.map((s) => s.ctx.nodeId)).toEqual([9892]);
+  });
+
   it("suppresses pending notifications when the store is muted before delivery", async () => {
     const { db, repo, env } = setup();
     const now = 1_800_000_000;

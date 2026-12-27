@@ -67,7 +67,7 @@ export default defineConfig({
       MAX_CLASSIFY_PER_DAY: bindings.text("300"),
       MAX_NOTIFY_PER_CYCLE: bindings.text("8"),
       MAX_PUSH_ATTEMPTS: bindings.text("3"),
-      POLL_INTERVAL_SECONDS: bindings.text("20"),
+      POLL_INTERVAL_SECONDS: bindings.text("10"),
       LIVE_URL: bindings.text(
         "https://www.ozbargain.com.au/api/live?disable=comments%2Cvotes%2Cwiki&types=Forum%2CComp%2CAd",
       ),

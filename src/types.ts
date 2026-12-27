@@ -137,6 +137,8 @@ export interface AlertContext {
   category: string;
   matchScore: number;
   postedTs: number | null;
+  /** Short model explanation from the classification (untrusted text, escaped before display). */
+  reason?: string | null;
   community?: {
     votesUp: number;
     votesDown: number;

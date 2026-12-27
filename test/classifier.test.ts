@@ -62,6 +62,7 @@ describe("classifier prompt", () => {
     expect(user).not.toContain("Avoids:");
     expect(user).not.toContain("Onboarding phase");
     expect(user).toContain("gift-card/finance/insurance/credit-card promotion");
+    expect(user).toContain("cashback/points/loyalty");
   });
 
   it("switches to high-recall onboarding instructions during the learning phase", () => {
