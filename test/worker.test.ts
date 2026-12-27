@@ -681,6 +681,45 @@ describe("scheduled heartbeat and poller admin", () => {
     expect(calls).toHaveLength(1);
   });
 
+  it("includes the last RSS metadata error in the cron health alert", async () => {
+    const db = new MemoryD1();
+    const repo = new Repo(db.asD1());
+    await repo.setKV("meta_failure_count", "5");
+    await repo.setKV("meta_last_error", "RSS returned HTTP 503");
+    const { namespace } = fakePollerNamespace(
+      [],
+      () =>
+        new Response(JSON.stringify({ enabled: true, interval_seconds: 20, alarm_at: 123 }), {
+          status: 200,
+          headers: { "content-type": "application/json" },
+        }),
+    );
+    const env = makeEnv(db, { POLLER: namespace });
+    const calls: Array<{ url: string; body: Record<string, unknown> }> = [];
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+        calls.push({
+          url: String(input),
+          body: JSON.parse(String(init?.body ?? "{}")) as Record<string, unknown>,
+        });
+        return new Response(JSON.stringify({ ok: true, result: { message_id: 1 } }), {
+          status: 200,
+          headers: { "content-type": "application/json" },
+        });
+      }),
+    );
+    const now = 1_800_000_000;
+    const { ctx, flush } = waitUntilContext();
+    await worker.scheduled!(scheduledController(now * 1000), env, ctx);
+    await flush();
+
+    expect(calls).toHaveLength(1);
+    expect(String(calls[0].body.text)).toContain(
+      "⚠️ ozb-deals: RSS metadata refresh failed 5 times in a row: RSS returned HTTP 503",
+    );
+  });
+
   it("auto-registers a missing Telegram webhook on the cron heartbeat", async () => {
     const db = new MemoryD1();
     const poller = fakePollerNamespace(

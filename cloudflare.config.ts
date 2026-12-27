@@ -13,6 +13,14 @@ export default defineConfig({
     compatibilityDate: "2026-12-23",
     entrypoint: "src/index.ts",
     workersDev: true,
+    observability: {
+      enabled: true,
+      logs: {
+        enabled: true,
+        invocationLogs: true,
+        persist: true,
+      },
+    },
     triggers: [
       triggers.scheduled({
         schedule: "* * * * *",

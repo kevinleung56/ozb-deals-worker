@@ -67,9 +67,11 @@ async function storedHealthProblems(env: Env, now: number): Promise<HealthProble
     const repo = new Repo(env.DB);
     const metaFails = (await repo.getIntKV("meta_failure_count")) ?? 0;
     if (metaFails >= 3) {
+      const lastError = (await repo.getKV("meta_last_error")) ?? "";
+      const detail = lastError ? `: ${lastError.slice(0, 180)}` : "";
       problems.push({
         key: "meta_fetch_failed",
-        message: `RSS metadata refresh failed ${metaFails} times in a row`,
+        message: `RSS metadata refresh failed ${metaFails} times in a row${detail}`,
       });
     }
     const checks: Array<[string, string, string]> = [

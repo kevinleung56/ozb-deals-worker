@@ -281,7 +281,8 @@ cycle:
    skip with `feed: "locked"` and cannot double-send while a normal cycle spends one subrequest on lock + KV reads +
    queue presence. Idle stages are skipped from those probes, so an idle cycle only touches D1 for the start batch and
    lock release. The lock is released at the end; 55 s is the crash-recovery TTL. `live_last_ts` is only written when
-   the feed cursor actually moves, and `meta_failure_count` is only reset when it was non-zero.
+   the feed cursor actually moves, and `meta_failure_count` is only reset when it was non-zero (on any successful RSS
+   feed check, including `304 Not Modified`).
 2. Fetches `LIVE_URL?last=<live_last_ts>` (first run uses `now - INITIAL_LOOKBACK_SECONDS`) and upserts `type=Deal`,
    `action=Post` records into `deals` in one D1 batch. Existing rows are left untouched.
 3. For up to `MAX_CLASSIFY_PER_CYCLE` unclassified deals, after checking the UTC-day budget (`MAX_CLASSIFY_PER_DAY`
@@ -321,7 +322,9 @@ cycle:
   `META_REFRESH_MIN_SECONDS` (60 s) and stops once the deal gets a notification or leaves the window. Rows are only
   written when a value actually changed; unchanged rows refresh `fetched_at` on a heartbeat at half
   `META_MAX_AGE_SECONDS` so they stay fresh without 30 row writes every minute. Only changed feeds are parsed; failures
-  are logged and never block alerts. Missing expiry is stored as `NULL` (unknown).
+  are logged (with the error saved in `kv.meta_last_error`) and never block alerts. Any successful feed check,
+  including `304 Not Modified`, resets `kv.meta_failure_count`; a failed fetch increments it and records
+  `kv.meta_last_failure_at`. Missing expiry is stored as `NULL` (unknown).
 - **Community-hot discovery lane:** `src/discovery.ts` evaluates hot candidates after classification and records
   queued/suppressed notifications with the same duplicate, new-low price gate, quiet-hours and daily-cap rules as
   normal alerts. Queued alerts include a `discovery` block in `notifications.alert_context`, rendered as a
@@ -358,8 +361,9 @@ cycle:
   line when applicable; each alert has a `❓ Why?` button (shows verdict/confidence/reason toast) and `/why <nodeId>`
   shows price history plus alert status/suppression reason.
 - **Health/stats:** `/admin/stats` includes `deal_meta` total/fresh/expired, `product_prices` total, price-gated
-  suppressions and pending maybe-rechecks. Health alerts also fire on repeated RSS metadata failures, digest failures
-  and retention failures (stored in KV, checked by the cron heartbeat). The heartbeat records `last_heartbeat_at`;
+  suppressions and pending maybe-rechecks. Health alerts also fire on repeated RSS metadata failures (including the
+  saved `meta_last_error` detail), digest failures and retention failures (stored in KV, checked by the cron
+  heartbeat). The heartbeat records `last_heartbeat_at`;
   `GET /health/deep` returns 200 while the heartbeat is fresh (≤5 min) and 503 otherwise, suitable for a free external
   uptime monitor. `/stats` in Telegram also shows feedback breakdown by category.
 - **Pipeline architecture:** classification/metadata/price-gate/maybe-recheck logic is split into focused modules
@@ -372,7 +376,9 @@ cycle:
   deploys with `npx cf deploy --prebuilt` using repository secrets `CLOUDFLARE_API_TOKEN` and
   `CLOUDFLARE_ACCOUNT_ID`. Add those secrets in GitHub before dispatching; manual `npx cf deploy` still works.
 
-Every cycle logs one JSON summary (visible with `npx cf observability tail --worker ozb-deals`, or `npm run tail`) such as
+Every cycle logs one JSON summary (visible live with `npx cf observability tail --worker ozb-deals`, or `npm run tail`;
+Workers Logs are enabled with persistence in `cloudflare.config.ts` so recent logs are also queryable in Workers
+Observability) such as
 `{"msg":"cycle complete","source":"poller","feed":"ok","new_deals":3,"classified":3,"alerts_queued":1,"duplicates_suppressed":0,...,"notifications_sent":1}`.
 
 ### Health monitoring and self-healing

@@ -15,6 +15,13 @@ function errorMessage(err: unknown): string {
   return err instanceof Error ? err.message : String(err);
 }
 
+/** Reset the consecutive-failure streak while avoiding a redundant KV write. */
+async function clearFailureCount(repo: Repo): Promise<void> {
+  if (((await repo.getIntKV("meta_failure_count")) ?? 0) !== 0) {
+    await repo.setKV("meta_failure_count", "0");
+  }
+}
+
 /**
  * Fetch and upsert RSS metadata when needed. Returns true when any cached
  * metadata row was inserted or changed, so callers know discovery inputs moved.
@@ -60,26 +67,31 @@ export async function refreshDealMetadata(
         checkedAt: now,
       }),
     );
-    if (res.notModified || res.metas.length === 0) return false;
+    if (res.notModified || res.metas.length === 0) {
+      // A 304 or an unchanged empty feed still proves the upstream feed is
+      // reachable, so it ends any consecutive-failure streak.
+      await clearFailureCount(repo);
+      return false;
+    }
     // Refresh fetched_at at least halfway through its useful lifetime so rows
     // with unchanged votes/comments remain fresh without a write every minute.
     const result = await repo.upsertDealMetadata(res.metas, now, {
       fetchedAtHeartbeatSeconds: Math.max(60, Math.floor(config.metaMaxAgeSeconds / 2)),
     });
-    if (((await repo.getIntKV("meta_failure_count")) ?? 0) !== 0) {
-      await repo.setKV("meta_failure_count", "0");
-    }
+    await clearFailureCount(repo);
     log("info", "deal metadata refreshed", {
       items: result.updated,
       expired: result.expired,
     });
     return result.updated > 0 || result.expired > 0;
   } catch (err) {
+    const message = errorMessage(err);
     const failures = (await repo.getIntKV("meta_failure_count")) ?? 0;
     await repo.setKV("meta_failure_count", String(failures + 1));
     await repo.setKV("meta_last_failure_at", String(now));
+    await repo.setKV("meta_last_error", message.slice(0, 300));
     log("warn", "deal metadata refresh failed", {
-      error: errorMessage(err),
+      error: message,
       consecutive_failures: failures + 1,
     });
     return false;
