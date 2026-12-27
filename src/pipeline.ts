@@ -12,7 +12,7 @@ import {
   parseLearningCompletion,
   type LearningPhase,
 } from "./learning";
-import { isQuietTime } from "./schedule";
+import { isQuietTime, localParts } from "./schedule";
 import { priceCents, productKey } from "./pricing";
 import type { CommunityContext } from "./rss";
 import { refreshDealMetadata } from "./meta-sync";
@@ -21,7 +21,7 @@ import { priceGateAllows } from "./price-gate";
 import { Repo, type CachedVerdict, type ProductPrice } from "./repo";
 import { TelegramClient } from "./telegram";
 import type { ClassificationResult, CycleSummary, DealRow, Env } from "./types";
-import { extractMerchant, merchantKey } from "./util";
+import { extractMerchant, htmlEscape, merchantKey, truncate } from "./util";
 import { findCachedVerdict } from "./verdict-cache";
 
 export type LogLevel = "info" | "warn" | "error";
@@ -113,8 +113,11 @@ async function resolveLearningPhase(
   config: AppConfig,
   now: number,
   feedback: { total: number; likes: number } = { total: 0, likes: 0 },
-): Promise<LearningPhase> {
-  if (config.learningPhaseDays <= 0) return learningPhaseInfo(null, 0, now);
+): Promise<{ phase: LearningPhase; completedNow: boolean }> {
+  if (config.learningPhaseDays <= 0) {
+    const phase = learningPhaseInfo(null, 0, now, feedback);
+    return { phase, completedNow: false };
+  }
   let startedAt = await repo.getIntKV("learning_started_at");
   if (startedAt === null) {
     startedAt = now;
@@ -123,15 +126,50 @@ async function resolveLearningPhase(
   const completion = parseLearningCompletion(await repo.getKV("learning_completed"));
   const phase = learningPhaseInfo(startedAt, config.learningPhaseDays, now, feedback);
   if (completion && completion.startedAt === startedAt) {
-    return { ...phase, active: false, exitReason: completion.reason };
+    return {
+      phase: { ...phase, active: false, exitReason: completion.reason },
+      completedNow: false,
+    };
   }
+  let completedNow = false;
   if (!phase.active && phase.exitReason && phase.startedAt !== null) {
     await repo.setKV(
       "learning_completed",
       JSON.stringify({ startedAt: phase.startedAt, reason: phase.exitReason }),
     );
+    completedNow = true;
   }
-  return phase;
+  return { phase, completedNow };
+}
+
+async function announceLearningComplete(
+  env: Env,
+  config: AppConfig,
+  deps: PipelineDeps,
+  phase: LearningPhase,
+  log: Logger,
+): Promise<void> {
+  if (!config.telegramBotToken || !config.telegramChatId) return;
+  if (config.dryRun) {
+    log("info", "dry run: would announce learning phase completion");
+    return;
+  }
+  const telegram =
+    deps.telegram ?? new TelegramClient(config.telegramBotToken, { fetchImpl: deps.fetchImpl });
+  const reason =
+    phase.exitReason === "feedback"
+      ? "I have enough feedback to tune your alerts"
+      : "the learning time limit is up";
+  const message = [
+    "✅ Learning phase complete — " + reason + ".",
+    "You'll now get fewer, sharper maybe alerts.",
+    "Use /profile to review your inferred taste or /limit to tune volume.",
+  ].join("\n");
+  try {
+    await telegram.sendText(config.telegramChatId, message);
+  } catch (err) {
+    log("warn", "learning completion notice failed", { error: errorMessage(err) });
+  }
 }
 
 export async function runCycle(
@@ -168,10 +206,11 @@ export async function runCycle(
   };
 
   try {
-    const learning = await resolveLearningPhase(repo, config, now, {
+    const { phase: learning, completedNow } = await resolveLearningPhase(repo, config, now, {
       total: state.feedbackTotal,
       likes: state.feedbackLikes,
     });
+    if (completedNow) await announceLearningComplete(env, config, deps, learning, log);
     await pollLive(env, repo, config, deps, now, summary, log);
     await renewLock();
     const metadataChanged = await refreshDealMetadata(
@@ -674,6 +713,17 @@ async function flushNotifications(
   }
   const pending = await repo.dueNotificationsWithContext(now, config.maxNotifyPerCycle);
   if (pending.length === 0) return;
+  let totalDue = pending.length;
+  let individual = pending;
+  let overflow: typeof pending = [];
+  if (pending.length >= config.maxNotifyPerCycle) {
+    totalDue = await repo.countPendingDueNotifications(now);
+    if (totalDue > pending.length) {
+      const all = await repo.dueNotificationsWithContext(now, 50);
+      individual = all.slice(0, config.maxNotifyPerCycle);
+      overflow = all.slice(config.maxNotifyPerCycle);
+    }
+  }
 
   const telegram =
     deps.telegram ??
@@ -702,7 +752,38 @@ async function flushNotifications(
   const sentCounts = await repo.countSentByVerdictSince(now - 86400);
   let sentTotal24h = sentCounts.total;
   let sentNonAlert24h = sentCounts.nonAlert;
-  for (const note of pending) {
+
+  const afterQuiet =
+    config.quietHoursStart !== null &&
+    config.quietHoursEnd !== null &&
+    config.quietHoursStart !== config.quietHoursEnd &&
+    !isQuietTime(now, config.timeZone, config.quietHoursStart, config.quietHoursEnd) &&
+    isQuietTime(now - 60, config.timeZone, config.quietHoursStart, config.quietHoursEnd);
+  let sentBurstHeader = false;
+  const sendHeader = async (text: string): Promise<void> => {
+    try {
+      await telegram.sendText(config.telegramChatId, text);
+      sentBurstHeader = true;
+    } catch (err) {
+      log("warn", "burst header failed", { error: errorMessage(err) });
+    }
+  };
+  if (overflow.length > 0 && totalDue >= 3) {
+    await sendHeader(
+      `☀️ Alert burst — ${totalDue} notifications waiting. Sending the top ${individual.length} and summarizing the rest below.`,
+    );
+  } else if (afterQuiet && totalDue >= 3) {
+    const dateKey = localParts(now, config.timeZone).dateKey;
+    const headerKey = "quiet_burst_header_date";
+    if ((await repo.getKV(headerKey)) !== dateKey) {
+      await sendHeader(
+        `☀️ Good morning — ${totalDue} alert${totalDue === 1 ? "" : "s"} waiting from quiet hours.`,
+      );
+      if (sentBurstHeader) await repo.setKV(headerKey, dateKey);
+    }
+  }
+
+  for (const note of individual) {
     await renewLock();
     const nodeId = note.nodeId;
     const attemptsSoFar = note.attempts;
@@ -771,6 +852,53 @@ async function flushNotifications(
           retry_in_s: delay,
           error: message,
         });
+      }
+    }
+  }
+
+  if (overflow.length > 0) {
+    const summaryItems: Array<{ nodeId: number; title: string; link: string }> = [];
+    for (const note of overflow) {
+      const nodeId = note.nodeId;
+      if (note.expired) {
+        await repo.markNotificationSuppressed(nodeId, "deal expired before delivery");
+        summary.notifications_suppressed += 1;
+        continue;
+      }
+      const ctx = note.ctx;
+      if (!ctx) {
+        await repo.markNotificationFailed(nodeId, note.attempts + 1, "missing alert context");
+        summary.notifications_failed += 1;
+        continue;
+      }
+      const merchant = (ctx.merchant || extractMerchant(ctx.title)).trim();
+      if (merchant && mutedKeys.has(merchantKey(merchant))) {
+        await repo.markNotificationSuppressed(nodeId, "store muted before delivery");
+        summary.notifications_suppressed += 1;
+        continue;
+      }
+      summaryItems.push({
+        nodeId,
+        title: ctx.title,
+        link: ctx.permalink || `https://www.ozbargain.com.au/node/${nodeId}`,
+      });
+    }
+    if (summaryItems.length > 0) {
+      const lines = ["<b>More while you were away</b>"];
+      for (const item of summaryItems.slice(0, 20)) {
+        lines.push(
+          `• <a href="${htmlEscape(item.link)}">${htmlEscape(truncate(item.title, 90))}</a>`,
+        );
+      }
+      if (summaryItems.length > 20) lines.push(`…and ${summaryItems.length - 20} more`);
+      try {
+        await telegram.sendHtml(config.telegramChatId, lines.join("\n"));
+        for (const item of summaryItems) {
+          await repo.markNotificationSummarized(item.nodeId, now);
+        }
+        log("info", "burst overflow summarized", { count: summaryItems.length });
+      } catch (err) {
+        log("warn", "burst overflow summary failed", { error: errorMessage(err) });
       }
     }
   }

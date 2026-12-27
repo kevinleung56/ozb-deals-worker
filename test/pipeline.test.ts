@@ -2682,11 +2682,81 @@ describe("learning phase feedback exit and uncapped alerts", () => {
       records: [rawDeal(9921, "Samsung 990 Pro 2TB SSD $149 @ Amazon AU", now - 10)],
     });
     const { ai, prompts } = keywordAi();
-    await runCycle(
-      env,
-      now,
-      depsWith(impl, ai, new FakeTelegram(), makeConfig({ learningPhaseDays: 7 })),
-    );
+    const telegram = new FakeTelegram();
+    const config = makeConfig({ learningPhaseDays: 7 });
+    await runCycle(env, now, depsWith(impl, ai, telegram, config));
     expect(prompts[0]).not.toContain("Onboarding phase");
+    expect(telegram.texts.filter((t) => t.text.includes("Learning phase complete"))).toHaveLength(
+      1,
+    );
+
+    const nextFeed = feedFetch({ timestamp: now + 10, records: [] });
+    await runCycle(env, now + 60, depsWith(nextFeed.impl, ai, telegram, config));
+    expect(telegram.texts.filter((t) => t.text.includes("Learning phase complete"))).toHaveLength(
+      1,
+    );
+  });
+});
+
+describe("alert burst handling", () => {
+  function seedPendingAlerts(repo: Repo, now: number, count: number): Promise<void> {
+    return (async () => {
+      for (let i = 0; i < count; i++) {
+        const nodeId = 9950 + i;
+        await repo.upsertLiveDeal(
+          liveRecord(nodeId, `Samsung SSD ${nodeId} $${149 + i} @ Amazon AU`, now - 200),
+          now - 200,
+        );
+        await repo.saveClassification(
+          nodeId,
+          okResult("alert", 0.9, 4, "electronics") as never,
+          now - 190,
+        );
+        await repo.enqueueNotification(nodeId, now - 100 + i, null);
+      }
+    })();
+  }
+
+  it("sends a header and summarizes overflow notifications during a large burst", async () => {
+    const { db, repo, env } = setup();
+    const now = 1_800_000_000;
+    await seedPendingAlerts(repo, now, 6);
+    const { impl } = feedFetch({ timestamp: now - 5, records: [] });
+    const telegram = new FakeTelegram();
+    const config = makeConfig({
+      learningPhaseDays: 0,
+      rssUrl: "",
+      maxNotifyPerCycle: 2,
+      quietHoursStart: null,
+      quietHoursEnd: null,
+    });
+    const summary = await runCycle(env, now, depsWith(impl, alwaysAlertAi, telegram, config));
+    expect(summary).toMatchObject({ notifications_sent: 2, notifications_suppressed: 0 });
+    expect(telegram.texts.some((t) => t.text.includes("Alert burst — 6 notifications"))).toBe(true);
+    expect(telegram.texts.some((t) => t.text.includes("More while you were away"))).toBe(true);
+    const grouped = await db
+      .prepare("SELECT status, COUNT(*) AS n FROM notifications GROUP BY status ORDER BY status")
+      .all<{ status: string; n: number }>();
+    expect(grouped.results).toEqual([
+      { status: "sent", n: 2 },
+      { status: "summarized", n: 4 },
+    ]);
+  });
+
+  it("sends a morning header for a quiet-hours backlog", async () => {
+    const { repo, env } = setup();
+    const now = Date.UTC(2026, 11, 26, 20, 0, 0) / 1000; // 07:00 AEDT
+    await seedPendingAlerts(repo, now, 3);
+    const { impl } = feedFetch({ timestamp: now - 5, records: [] });
+    const telegram = new FakeTelegram();
+    const config = makeConfig({
+      learningPhaseDays: 0,
+      rssUrl: "",
+      quietHoursStart: 23,
+      quietHoursEnd: 7,
+    });
+    const summary = await runCycle(env, now, depsWith(impl, alwaysAlertAi, telegram, config));
+    expect(summary).toMatchObject({ notifications_sent: 3 });
+    expect(telegram.texts[0]?.text).toContain("Good morning — 3 alerts waiting from quiet hours");
   });
 });

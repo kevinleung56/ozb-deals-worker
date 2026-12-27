@@ -132,19 +132,23 @@ alert. Each alert looks like:
 
 > **Samsung 990 Pro 2TB NVMe SSD $149 Delivered @ Amazon AU**
 >
-> ALERT · Excellent fit (4.0/4) · 93% confident
-> Category: electronics
+> 🔥 Strong match · Excellent fit (4.0/4) · 93% confident
+> Category: Electronics
 > Why: Clear good match for your wants at a standout price.
 > Community: +18/-1 votes · 4 comments · expires in 2h 15m
-> View on OzBargain
+> Lowest seen price: $149.00 (was $199.00)
 >
 > `[ Open deal ↗ ]`
 > `[ 👍 More like this ] [ 👎 Not for me ]`
 > `[ 🔕 Mute Amazon AU ]`
 
 Tapping a button records the feedback, toasts a confirmation, removes the keyboard and appends a footer such as
-`👍 Recorded: more deals like this`. Only the owner chat (both `from.id` and `chat.id` equal `TELEGRAM_CHAT_ID`) can use
-buttons or commands; other updates are acknowledged with 200 and ignored.
+`👍 Recorded: more deals like this · /undo to change`. Only the owner chat (both `from.id` and `chat.id` equal
+`TELEGRAM_CHAT_ID`) can use buttons or commands; other updates are acknowledged with 200 and ignored.
+
+Quiet-hours/morning bursts and large backlogs get a header (`☀️ Good morning — N alerts waiting…` or `☀️ Alert burst — …`).
+If more notifications are due than `MAX_NOTIFY_PER_CYCLE`, the top ones send normally and the rest are summarized in one
+HTML message with links (`More while you were away`), marked `summarized`.
 
 **Learning phase (up to 7 days):** the taste profile starts blank. On the first cycle after deploy the Worker records
 `learning_started_at` in D1 `kv`; it also resets that clock on `/clear confirm`. For `LEARNING_PHASE_DAYS` (default 7,
@@ -152,8 +156,9 @@ buttons or commands; other updates are acknowledged with 200 and ignored.
 `ALERT_MIN_CONFIDENCE` plus **every `maybe` verdict** is queued for Telegram. During onboarding, `alert` notifications
 bypass the daily cap while `maybe` notifications stay bound by `MAX_PUSHES_PER_DAY` (or `/limit`). The phase ends when
 **20 feedback reactions with at least 5 likes** have been recorded, or after the 7-day time limit — whichever comes
-first. Alerts carry the hint `Onboarding — tap 👍 or 👎 to teach me.` Unrated deals are never treated as negative
-feedback.
+first, and the Worker sends a one-time “Learning phase complete” Telegram notice with `/profile` and `/limit` hints.
+Alerts carry the hint `Onboarding — tap 👍 or 👎 to teach me · /profile to review · /limit to tune.` Unrated deals are
+never treated as negative feedback.
 
 **Community-hot discovery lane (always on):** deals can also be pushed because the OzBargain community is excited
 about them, even when the classifier says `ignore` for your taste. Evaluated from fresh RSS metadata during the first
@@ -179,12 +184,13 @@ about them, even when the classifier says `ignore` for your taste. Evaluated fro
 | `/unwant <text>` / `/unavoid <text>` | Remove an added entry (case-insensitive exact text) |
 | `/prefs` | Show added wants/avoids and muted stores |
 | `/feedback` | Show your latest 10 👍/👎/🔕 feedback records |
-| `/profile` | Show the inferred profile: base profile, added wants/avoids, likes/dislikes, learned notes, mutes and learning progress, plus commands to tweak it |
+| `/profile` | Show the inferred profile: base profile, added wants/avoids, likes/dislikes, learned notes, mutes and learning progress, with inline Add want/avoid/mute/Refresh buttons and ForceReply prompts |
+| `/cancel` | Cancel a pending `/profile` edit prompt |
 | `/limit [1-50\|reset]` | Show or change the daily alert cap override stored in D1 `kv` (`reset` returns to `MAX_PUSHES_PER_DAY`) |
 | `/clear confirm` | Delete all feedback, wants/avoids and mutes and restart the learning phase (up to 7 days; `/clear` alone only shows a warning) |
 | `/mute <store> [duration]` | Never classify or alert deals from this store; optional duration like `7d`/`12h`/`30m`/`2w` makes it temporary (default permanent) |
 | `/unmute <store>` | Remove from mute list (case-insensitive) |
-| `/mutes` | List active muted stores (temporary ones show their expiry) |
+| `/mutes` | List active muted stores with temporary local expiry and inline ♻️ Unmute buttons |
 | `/undo` | Undo your most recent feedback (also unmutes if it was a 🔕 tap) |
 | `/why <nodeId>` | Show verdict, confidence, match/category, model, reason, price history and alert status/suppression reason (node id or OzBargain URL) |
 | `/forgetprice <nodeId>` | Clear the product price-history baseline for that deal's product |
@@ -201,7 +207,8 @@ is included in the prompt alongside learned preferences.
 
 Feedback is stored in D1 (`feedback`, `mutes`, `preferences`) and injected into every classification prompt. `/profile`
 shows the current base profile, added wants/avoids, recent likes/dislikes, learned notes, mutes and learning progress so
-you can adjust it live with `/want`, `/avoid`, `/unwant`, `/unavoid`, `/mute`, `/unmute` or `/clear confirm`.
+you can adjust it live with inline Add want/avoid/mute buttons (ForceReply prompts), or `/want`, `/avoid`, `/unwant`,
+`/unavoid`, `/mute`, `/unmute`, `/mutes` (with inline unmute buttons) or `/clear confirm`.
 
 - **Liked** and **rejected** deal titles (up to 4 each, most recent first).
 - **Learned notes** from the last 30 days: stores you repeatedly rejected (≥2 rejections, 0 likes) and categories with a
@@ -378,9 +385,10 @@ cycle:
   dry runs skip promotion/queueing. Clear `alert` matches still go out immediately. A `maybe` pushed during the learning
   phase has no pending recheck; if the discovery lane queues a notification for a pending `maybe`, that recheck row is
   marked `discovery` instead of promoting again.
-- **Alert visibility:** alert messages include the short model reason line, fresh community votes/comments/expiry and a
-  `New low: $X vs $Y (#node)` line when applicable; each alert has a `❓ Why?` button (shows verdict/confidence/reason
-  toast) and `/why <nodeId>`
+- **Alert visibility:** alert messages use human labels (`🔥 Strong match`, `👀 Worth a look`) and categories
+  (`Tools & Auto`, `Health & Beauty`), the short model reason line, relative expiry, fresh community votes/comments and a
+  `Lowest seen price: $X (was $Y)` line when applicable; each alert has a `❓ Why?` button (shows
+  verdict/confidence/reason toast) and `/why <nodeId>`
   shows price history plus alert status/suppression reason.
 - **Health/stats:** `/admin/stats` includes `deal_meta` total/fresh/expired, `product_prices` total, price-gated
   suppressions and pending maybe-rechecks. Health alerts also fire on repeated RSS metadata failures (including the
@@ -430,7 +438,7 @@ your most recent signals; `/stats` shows the learning-phase day/status and disco
   next cycle sends them normally, with buttons, subject to the usual daily cap. Nothing is discarded.
 - **Daily digest:** at `DIGEST_HOUR` local (default 08:00) the cron heartbeat sends one HTML summary message for the
   last 24 h — new deals, alerts sent, verdict counts, up to 8 clickable alert titles, daily-cap-suppressed count when
-  non-zero and feedback counts. A quiet period with no activity is skipped silently. Guarded by `kv` key
+  non-zero, active learning-phase progress (`day N of 7`, feedback/likes counts, `/profile` hint) and feedback counts. A quiet period with no activity is skipped silently. Guarded by `kv` key
   `digest_sent_date` so it sends once per local date.
 - **Weekly summary:** on `WEEKLY_SUMMARY_DAY` at `WEEKLY_SUMMARY_HOUR` local (default Monday 09:00) it sends the same
   summary (with clickable links) over the last 7 days (`weekly_sent_date`). `DIGEST_HOUR` / `WEEKLY_SUMMARY_DAY` blank

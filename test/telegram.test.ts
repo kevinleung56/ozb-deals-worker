@@ -18,10 +18,13 @@ describe("alert HTML", () => {
   it("adds the learning-mode hint only when requested", () => {
     const normal = formatAlertHtml(ctx);
     expect(normal).not.toContain("Learning mode");
-    expect(normal).toContain("View on OzBargain");
+    expect(normal).not.toContain("View on OzBargain");
+    expect(normal).toContain("🔥 Strong match · Excellent fit (3.5/4) · 90% confident");
+    expect(normal).toContain("Category: Electronics");
 
     const learning = formatAlertHtml(ctx, { learningMode: true });
-    expect(learning).toContain("Onboarding — tap 👍 or 👎 to teach me.");
+    expect(learning).toContain("Onboarding — tap 👍 or 👎 to teach me");
+    expect(learning).toContain("/profile to review · /limit to tune");
     expect(learning).toContain("Samsung 990 Pro 2TB SSD");
 
     const payload = buildAlertPayload(ctx, "12345", { learningMode: true });
@@ -94,8 +97,8 @@ describe("alert HTML", () => {
     });
     expect(hot).toContain("🔥 Community hot · controversial — +24/-11 votes in 10 min, 8 comments");
     expect(hot).toContain("Community: +24/-11 votes · 8 comments");
-    expect(hot).toContain("COMMUNITY HOT · outside your usual picks");
     expect(hot).not.toContain("IGNORE");
+    expect(hot).not.toContain("COMMUNITY HOT");
   });
 });
 

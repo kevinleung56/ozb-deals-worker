@@ -1,18 +1,13 @@
 /** Telegram update handling: inline feedback buttons + text commands. */
 import type { AppConfig } from "./config";
-import {
-  LEARNING_FEEDBACK_TARGET,
-  LEARNING_LIKE_TARGET,
-  learningPhaseInfo,
-  parseLearningCompletion,
-} from "./learning";
+import { formatLearningPhase, learningPhaseInfo, parseLearningCompletion } from "./learning";
 import { localParts } from "./schedule";
 import { feedbackFooter, parseCallbackData, TelegramError, type TelegramClient } from "./telegram";
 import type { Repo } from "./repo";
 import type { FeedbackSignal, TelegramUpdate } from "./types";
 import type { Logger } from "./pipeline";
 import { productKey } from "./pricing";
-import { extractMerchant, nodeIdFromLink, truncate } from "./util";
+import { categoryLabel, extractMerchant, nodeIdFromLink, truncate } from "./util";
 
 export interface BotContext {
   repo: Repo;
@@ -58,6 +53,7 @@ export const BOT_COMMANDS: Array<{ command: string; description: string }> = [
   { command: "prefs", description: "Show added preferences and muted stores" },
   { command: "feedback", description: "Show your latest thumbs up/down/mute feedback" },
   { command: "profile", description: "Show your learned profile and how to tweak it" },
+  { command: "cancel", description: "Cancel a pending profile edit prompt" },
   { command: "limit", description: "Show or set the daily alert cap, e.g. /limit 10" },
   { command: "mute", description: "Mute a store forever, or temporarily e.g. /mute Store 7d" },
   { command: "unmute", description: "Allow a muted store again" },
@@ -108,24 +104,37 @@ function parseNodeIdArg(args: string): number | null {
   return Number.isSafeInteger(nodeId) && nodeId > 0 ? nodeId : null;
 }
 
-function formatUtc(ts: number): string {
-  return `${new Date(ts * 1000).toISOString().slice(0, 16).replace("T", " ")} UTC`;
+function formatLocalDateTime(ts: number, timeZone: string): string {
+  const parts = new Intl.DateTimeFormat("en-AU", {
+    timeZone,
+    day: "2-digit",
+    month: "short",
+    year: "numeric",
+    hour: "2-digit",
+    minute: "2-digit",
+    hourCycle: "h23",
+  }).formatToParts(new Date(ts * 1000));
+  const get = (type: string): string => parts.find((part) => part.type === type)?.value ?? "";
+  return `${get("day")} ${get("month")} ${get("year")} ${get("hour")}:${get("minute")}`;
 }
 
 export const HELP_TEXT = [
   "OzBargain deal alerts — commands",
-  "/want <text> — add something you want",
-  "/avoid <text> — add something to avoid",
-  "/unwant <text> or /unavoid <text> — remove an added preference",
-  "/prefs — show added preferences and muted stores",
-  "/feedback — show your latest 👍 / 👎 / 🔕 feedback",
-  "/profile — show your learned profile and tweak it on the fly",
+  "",
+  "Profile & feedback",
+  "/profile — show your inferred profile and tweak it with buttons",
+  "/cancel — cancel a pending profile edit prompt",
   "/limit [1-50|reset] — show or change the daily alert cap",
-  "/clear — reset learned data (send /clear confirm)",
-  "/mute <store> [7d] — never alert deals from this store (optional duration: m/h/d/w)",
-  "/unmute <store> — allow this store again",
-  "/mutes — list muted stores",
+  "/feedback — show your latest 👍 / 👎 / 🔕 feedback",
   "/undo — undo your most recent button feedback",
+  "/want <text> · /avoid <text> — add a preference",
+  "/unwant <text> · /unavoid <text> — remove an added preference",
+  "/prefs — show added preferences and muted stores",
+  "/mute <store> [7d] — never alert deals from this store (m/h/d/w)",
+  "/unmute <store> · /mutes — manage muted stores",
+  "/clear — reset learned data (send /clear confirm)",
+  "",
+  "Deals & stats",
   "/why <nodeId> — show verdict, scores and reason for a deal",
   "/forgetprice <nodeId> — clear the product price-history baseline",
   "/stats — show pipeline statistics",
@@ -155,17 +164,9 @@ function learningPhaseStatus(s: Record<string, unknown>, config: AppConfig, now:
     completion && completion.startedAt === startedAt
       ? { ...phaseInfo, active: false, exitReason: completion.reason }
       : phaseInfo;
-  if (phase.active && phase.endsAt !== null) {
-    return `Learning phase: day ${phase.day} of ${config.learningPhaseDays} (ends ${localParts(phase.endsAt, config.timeZone).dateKey}) · feedback ${feedbackTotal}/${LEARNING_FEEDBACK_TARGET} · likes ${feedbackLikes}/${LEARNING_LIKE_TARGET}`;
-  }
-  if (startedAt !== null && config.learningPhaseDays > 0) {
-    const reason =
-      phase.exitReason === "feedback"
-        ? `${LEARNING_FEEDBACK_TARGET} feedback / ${LEARNING_LIKE_TARGET} likes`
-        : "time limit";
-    return `Learning phase: complete (${reason})`;
-  }
-  return "Learning phase: off";
+  const endsDate =
+    phase.endsAt !== null ? localParts(phase.endsAt, config.timeZone).dateKey : undefined;
+  return formatLearningPhase(phase, config.learningPhaseDays, endsDate);
 }
 
 function profileList(items: string[], max = 8, maxLen = 100): string {
@@ -194,7 +195,9 @@ function formatProfile(
   );
   if (mutes.length > 0) {
     const names = mutes.map((m) =>
-      m.expires_at ? `${m.merchant} (until ${formatUtc(m.expires_at)})` : m.merchant,
+      m.expires_at
+        ? `${m.merchant} (until ${formatLocalDateTime(m.expires_at, config.timeZone)})`
+        : m.merchant,
     );
     lines.push(`Muted stores: ${profileList(names)}`);
   } else {
@@ -219,9 +222,121 @@ function formatProfile(
   }
   lines.push("", learningPhaseStatus(stats, config, now));
   lines.push(
-    "Tweak on the fly: /want <text> · /avoid <text> · /unwant <text> · /unavoid <text> · /mute <store> [7d] · /unmute <store> · /clear confirm",
+    "Tweak on the fly:",
+    "/want <text> · /avoid <text>",
+    "/unwant <text> · /unavoid <text>",
+    "/mute <store> [7d] · /unmute <store>",
+    "/clear confirm · /limit <1-50>",
   );
   return lines.join("\n");
+}
+
+function formatMutesText(
+  mutes: Array<{ merchant: string; expires_at: number | null }>,
+  timeZone: string,
+): string {
+  if (mutes.length === 0) return "No muted stores.";
+  return (
+    "Muted stores:\n" +
+    mutes
+      .slice(0, 40)
+      .map((m) =>
+        m.expires_at
+          ? `• ${m.merchant} (until ${formatLocalDateTime(m.expires_at, timeZone)})`
+          : `• ${m.merchant}`,
+      )
+      .join("\n")
+  );
+}
+
+function buildMutesKeyboard(
+  mutes: Array<{ merchant_key: string; merchant: string }>,
+): Record<string, unknown> | undefined {
+  const encoder = new TextEncoder();
+  const rows: Array<Array<{ text: string; callback_data: string }>> = [];
+  for (const mute of mutes) {
+    const callbackData = `unmute:${mute.merchant_key}`;
+    if (encoder.encode(callbackData).length > 64) continue;
+    rows.push([{ text: `♻️ Unmute ${truncate(mute.merchant, 25)}`, callback_data: callbackData }]);
+  }
+  return rows.length > 0 ? { inline_keyboard: rows } : undefined;
+}
+
+function profileKeyboard(): Record<string, unknown> {
+  return {
+    inline_keyboard: [
+      [
+        { text: "➕ Add want", callback_data: "profile:add:want" },
+        { text: "🚫 Add avoid", callback_data: "profile:add:avoid" },
+      ],
+      [{ text: "🔕 Mute store", callback_data: "profile:add:mute" }],
+      [{ text: "♻️ Refresh", callback_data: "profile:refresh" }],
+    ],
+  };
+}
+
+async function buildProfileReply(
+  ctx: BotContext,
+): Promise<{ text: string; replyMarkup: Record<string, unknown> }> {
+  const [stats, inputs, mutes] = await Promise.all([
+    ctx.repo.stats(ctx.now),
+    ctx.repo.loadClassifierInputs(ctx.now),
+    ctx.repo.listMutes(ctx.now),
+  ]);
+  return {
+    text: formatProfile(ctx.config, inputs, mutes, stats, ctx.now),
+    replyMarkup: profileKeyboard(),
+  };
+}
+
+async function handleProfileInput(update: TelegramUpdate, ctx: BotContext): Promise<string> {
+  const message = update.message;
+  const text = (message?.text ?? "").trim();
+  if (!message || !text || text.startsWith("/")) return "ignored";
+  const chatId = String(message.chat.id);
+  const key = `profile_input:${chatId}`;
+  const raw = await ctx.repo.getKV(key);
+  if (!raw) return "ignored";
+  let pending: { mode?: string; expiresAt?: number };
+  try {
+    pending = JSON.parse(raw) as { mode?: string; expiresAt?: number };
+  } catch {
+    await ctx.repo.deleteKV(key);
+    return "ignored";
+  }
+  if (!pending.expiresAt || pending.expiresAt < ctx.now) {
+    await ctx.repo.deleteKV(key);
+    return "ignored";
+  }
+  await ctx.repo.deleteKV(key);
+  let reply: string;
+  if (pending.mode === "want" || pending.mode === "avoid") {
+    const result = await ctx.repo.addPreference(pending.mode, text, ctx.now);
+    if (result === "limit") {
+      reply = `Your ${pending.mode}s list is full (30). Remove one with /un${pending.mode} <text>.`;
+    } else if (result === "exists") {
+      reply = `Already in ${pending.mode}s: ${truncate(text, 200)}`;
+    } else {
+      reply = `Added to ${pending.mode}s: ${truncate(text, 200)}`;
+    }
+  } else if (pending.mode === "mute") {
+    const parsed = parseMuteCommand(text);
+    if (!parsed) {
+      reply = "Usage: send a store name, optionally with a duration like 7d (or /cancel).";
+    } else {
+      const expiresAt = parsed.durationSeconds !== null ? ctx.now + parsed.durationSeconds : null;
+      await ctx.repo.addMute(parsed.merchant, ctx.now, expiresAt);
+      const store = truncate(parsed.merchant, 80);
+      reply =
+        parsed.durationLabel && expiresAt !== null
+          ? `Muted store: ${store} for ${parsed.durationLabel} (until ${formatLocalDateTime(expiresAt, ctx.config.timeZone)}).`
+          : `Muted store: ${store}.`;
+    }
+  } else {
+    reply = "Unknown profile edit. Use /profile.";
+  }
+  await ctx.telegram.sendText(chatId, reply);
+  return `profile:input:${pending.mode ?? "unknown"}`;
 }
 
 function formatStats(
@@ -257,7 +372,7 @@ function formatStats(
     const parts = (
       s.feedback_by_category as Array<{ category: string; likes: number; nopes: number }>
     )
-      .map((row) => `${row.category} 👍${row.likes} 👎${row.nopes}`)
+      .map((row) => `${categoryLabel(row.category)} 👍${row.likes} 👎${row.nopes}`)
       .join(" · ");
     lines.push(`Feedback by category: ${parts}`);
   }
@@ -267,6 +382,71 @@ function formatStats(
 
 async function handleCallback(update: TelegramUpdate, ctx: BotContext): Promise<string> {
   const cq = update.callback_query!;
+  const profileMatch = /^profile:(.+)$/.exec((cq.data ?? "").trim());
+  if (profileMatch) {
+    const action = profileMatch[1];
+    const chatId = cq.message?.chat?.id;
+    const messageId = cq.message?.message_id;
+    if (action === "refresh") {
+      const profile = await buildProfileReply(ctx);
+      await safeAnswer(ctx, cq.id, "Profile refreshed");
+      if (chatId !== undefined && messageId !== undefined) {
+        try {
+          await ctx.telegram.editText(String(chatId), messageId, profile.text, profile.replyMarkup);
+        } catch (err) {
+          ctx.log("warn", "profile refresh edit failed", { error: errorMessage(err) });
+        }
+      }
+      return "profile:refresh";
+    }
+    if (action === "add:want" || action === "add:avoid" || action === "add:mute") {
+      const mode = action.slice(4);
+      const key = `profile_input:${chatId ?? ""}`;
+      await ctx.repo.setKV(key, JSON.stringify({ mode, expiresAt: ctx.now + 300 }));
+      await safeAnswer(ctx, cq.id, mode === "mute" ? "Send the store name" : `Send the ${mode}`);
+      if (chatId !== undefined) {
+        const prompt =
+          mode === "mute"
+            ? "Send the store name to mute (optional duration like 7d), or /cancel."
+            : `Send the text to add to your ${mode}s, or /cancel.`;
+        try {
+          await ctx.telegram.sendText(String(chatId), prompt, {
+            force_reply: true,
+            selective: true,
+          });
+        } catch (err) {
+          ctx.log("warn", "profile edit prompt failed", { error: errorMessage(err) });
+        }
+      }
+      return `profile:input:${mode}`;
+    }
+    await safeAnswer(ctx, cq.id, "Unsupported profile action");
+    return "profile:unsupported";
+  }
+  const unmuteMatch = /^unmute:(.+)$/.exec((cq.data ?? "").trim());
+  if (unmuteMatch) {
+    const key = unmuteMatch[1];
+    const removed = await ctx.repo.removeMuteByKey(key, ctx.now);
+    await safeAnswer(ctx, cq.id, removed ? "Store unmuted" : "Store was not muted");
+    const chatId = cq.message?.chat?.id;
+    const messageId = cq.message?.message_id;
+    if (chatId !== undefined && messageId !== undefined) {
+      const mutes = await ctx.repo.listMutes(ctx.now);
+      try {
+        await ctx.telegram.editText(
+          String(chatId),
+          messageId,
+          formatMutesText(mutes, ctx.config.timeZone),
+          buildMutesKeyboard(mutes as Array<{ merchant_key: string; merchant: string }>) ?? {
+            inline_keyboard: [],
+          },
+        );
+      } catch (err) {
+        ctx.log("warn", "unmute edit failed", { error: errorMessage(err) });
+      }
+    }
+    return `unmute:${key}`;
+  }
   const whyMatch = /^why:(\d+)$/.exec((cq.data ?? "").trim());
   if (whyMatch) {
     const nodeId = Number(whyMatch[1]);
@@ -345,6 +525,7 @@ async function handleCommand(update: TelegramUpdate, ctx: BotContext): Promise<s
   const args = (match[2] ?? "").trim();
 
   let reply: string;
+  let replyMarkup: Record<string, unknown> | undefined;
   switch (command) {
     case "start":
     case "help":
@@ -411,7 +592,7 @@ async function handleCommand(update: TelegramUpdate, ctx: BotContext): Promise<s
       const store = truncate(parsed.merchant, 80);
       reply =
         parsed.durationLabel && expiresAt !== null
-          ? `Muted store: ${store} for ${parsed.durationLabel} (until ${formatUtc(expiresAt)}). Future deals from it will not be classified or alerted.`
+          ? `Muted store: ${store} for ${parsed.durationLabel} (until ${formatLocalDateTime(expiresAt, ctx.config.timeZone)}). Future deals from it will not be classified or alerted.`
           : `Muted store: ${store}. Future deals from it will not be classified or alerted.`;
       break;
     }
@@ -428,17 +609,12 @@ async function handleCommand(update: TelegramUpdate, ctx: BotContext): Promise<s
     }
     case "mutes": {
       const mutes = await ctx.repo.listMutes(ctx.now);
-      reply = mutes.length
-        ? "Muted stores:\n" +
-          mutes
-            .slice(0, 40)
-            .map((m) =>
-              m.expires_at
-                ? `• ${m.merchant} (until ${formatUtc(m.expires_at)})`
-                : `• ${m.merchant}`,
-            )
-            .join("\n")
-        : "No muted stores.";
+      reply = formatMutesText(mutes, ctx.config.timeZone);
+      if (mutes.length > 0) {
+        replyMarkup = buildMutesKeyboard(
+          mutes as Array<{ merchant_key: string; merchant: string }>,
+        );
+      }
       break;
     }
     case "undo": {
@@ -497,7 +673,7 @@ async function handleCommand(update: TelegramUpdate, ctx: BotContext): Promise<s
       const alertLine = `Alert: ${detail.notificationStatus ?? "not queued"}${detail.notificationError ? ` (${detail.notificationError})` : ""}`;
       reply = [
         `#${detail.nodeId} — ${truncate(detail.title || "(unknown title)", 140)}`,
-        `Verdict: ${detail.verdict} · ${Math.round(detail.confidence * 100)}% confident · match ${detail.matchScore.toFixed(1)}/4 · ${detail.category || "unknown"}`,
+        `Verdict: ${detail.verdict} · ${Math.round(detail.confidence * 100)}% confident · match ${detail.matchScore.toFixed(1)}/4 · ${categoryLabel(detail.category || "other")}`,
         `Model: ${detail.model || "unknown"}`,
         `Why: ${detail.reason || "(no reason recorded)"}`,
         priceLine,
@@ -528,12 +704,20 @@ async function handleCommand(update: TelegramUpdate, ctx: BotContext): Promise<s
       break;
     }
     case "profile": {
-      const [stats, inputs, mutes] = await Promise.all([
-        ctx.repo.stats(ctx.now),
-        ctx.repo.loadClassifierInputs(ctx.now),
-        ctx.repo.listMutes(ctx.now),
-      ]);
-      reply = formatProfile(ctx.config, inputs, mutes, stats, ctx.now);
+      const profile = await buildProfileReply(ctx);
+      reply = profile.text;
+      replyMarkup = profile.replyMarkup;
+      break;
+    }
+    case "cancel": {
+      const key = `profile_input:${chatId}`;
+      const pending = await ctx.repo.getKV(key);
+      if (pending) {
+        await ctx.repo.deleteKV(key);
+        reply = "Cancelled.";
+      } else {
+        reply = "Nothing to cancel.";
+      }
       break;
     }
     case "limit": {
@@ -597,7 +781,7 @@ async function handleCommand(update: TelegramUpdate, ctx: BotContext): Promise<s
   }
 
   try {
-    await ctx.telegram.sendText(chatId, truncate(reply, 4000));
+    await ctx.telegram.sendText(chatId, truncate(reply, 4000), replyMarkup);
   } catch (err) {
     ctx.log("warn", "failed to send command reply", { command, error: errorMessage(err) });
     return `command:${command}:reply_failed`;
@@ -621,6 +805,9 @@ export async function handleTelegramUpdate(
     update.message.text.startsWith("/")
   ) {
     return handleCommand(update, ctx);
+  }
+  if (update.message && typeof update.message.text === "string") {
+    return handleProfileInput(update, ctx);
   }
   return "ignored";
 }

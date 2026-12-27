@@ -89,6 +89,7 @@ describe("feedback buttons", () => {
     expect(telegram.edits[0]).toMatchObject({ chatId: "12345", messageId: 77 });
     expect(telegram.edits[0].ctx.nodeId).toBe(1001);
     expect(telegram.edits[0].footer).toContain("Recorded: more deals like this");
+    expect(telegram.edits[0].footer).toContain("/undo to change");
     expect((await repo.getFeedback(1001))?.signal).toBe("like");
 
     const learned = await repo.getLearnedContext(NOW);
@@ -286,7 +287,7 @@ describe("Telegram commands", () => {
     await handleTelegramUpdate(commandUpdate("/why 990411"), ctxFor());
     const why = telegram.texts[0].text;
     expect(why).toContain("#990411 — SanDisk Extreme PRO microSDXC");
-    expect(why).toContain("Verdict: alert · 90% confident · match 3.0/4 · electronics");
+    expect(why).toContain("Verdict: alert · 90% confident · match 3.0/4 · Electronics");
     expect(why).toContain("Model: test-model");
     expect(why).toContain("Why: Excellent 512GB microSD price");
     expect(why).toContain("Price history: none");
@@ -419,18 +420,35 @@ describe("Telegram commands", () => {
     expect(replies[5]).toBe("No muted stores.");
   });
 
+  it("offers inline unmute buttons on /mutes", async () => {
+    const { repo, telegram, ctxFor } = await setup();
+    await repo.addMute("Kogan", NOW);
+    await handleTelegramUpdate(commandUpdate("/mutes"), ctxFor());
+    expect(telegram.texts[0].replyMarkup).toEqual({
+      inline_keyboard: [[{ text: "♻️ Unmute Kogan", callback_data: "unmute:kogan" }]],
+    });
+
+    await handleTelegramUpdate(callbackUpdate("unmute:kogan"), ctxFor(NOW + 5));
+    expect(telegram.answers).toEqual([{ id: "cb-1", text: "Store unmuted" }]);
+    expect(await repo.isMuted("Kogan", NOW + 5)).toBe(false);
+    expect(telegram.textEdits[0]).toMatchObject({
+      chatId: "12345",
+      messageId: 77,
+      text: "No muted stores.",
+      replyMarkup: { inline_keyboard: [] },
+    });
+  });
+
   it("supports temporary mutes with expiry", async () => {
     const { repo, telegram, ctxFor } = await setup();
     const now = 1_800_000_000;
     await handleTelegramUpdate(commandUpdate("/mute PLE Computers 7d"), ctxFor(now));
     expect(telegram.texts[0].text).toBe(
-      "Muted store: PLE Computers for 7 days (until 2027-01-22 08:00 UTC). Future deals from it will not be classified or alerted.",
+      "Muted store: PLE Computers for 7 days (until 22 Jan 2027 19:00). Future deals from it will not be classified or alerted.",
     );
     expect(await repo.isMuted("PLE Computers", now + 3600)).toBe(true);
     await handleTelegramUpdate(commandUpdate("/mutes"), ctxFor(now + 3600));
-    expect(telegram.texts[1].text).toBe(
-      "Muted stores:\n• PLE Computers (until 2027-01-22 08:00 UTC)",
-    );
+    expect(telegram.texts[1].text).toBe("Muted stores:\n• PLE Computers (until 22 Jan 2027 19:00)");
     expect(await repo.isMuted("PLE Computers", now + 7 * 86_400 + 1)).toBe(false);
     expect((await repo.loadClassifierInputs(now + 7 * 86_400 + 1)).mutedKeys.size).toBe(0);
     await handleTelegramUpdate(commandUpdate("/mutes"), ctxFor(now + 7 * 86_400 + 1));
@@ -482,8 +500,41 @@ describe("Telegram commands", () => {
     expect(reply).toContain("Muted stores: Kogan");
     expect(reply).toContain("Liked deals: Samsung 990 Pro 2TB SSD $149 @ Amazon AU");
     expect(reply).toContain("Disliked deals: Garden hose 30m $20 @ Bunnings");
-    expect(reply).toContain("Tweak on the fly: /want");
+    expect(reply).toContain("Tweak on the fly:");
+    expect(reply).toContain("/want <text> · /avoid <text>");
     expect(reply).toContain("Learning phase: day 1 of 7");
+  });
+
+  it("edits the profile via inline buttons and force-reply prompts", async () => {
+    const { repo, telegram, ctxFor } = await setup({
+      profile: EMPTY_PROFILE,
+      learningPhaseDays: 7,
+    });
+    await repo.setKV("learning_started_at", String(NOW - 100));
+    await handleTelegramUpdate(commandUpdate("/profile"), ctxFor());
+    const profileMessage = telegram.texts[0];
+    expect(profileMessage.replyMarkup).toMatchObject({
+      inline_keyboard: expect.arrayContaining([
+        expect.arrayContaining([
+          expect.objectContaining({ callback_data: "profile:add:want" }),
+          expect.objectContaining({ callback_data: "profile:add:avoid" }),
+        ]),
+      ]),
+    });
+
+    await handleTelegramUpdate(callbackUpdate("profile:add:want"), ctxFor(NOW + 1));
+    expect(telegram.answers[telegram.answers.length - 1].text).toBe("Send the want");
+    expect(telegram.texts[1].text).toContain("Send the text to add to your wants, or /cancel.");
+    expect(telegram.texts[1].replyMarkup).toEqual({ force_reply: true, selective: true });
+
+    await handleTelegramUpdate(commandUpdate("4K monitors"), ctxFor(NOW + 5));
+    expect((await repo.listPreferences()).want).toEqual(["4K monitors"]);
+    expect(telegram.texts[2].text).toBe("Added to wants: 4K monitors");
+    expect(await repo.getKV("profile_input:12345")).toBeNull();
+
+    await handleTelegramUpdate(callbackUpdate("profile:add:avoid"), ctxFor(NOW + 6));
+    await handleTelegramUpdate(commandUpdate("/cancel"), ctxFor(NOW + 7));
+    expect(telegram.texts[telegram.texts.length - 1].text).toBe("Cancelled.");
   });
 
   it("shows and updates the daily alert cap with /limit", async () => {

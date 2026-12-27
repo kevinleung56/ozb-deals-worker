@@ -163,7 +163,13 @@ export class FakeTelegram {
   sentAlerts: SentAlert[] = [];
   answers: Array<{ id: string; text: string }> = [];
   edits: Array<{ chatId: string; messageId: number; ctx: AlertContext; footer: string }> = [];
-  texts: Array<{ chatId: string; text: string }> = [];
+  texts: Array<{ chatId: string; text: string; replyMarkup?: Record<string, unknown> }> = [];
+  textEdits: Array<{
+    chatId: string;
+    messageId: number;
+    text: string;
+    replyMarkup?: Record<string, unknown>;
+  }> = [];
   failSendAlert: Error | null = null;
   sendAttempts = 0;
   nextMessageId = 500;
@@ -179,8 +185,25 @@ export class FakeTelegram {
     return this.nextMessageId++;
   }
 
-  async sendText(chatId: string, text: string): Promise<void> {
+  async sendText(
+    chatId: string,
+    text: string,
+    replyMarkup?: Record<string, unknown>,
+  ): Promise<void> {
+    this.texts.push({ chatId, text, ...(replyMarkup ? { replyMarkup } : {}) });
+  }
+
+  async sendHtml(chatId: string, text: string): Promise<void> {
     this.texts.push({ chatId, text });
+  }
+
+  async editText(
+    chatId: string,
+    messageId: number,
+    text: string,
+    replyMarkup?: Record<string, unknown>,
+  ): Promise<void> {
+    this.textEdits.push({ chatId, messageId, text, replyMarkup });
   }
 
   async answerCallbackQuery(id: string, text: string): Promise<void> {

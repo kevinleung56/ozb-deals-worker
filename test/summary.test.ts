@@ -235,6 +235,26 @@ describe("scheduled summaries", () => {
     expect(body.text).toContain("Suppressed by daily cap: 1");
   });
 
+  it("shows active learning-phase progress in the digest", async () => {
+    const db = new MemoryD1();
+    const repo = new Repo(db.asD1());
+    const now = Date.UTC(2026, 11, 25, 21, 0, 0) / 1000;
+    await repo.setKV("learning_started_at", String(now - 2 * 86_400));
+    await seedDeal(repo, 9752, "Samsung SSD $149 @ Amazon AU", now, { sentAt: now - 600 });
+    const fetchMock = mockTelegram();
+    const config = makeConfig({
+      digestHour: 8,
+      learningPhaseDays: 7,
+      weeklySummaryWeekday: null,
+      weeklySummaryHour: null,
+    });
+    await maybeSendSummaries({ DB: db.asD1() } as unknown as Env, config, now);
+    const [, init] = fetchMock.mock.calls[0] as unknown as [string, RequestInit];
+    const body = JSON.parse(String(init.body)) as { text: string };
+    expect(body.text).toContain("Learning phase: day 3 of 7");
+    expect(body.text).toContain("feedback 0/20 · likes 0/5 · /profile");
+  });
+
   it("escapes deal titles and links in digest HTML", async () => {
     const db = new MemoryD1();
     const repo = new Repo(db.asD1());

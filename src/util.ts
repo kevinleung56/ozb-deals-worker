@@ -55,6 +55,26 @@ export function truncate(value: string, max: number): string {
   return value.slice(0, max - 1).trimEnd() + "…";
 }
 
+const CATEGORY_LABELS: Record<string, string> = {
+  electronics: "Electronics",
+  gaming: "Gaming",
+  home: "Home",
+  tools_auto: "Tools & Auto",
+  fashion: "Fashion",
+  health_beauty: "Health & Beauty",
+  groceries: "Groceries",
+  kids_pets: "Kids & Pets",
+  travel: "Travel",
+  finance: "Finance",
+  services: "Services",
+  other: "Other",
+};
+
+export function categoryLabel(category: string): string {
+  const key = category.trim().toLowerCase();
+  return CATEGORY_LABELS[key] ?? (category.trim() || "Other");
+}
+
 export function fitLabel(matchScore: number): string {
   if (matchScore >= 3.5) return "Excellent fit";
   if (matchScore >= 2.5) return "Good fit";

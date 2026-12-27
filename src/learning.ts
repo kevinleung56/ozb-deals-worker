@@ -143,6 +143,25 @@ export function learningPhaseInfo(
   };
 }
 
+export function formatLearningPhase(
+  phase: LearningPhase,
+  maxDays: number,
+  endsDate?: string,
+): string {
+  if (phase.active && maxDays > 0) {
+    const end = endsDate ? ` (ends ${endsDate})` : "";
+    return `Learning phase: day ${phase.day} of ${maxDays}${end} · feedback ${phase.feedbackTotal}/${LEARNING_FEEDBACK_TARGET} · likes ${phase.feedbackLikes}/${LEARNING_LIKE_TARGET}`;
+  }
+  if (phase.startedAt !== null && maxDays > 0 && phase.exitReason) {
+    const reason =
+      phase.exitReason === "feedback"
+        ? `${LEARNING_FEEDBACK_TARGET} feedback / ${LEARNING_LIKE_TARGET} likes`
+        : "time limit";
+    return `Learning phase: complete (${reason})`;
+  }
+  return "Learning phase: off";
+}
+
 /** During onboarding, push every `maybe` as well as confident `alert`s. */
 export function learningPushEligible(
   result: Pick<ClassificationResult, "verdict" | "confidence">,

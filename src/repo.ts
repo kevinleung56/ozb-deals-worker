@@ -46,6 +46,10 @@ export interface PeriodSummary {
   verdicts: Record<string, number>;
   feedback: { like: number; nope: number; mute: number };
   suppressedByCap: number;
+  learningStartedAt: number | null;
+  learningCompleted: string | null;
+  totalFeedback: number;
+  totalLikes: number;
 }
 
 export interface HotDiscoveryCandidate {
@@ -1250,6 +1254,31 @@ export class Repo {
     });
   }
 
+  async countPendingDueNotifications(now: number): Promise<number> {
+    const row = await this.db
+      .prepare(
+        "SELECT COUNT(*) AS n FROM notifications WHERE status = 'pending' AND next_attempt_ts <= ?",
+      )
+      .bind(now)
+      .first<{ n: number }>();
+    return Number(row?.n ?? 0);
+  }
+
+  async markNotificationSummarized(
+    nodeId: number,
+    now: number,
+    messageId: number | null = null,
+  ): Promise<void> {
+    await this.db
+      .prepare(
+        `UPDATE notifications
+         SET status = 'summarized', sent_at = ?, attempts = attempts + 1, message_id = ?, error = NULL
+         WHERE node_id = ?`,
+      )
+      .bind(now, messageId, nodeId)
+      .run();
+  }
+
   async countSentSince(ts: number): Promise<number> {
     const row = await this.db
       .prepare("SELECT COUNT(*) AS n FROM notifications WHERE status = 'sent' AND sent_at >= ?")
@@ -1932,7 +1961,10 @@ export class Repo {
   }
 
   async removeMute(merchant: string, now = Math.floor(Date.now() / 1000)): Promise<boolean> {
-    const key = merchantKey(merchant);
+    return this.removeMuteByKey(merchantKey(merchant), now);
+  }
+
+  async removeMuteByKey(key: string, now = Math.floor(Date.now() / 1000)): Promise<boolean> {
     if (!key) return false;
     const res = await this.db.prepare("DELETE FROM mutes WHERE merchant_key = ?").bind(key).run();
     const removed = Number(res.meta?.changes ?? 0) > 0;
@@ -2022,8 +2054,8 @@ export class Repo {
   // ------------------------------------------------------------------ stats
   /** Activity counts for digests/summaries over [sinceTs, untilTs]. */
   async summarySince(sinceTs: number, untilTs: number): Promise<PeriodSummary> {
-    const [dealsRes, sentRes, alertListRes, verdictsRes, feedbackRes, capRes] = await this.db.batch(
-      [
+    const [dealsRes, sentRes, alertListRes, verdictsRes, feedbackRes, capRes, learningRes] =
+      await this.db.batch([
         this.db
           .prepare(
             "SELECT COUNT(*) AS n FROM deals WHERE first_seen_at >= ? AND first_seen_at <= ?",
@@ -2062,8 +2094,14 @@ export class Repo {
              AND created_at >= ? AND created_at <= ?`,
           )
           .bind(sinceTs, untilTs),
-      ],
-    );
+        this.db.prepare(
+          `SELECT
+             (SELECT value FROM kv WHERE key = 'learning_started_at') AS learning_started_at,
+             (SELECT value FROM kv WHERE key = 'learning_completed') AS learning_completed,
+             (SELECT COUNT(*) FROM feedback) AS total_feedback,
+             (SELECT COUNT(*) FROM feedback WHERE signal = 'like') AS total_likes`,
+        ),
+      ]);
     const first = <T>(res: D1Result<T> | undefined): T | undefined => rowsOf(res)[0];
     const verdicts: Record<string, number> = {};
     for (const row of rowsOf(verdictsRes as D1Result<{ verdict: string; n: number }>)) {
@@ -2088,6 +2126,21 @@ export class Repo {
       verdicts,
       feedback,
       suppressedByCap: Number(first(capRes as D1Result<{ n: number }>)?.n ?? 0),
+      learningStartedAt: (() => {
+        const raw = first(
+          learningRes as D1Result<{ learning_started_at: string | null }>,
+        )?.learning_started_at;
+        if (raw === null || raw === undefined || raw === "") return null;
+        const n = Number(raw);
+        return Number.isFinite(n) ? Math.floor(n) : null;
+      })(),
+      learningCompleted:
+        first(learningRes as D1Result<{ learning_completed: string | null }>)?.learning_completed ??
+        null,
+      totalFeedback: Number(
+        first(learningRes as D1Result<{ total_feedback: number }>)?.total_feedback ?? 0,
+      ),
+      totalLikes: Number(first(learningRes as D1Result<{ total_likes: number }>)?.total_likes ?? 0),
     };
   }
 

@@ -1,7 +1,7 @@
 /** Telegram Bot API helpers: alert formatting, inline buttons, API calls. */
 import { discoveryLine } from "./discovery";
 import type { AlertContext, FeedbackSignal } from "./types";
-import { fitLabel, htmlEscape, safeEqual, truncate } from "./util";
+import { categoryLabel, fitLabel, htmlEscape, safeEqual, truncate } from "./util";
 
 const TELEGRAM_API = "https://api.telegram.org";
 const DEFAULT_PERMALINK_BASE = "https://www.ozbargain.com.au/node/";
@@ -12,8 +12,15 @@ export function permalinkFor(ctx: AlertContext): string {
   return ctx.permalink || `${DEFAULT_PERMALINK_BASE}${ctx.nodeId}`;
 }
 
+const VERDICT_LABELS: Record<string, string> = {
+  alert: "🔥 Strong match",
+  maybe: "👀 Worth a look",
+  ignore: "Ignore",
+};
+
 export function alertSummaryLine(ctx: AlertContext): string {
-  return `${ctx.verdict.toUpperCase()} · ${fitLabel(ctx.matchScore)} (${ctx.matchScore.toFixed(1)}/4) · ${Math.round(
+  const label = VERDICT_LABELS[ctx.verdict] ?? ctx.verdict;
+  return `${label} · ${fitLabel(ctx.matchScore)} (${ctx.matchScore.toFixed(1)}/4) · ${Math.round(
     ctx.confidence * 100,
   )}% confident`;
 }
@@ -44,9 +51,13 @@ function discoverySummaryLine(ctx: AlertContext): string {
 }
 
 export function formatAlertHtml(ctx: AlertContext, opts: AlertRenderOptions = {}): string {
-  const summary = ctx.discovery ? discoverySummaryLine(ctx) : alertSummaryLine(ctx);
-  const lines = [`<b>${htmlEscape(ctx.title)}</b>`, "", htmlEscape(summary)];
-  if (ctx.category) lines.push(htmlEscape(`Category: ${ctx.category}`));
+  const lines = [`<b>${htmlEscape(ctx.title)}</b>`, ""];
+  if (ctx.discovery) {
+    if (ctx.verdict !== "ignore") lines.push(htmlEscape(discoverySummaryLine(ctx)));
+  } else {
+    lines.push(htmlEscape(alertSummaryLine(ctx)));
+  }
+  if (ctx.category) lines.push(htmlEscape(`Category: ${categoryLabel(ctx.category)}`));
   const reason = (ctx.reason ?? "").replace(/\s+/g, " ").trim();
   if (reason && !(ctx.discovery && ctx.verdict === "ignore")) {
     lines.push(`<i>Why: ${htmlEscape(truncate(reason, 160))}</i>`);
@@ -69,14 +80,16 @@ export function formatAlertHtml(ctx: AlertContext, opts: AlertRenderOptions = {}
   ) {
     lines.push(
       htmlEscape(
-        `New low: $${(ctx.priceCents / 100).toFixed(2)} vs $${(ctx.previousBestPriceCents / 100).toFixed(2)}${ctx.previousBestNodeId ? ` (#${ctx.previousBestNodeId})` : ""}`,
+        `Lowest seen price: $${(ctx.priceCents / 100).toFixed(2)} (was $${(ctx.previousBestPriceCents / 100).toFixed(2)})`,
       ),
     );
   }
   if (opts.learningMode) {
-    lines.push("", "<i>Onboarding — tap 👍 or 👎 to teach me.</i>");
+    lines.push(
+      "",
+      "<i>Onboarding — tap 👍 or 👎 to teach me · /profile to review · /limit to tune.</i>",
+    );
   }
-  lines.push(`<a href="${htmlEscape(permalinkFor(ctx))}">View on OzBargain</a>`);
   return lines.join("\n");
 }
 
@@ -141,7 +154,7 @@ export function feedbackFooter(signal: FeedbackSignal, merchant: string): string
   if (signal === "like") text = "👍 Recorded: more deals like this";
   else if (signal === "nope") text = "👎 Recorded: not for me";
   else text = `🔕 Recorded: muting ${merchant || "this store"}`;
-  return `\n\n<i>${htmlEscape(text)}</i>`;
+  return `\n\n<i>${htmlEscape(text)} · /undo to change</i>`;
 }
 
 export function webhookSecretMatches(headerValue: string | null, expected: string): boolean {
@@ -257,11 +270,31 @@ export class TelegramClient {
     });
   }
 
-  async sendText(chatId: string, text: string): Promise<void> {
+  async sendText(
+    chatId: string,
+    text: string,
+    replyMarkup?: Record<string, unknown>,
+  ): Promise<void> {
     await this.call("sendMessage", {
       chat_id: chatId,
       text,
       disable_web_page_preview: true,
+      ...(replyMarkup ? { reply_markup: replyMarkup } : {}),
+    });
+  }
+
+  async editText(
+    chatId: string,
+    messageId: number,
+    text: string,
+    replyMarkup?: Record<string, unknown>,
+  ): Promise<void> {
+    await this.call("editMessageText", {
+      chat_id: chatId,
+      message_id: messageId,
+      text,
+      disable_web_page_preview: true,
+      reply_markup: replyMarkup ?? { inline_keyboard: [] },
     });
   }
 

@@ -1,5 +1,11 @@
 /** Daily digest and weekly summary messages triggered by the cron heartbeat. */
 import type { AppConfig } from "./config";
+import {
+  formatLearningPhase,
+  learningPhaseInfo,
+  parseLearningCompletion,
+  type LearningPhase,
+} from "./learning";
 import { defaultLogger } from "./pipeline";
 import { Repo, type PeriodSummary } from "./repo";
 import { localParts } from "./schedule";
@@ -20,7 +26,24 @@ function hasActivity(summary: PeriodSummary): boolean {
   return summary.newDeals > 0 || summary.alertsSent > 0 || feedbackTotal > 0;
 }
 
-function formatSummary(header: string, summary: PeriodSummary): string {
+function learningDigestLine(summary: PeriodSummary, config: AppConfig, now: number): string | null {
+  if (config.learningPhaseDays <= 0) return null;
+  const phaseInfo = learningPhaseInfo(summary.learningStartedAt, config.learningPhaseDays, now, {
+    total: summary.totalFeedback,
+    likes: summary.totalLikes,
+  });
+  const completion = parseLearningCompletion(summary.learningCompleted);
+  const phase: LearningPhase =
+    completion && completion.startedAt === summary.learningStartedAt
+      ? { ...phaseInfo, active: false, exitReason: completion.reason }
+      : phaseInfo;
+  if (!phase.active) return null;
+  const endsDate =
+    phase.endsAt !== null ? localParts(phase.endsAt, config.timeZone).dateKey : undefined;
+  return `${formatLearningPhase(phase, config.learningPhaseDays, endsDate)} · /profile`;
+}
+
+function formatSummary(header: string, summary: PeriodSummary, extraLines: string[] = []): string {
   const baseLines = [
     header,
     `New deals: ${summary.newDeals} · Alerts sent: ${summary.alertsSent}`,
@@ -46,6 +69,7 @@ function formatSummary(header: string, summary: PeriodSummary): string {
       lines.push(...alertLines.slice(0, shown));
       if (remaining > 0) lines.push(`…and ${remaining} more`);
     }
+    if (extraLines.length > 0) lines.push("", ...extraLines);
     lines.push(...footerLines);
     return lines.join("\n");
   };
@@ -54,7 +78,7 @@ function formatSummary(header: string, summary: PeriodSummary): string {
     const text = build(shown);
     if (text.length <= MAX_SUMMARY_CHARS) return text;
   }
-  return baseLines.concat(footerLines).join("\n");
+  return baseLines.concat(extraLines, footerLines).join("\n");
 }
 
 async function sendSummary(env: Env, config: AppConfig, text: string): Promise<void> {
@@ -82,10 +106,15 @@ export async function maybeSendSummaries(
       if ((await repo.getKV(DAILY_DIGEST_KEY)) !== local.dateKey) {
         const summary = await repo.summarySince(now - 86_400, now);
         if (hasActivity(summary)) {
+          const learningLine = learningDigestLine(summary, config, now);
           await sendSummary(
             env,
             config,
-            formatSummary(`☀️ OzBargain daily digest — ${local.dateKey}`, summary),
+            formatSummary(
+              `☀️ OzBargain daily digest — ${local.dateKey}`,
+              summary,
+              learningLine ? [learningLine] : [],
+            ),
           );
           sent.push("daily");
         }
@@ -113,10 +142,15 @@ export async function maybeSendSummaries(
         const summary = await repo.summarySince(now - 7 * 86_400, now);
         if (hasActivity(summary)) {
           const startKey = localParts(now - 7 * 86_400, config.timeZone).dateKey;
+          const learningLine = learningDigestLine(summary, config, now);
           await sendSummary(
             env,
             config,
-            formatSummary(`📅 OzBargain weekly summary — ${startKey} → ${local.dateKey}`, summary),
+            formatSummary(
+              `📅 OzBargain weekly summary — ${startKey} → ${local.dateKey}`,
+              summary,
+              learningLine ? [learningLine] : [],
+            ),
           );
           sent.push("weekly");
         }
