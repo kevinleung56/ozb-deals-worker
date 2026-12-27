@@ -2326,6 +2326,81 @@ describe("audit regression fixes", () => {
 });
 
 describe("audit regression fixes 2", () => {
+  it("respects a /limit daily cap override stored in KV", async () => {
+    const { repo, env } = setup();
+    const now = 1_800_000_000;
+    for (const id of [9895, 9896]) {
+      await repo.upsertLiveDeal(
+        liveRecord(id, `Samsung SSD ${id} $149 @ Amazon AU`, now - 200),
+        now - 200,
+      );
+      await repo.saveClassification(
+        id,
+        okResult("alert", 0.9, 4, "electronics") as never,
+        now - 190,
+      );
+      await repo.enqueueNotification(id, now - 100, null);
+    }
+    await repo.setKV("max_pushes_per_day", "1");
+    const { impl } = feedFetch({ timestamp: now - 5, records: [] });
+    const telegram = new FakeTelegram();
+    const config = makeConfig({
+      learningPhaseDays: 0,
+      rssUrl: "",
+      maxPushesPerDay: 15,
+      quietHoursStart: null,
+      quietHoursEnd: null,
+    });
+    const summary = await runCycle(env, now, depsWith(impl, alwaysAlertAi, telegram, config));
+    expect(summary).toMatchObject({ notifications_sent: 1, notifications_suppressed: 1 });
+  });
+
+  it("sends community-hot discovery notifications ahead of regular maybe notifications", async () => {
+    const { repo, env } = setup();
+    const now = 1_800_000_000;
+    await repo.upsertLiveDeal(liveRecord(9893, "Random biscuits $3 @ Coles", now - 200), now - 200);
+    await repo.saveClassification(9893, okResult("maybe", 0.9, 4, "groceries") as never, now - 190);
+    await repo.upsertLiveDeal(
+      liveRecord(9894, "Retro arcade cabinet $499 @ JB Hi-Fi", now - 180),
+      now - 180,
+    );
+    await repo.saveClassification(9894, okResult("ignore", 0.7, 0, "other") as never, now - 170);
+    await repo.enqueueNotification(9893, now - 100, null);
+    await repo.enqueueNotification(
+      9894,
+      now - 50,
+      JSON.stringify({
+        community: {
+          votesUp: 25,
+          votesDown: 1,
+          commentCount: 5,
+          expiresAt: null,
+          fetchedAt: now - 20,
+        },
+        discovery: {
+          trigger: "upvotes",
+          controversial: false,
+          votesUp: 25,
+          votesDown: 1,
+          commentCount: 5,
+          ageSeconds: 600,
+        },
+      }),
+    );
+    const { impl } = feedFetch({ timestamp: now - 5, records: [] });
+    const telegram = new FakeTelegram();
+    const config = makeConfig({
+      learningPhaseDays: 0,
+      rssUrl: "",
+      maxPushesPerDay: 1,
+      quietHoursStart: null,
+      quietHoursEnd: null,
+    });
+    const summary = await runCycle(env, now, depsWith(impl, alwaysAlertAi, telegram, config));
+    expect(summary).toMatchObject({ notifications_sent: 1, notifications_suppressed: 1 });
+    expect(telegram.sentAlerts.map((s) => s.ctx.nodeId)).toEqual([9894]);
+  });
+
   it("sends alerts ahead of low-match maybe notifications when the daily cap is tight", async () => {
     const { repo, env } = setup();
     const now = 1_800_000_000;

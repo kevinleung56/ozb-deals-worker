@@ -52,6 +52,7 @@ export const BOT_COMMANDS: Array<{ command: string; description: string }> = [
   { command: "unavoid", description: "Remove an added avoid" },
   { command: "prefs", description: "Show added preferences and muted stores" },
   { command: "feedback", description: "Show your latest thumbs up/down/mute feedback" },
+  { command: "limit", description: "Show or set the daily alert cap, e.g. /limit 10" },
   { command: "mute", description: "Mute a store forever, or temporarily e.g. /mute Store 7d" },
   { command: "unmute", description: "Allow a muted store again" },
   { command: "mutes", description: "List active muted stores" },
@@ -112,6 +113,7 @@ export const HELP_TEXT = [
   "/unwant <text> or /unavoid <text> — remove an added preference",
   "/prefs — show added preferences and muted stores",
   "/feedback — show your latest 👍 / 👎 / 🔕 feedback",
+  "/limit [1-50|reset] — show or change the daily alert cap",
   "/clear — reset learned data (send /clear confirm)",
   "/mute <store> [7d] — never alert deals from this store (optional duration: m/h/d/w)",
   "/unmute <store> — allow this store again",
@@ -125,7 +127,12 @@ export const HELP_TEXT = [
   "Those taps become examples in future classifications; mutes skip AI entirely.",
 ].join("\n");
 
-function formatStats(s: Record<string, unknown>, config?: AppConfig, now = 0): string {
+function formatStats(
+  s: Record<string, unknown>,
+  config?: AppConfig,
+  now = 0,
+  pushCap?: number,
+): string {
   const obj = (v: unknown): Record<string, number> =>
     typeof v === "object" && v !== null ? (v as Record<string, number>) : {};
   const verdicts = obj(s.verdicts);
@@ -143,7 +150,7 @@ function formatStats(s: Record<string, unknown>, config?: AppConfig, now = 0): s
     `Deals: ${s.deals_total ?? 0} (unclassified: ${s.unclassified ?? 0})`,
     `Verdicts: ${verdictText}`,
     `Notifications: ${noteText}`,
-    `Sent last 24h: ${s.sent_last_24h ?? 0}`,
+    `Sent last 24h: ${s.sent_last_24h ?? 0}${pushCap !== undefined ? ` / ${pushCap}` : ""}`,
     `Classifier calls 24h: ${s.classifier_calls_24h ?? 0} (failures: ${s.classifier_failures_24h ?? 0})`,
     `Feedback: ${s.feedback_total ?? 0} · Mutes: ${s.mutes_total ?? 0} · Preferences: ${s.preferences_total ?? 0}`,
     `Metadata: ${s.meta_total ?? 0} (fresh ${s.meta_fresh ?? 0}) · Prices: ${s.prices_total ?? 0} · Maybe pending: ${s.maybe_pending ?? 0}`,
@@ -441,6 +448,36 @@ async function handleCommand(update: TelegramUpdate, ctx: BotContext): Promise<s
         : `No price history found for the product of #${nodeId}.`;
       break;
     }
+    case "limit": {
+      const stored = await ctx.repo.getIntKV("max_pushes_per_day");
+      const current =
+        stored !== null && stored >= 1 ? Math.min(50, stored) : ctx.config.maxPushesPerDay;
+      const raw = args.trim().toLowerCase();
+      if (!raw) {
+        reply = [
+          `Daily alert cap: ${current}${stored !== null ? " (custom)" : ` (default ${ctx.config.maxPushesPerDay})`}.`,
+          "Use /limit <1-50> to change it or /limit reset to use the default.",
+        ].join("\n");
+        break;
+      }
+      if (raw === "reset") {
+        await ctx.repo.deleteKV("max_pushes_per_day");
+        reply = `Daily alert cap reset to ${ctx.config.maxPushesPerDay}.`;
+        break;
+      }
+      if (!/^\d+$/.test(raw)) {
+        reply = "Usage: /limit <1-50> or /limit reset";
+        break;
+      }
+      const n = Number(raw);
+      if (!Number.isInteger(n) || n < 1 || n > 50) {
+        reply = "Usage: /limit <1-50> or /limit reset";
+        break;
+      }
+      await ctx.repo.setKV("max_pushes_per_day", String(n));
+      reply = `Daily alert cap set to ${n}.`;
+      break;
+    }
     case "clear": {
       if (args.trim().toLowerCase() !== "confirm") {
         reply =
@@ -460,7 +497,10 @@ async function handleCommand(update: TelegramUpdate, ctx: BotContext): Promise<s
       break;
     }
     case "stats": {
-      reply = formatStats(await ctx.repo.stats(ctx.now), ctx.config, ctx.now);
+      const storedCap = await ctx.repo.getIntKV("max_pushes_per_day");
+      const pushCap =
+        storedCap !== null && storedCap >= 1 ? Math.min(50, storedCap) : ctx.config.maxPushesPerDay;
+      reply = formatStats(await ctx.repo.stats(ctx.now), ctx.config, ctx.now, pushCap);
       break;
     }
     default:

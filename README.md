@@ -175,6 +175,7 @@ about them, even when the classifier says `ignore` for your taste. Evaluated fro
 | `/unwant <text>` / `/unavoid <text>` | Remove an added entry (case-insensitive exact text) |
 | `/prefs` | Show added wants/avoids and muted stores |
 | `/feedback` | Show your latest 10 👍/👎/🔕 feedback records |
+| `/limit [1-50\|reset]` | Show or change the daily alert cap override stored in D1 `kv` (`reset` returns to `MAX_PUSHES_PER_DAY`) |
 | `/clear confirm` | Delete all feedback, wants/avoids and mutes and restart the 14-day learning phase (`/clear` alone only shows a warning) |
 | `/mute <store> [duration]` | Never classify or alert deals from this store; optional duration like `7d`/`12h`/`30m`/`2w` makes it temporary (default permanent) |
 | `/unmute <store>` | Remove from mute list (case-insensitive) |
@@ -182,7 +183,7 @@ about them, even when the classifier says `ignore` for your taste. Evaluated fro
 | `/undo` | Undo your most recent feedback (also unmutes if it was a 🔕 tap) |
 | `/why <nodeId>` | Show verdict, confidence, match/category, model, reason, price history and alert status/suppression reason (node id or OzBargain URL) |
 | `/forgetprice <nodeId>` | Clear the product price-history baseline for that deal's product |
-| `/stats` | Pipeline/deal/feedback counters, `Discovery pushes`, and `Learning phase: day N of 14 (ends …)` or `off` |
+| `/stats` | Pipeline/deal/feedback counters, `Discovery pushes`, `Sent last 24h: X / cap`, and `Learning phase: day N of 14 (ends …)` or `off` |
 
 ### Habit learning
 
@@ -222,7 +223,7 @@ Edit the `worker.env` bindings in `cloudflare.config.ts` (re-deploy with `npx cf
 | --- | --- | --- |
 | `CLASSIFIER_MODEL` | `@cf/mistralai/mistral-small-3.1-24b-instruct` | Any Workers AI chat model; falls back to retry without `response_format` if the model rejects JSON schema. `GET /admin/smoke?model=...&title=...` tests a model/title without writing to D1 |
 | `ALERT_MIN_CONFIDENCE` | `0.6` | Push only `verdict=alert` at or above this confidence |
-| `MAX_PUSHES_PER_DAY` | `15` | Rolling 24 h cap on Telegram pushes (all modes, including discovery pushes) |
+| `MAX_PUSHES_PER_DAY` | `15` | Rolling 24 h cap on Telegram pushes (all modes, including discovery pushes); `/limit <1-50>` can override it from chat |
 | `LEARNING_PHASE_DAYS` | `14` | Days after first run or `/clear confirm` with a permissive prompt and both `alert` and `maybe` pushed; `0` disables (0–365) |
 | `HOT_WINDOW_MINUTES` | `60` | Window after posting for community-hot evaluation and always-push raw upvotes (5–240) |
 | `HOT_FAST_MINUTES` | `30` | Fast window for net-vote and comment-supported triggers (1–240, capped to the hot window) |
@@ -309,9 +310,10 @@ cycle:
    classification or a metadata change (with a 5-minute sweep as a safety net for out-of-band changes like an unmute).
    Any deal meeting a hot condition is queued (or marked `suppressed` with a `hot discovery: …` reason if the duplicate
    or new-low price gate blocks it); the lane never bypasses muted stores, quiet hours or the daily cap.
-5. Flushes due `notifications` using one joined query for context: enforces the rolling-24 h push cap (over-cap alerts
-   are marked `suppressed`), suppresses alerts for stores muted before delivery, re-checks deal expiry, sends via
-   Telegram, retries failures with backoff, and marks permanently failed after `MAX_PUSH_ATTEMPTS`. During the learning phase alerts carry the onboarding hint. During
+5. Flushes due `notifications` using one joined query for context, in priority order (`alert` before `maybe`, then
+   higher match score/confidence) so a tight daily cap favours the strongest deals: enforces the rolling-24 h push cap
+   (over-cap alerts are marked `suppressed`), suppresses alerts for stores muted before delivery, re-checks deal
+   expiry, sends via Telegram, retries failures with backoff, and marks permanently failed after `MAX_PUSH_ATTEMPTS`. During the learning phase alerts carry the onboarding hint. During
    local quiet hours nothing is sent and the due-notification query is skipped; pending notifications wait and go out
    when the window ends.
 6. Releases the lock.
@@ -366,8 +368,9 @@ cycle:
   dry runs skip promotion/queueing. Clear `alert` matches still go out immediately. A `maybe` pushed during the learning
   phase has no pending recheck; if the discovery lane queues a notification for a pending `maybe`, that recheck row is
   marked `discovery` instead of promoting again.
-- **Alert visibility:** alert messages include fresh community votes/comments/expiry and a `New low: $X vs $Y (#node)`
-  line when applicable; each alert has a `❓ Why?` button (shows verdict/confidence/reason toast) and `/why <nodeId>`
+- **Alert visibility:** alert messages include the short model reason line, fresh community votes/comments/expiry and a
+  `New low: $X vs $Y (#node)` line when applicable; each alert has a `❓ Why?` button (shows verdict/confidence/reason
+  toast) and `/why <nodeId>`
   shows price history plus alert status/suppression reason.
 - **Health/stats:** `/admin/stats` includes `deal_meta` total/fresh/expired, `product_prices` total, price-gated
   suppressions and pending maybe-rechecks. Health alerts also fire on repeated RSS metadata failures (including the
@@ -416,8 +419,9 @@ your most recent signals; `/stats` shows the learning-phase day/status and disco
   `Australia/Sydney`), `flushNotifications` leaves due alerts pending instead of sending them. At `QUIET_HOURS_END` the
   next cycle sends them normally, with buttons, subject to the usual daily cap. Nothing is discarded.
 - **Daily digest:** at `DIGEST_HOUR` local (default 08:00) the cron heartbeat sends one HTML summary message for the
-  last 24 h — new deals, alerts sent, verdict counts, up to 8 clickable alert titles and feedback counts. A quiet period
-  with no activity is skipped silently. Guarded by `kv` key `digest_sent_date` so it sends once per local date.
+  last 24 h — new deals, alerts sent, verdict counts, up to 8 clickable alert titles, daily-cap-suppressed count when
+  non-zero and feedback counts. A quiet period with no activity is skipped silently. Guarded by `kv` key
+  `digest_sent_date` so it sends once per local date.
 - **Weekly summary:** on `WEEKLY_SUMMARY_DAY` at `WEEKLY_SUMMARY_HOUR` local (default Monday 09:00) it sends the same
   summary (with clickable links) over the last 7 days (`weekly_sent_date`). `DIGEST_HOUR` / `WEEKLY_SUMMARY_DAY` blank
   disables them. Titles and links are HTML-escaped before sending.

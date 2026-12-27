@@ -206,6 +206,35 @@ describe("scheduled summaries", () => {
     );
   });
 
+  it("reports how many notifications the daily cap suppressed", async () => {
+    const db = new MemoryD1();
+    const repo = new Repo(db.asD1());
+    const now = Date.UTC(2026, 11, 25, 21, 0, 0) / 1000;
+    await repo.upsertLiveDeal(
+      {
+        nodeId: 9751,
+        title: "Samsung SSD $149 @ Amazon AU",
+        permalink: "https://www.ozbargain.com.au/node/9751",
+        dealType: "Deal",
+        action: "Post",
+        postedTs: now - 3600,
+        author: "",
+      },
+      now - 3600,
+    );
+    await repo.suppressDiscoveryNotification(9751, now - 600, "daily push cap reached");
+    const fetchMock = mockTelegram();
+    const config = makeConfig({
+      digestHour: 8,
+      weeklySummaryWeekday: null,
+      weeklySummaryHour: null,
+    });
+    await maybeSendSummaries({ DB: db.asD1() } as unknown as Env, config, now);
+    const [, init] = fetchMock.mock.calls[0] as unknown as [string, RequestInit];
+    const body = JSON.parse(String(init.body)) as { text: string };
+    expect(body.text).toContain("Suppressed by daily cap: 1");
+  });
+
   it("escapes deal titles and links in digest HTML", async () => {
     const db = new MemoryD1();
     const repo = new Repo(db.asD1());

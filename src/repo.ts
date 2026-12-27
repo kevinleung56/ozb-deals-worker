@@ -45,6 +45,7 @@ export interface PeriodSummary {
   alerts: SummaryAlert[];
   verdicts: Record<string, number>;
   feedback: { like: number; nope: number; mute: number };
+  suppressedByCap: number;
 }
 
 export interface HotDiscoveryCandidate {
@@ -1155,7 +1156,11 @@ export class Repo {
          LEFT JOIN deal_meta m ON m.node_id = n.node_id
          WHERE n.status = 'pending' AND n.next_attempt_ts <= ?
          ORDER BY
-           CASE COALESCE(c.verdict, '') WHEN 'alert' THEN 0 ELSE 1 END ASC,
+           CASE
+             WHEN COALESCE(c.verdict, '') = 'alert' THEN 0
+             WHEN instr(COALESCE(n.alert_context, ''), '"discovery":') > 0 THEN 1
+             ELSE 2
+           END ASC,
            COALESCE(c.match_score, 0) DESC,
            COALESCE(c.verdict_confidence, 0) DESC,
            n.created_at ASC,
@@ -1972,37 +1977,48 @@ export class Repo {
   // ------------------------------------------------------------------ stats
   /** Activity counts for digests/summaries over [sinceTs, untilTs]. */
   async summarySince(sinceTs: number, untilTs: number): Promise<PeriodSummary> {
-    const [dealsRes, sentRes, alertListRes, verdictsRes, feedbackRes] = await this.db.batch([
-      this.db
-        .prepare("SELECT COUNT(*) AS n FROM deals WHERE first_seen_at >= ? AND first_seen_at <= ?")
-        .bind(sinceTs, untilTs),
-      this.db
-        .prepare(
-          "SELECT COUNT(*) AS n FROM notifications WHERE status = 'sent' AND sent_at >= ? AND sent_at <= ?",
-        )
-        .bind(sinceTs, untilTs),
-      this.db
-        .prepare(
-          `SELECT n.node_id AS node_id, d.title AS title, d.permalink AS permalink
+    const [dealsRes, sentRes, alertListRes, verdictsRes, feedbackRes, capRes] = await this.db.batch(
+      [
+        this.db
+          .prepare(
+            "SELECT COUNT(*) AS n FROM deals WHERE first_seen_at >= ? AND first_seen_at <= ?",
+          )
+          .bind(sinceTs, untilTs),
+        this.db
+          .prepare(
+            "SELECT COUNT(*) AS n FROM notifications WHERE status = 'sent' AND sent_at >= ? AND sent_at <= ?",
+          )
+          .bind(sinceTs, untilTs),
+        this.db
+          .prepare(
+            `SELECT n.node_id AS node_id, d.title AS title, d.permalink AS permalink
            FROM notifications n
            JOIN deals d ON d.node_id = n.node_id
            WHERE n.status = 'sent' AND n.sent_at >= ? AND n.sent_at <= ?
            ORDER BY n.sent_at DESC LIMIT 20`,
-        )
-        .bind(sinceTs, untilTs),
-      this.db
-        .prepare(
-          `SELECT verdict, COUNT(*) AS n FROM classifications
+          )
+          .bind(sinceTs, untilTs),
+        this.db
+          .prepare(
+            `SELECT verdict, COUNT(*) AS n FROM classifications
            WHERE classified_at >= ? AND classified_at <= ? AND verdict IN ('alert', 'maybe', 'ignore')
            GROUP BY verdict`,
-        )
-        .bind(sinceTs, untilTs),
-      this.db
-        .prepare(
-          "SELECT signal, COUNT(*) AS n FROM feedback WHERE created_at >= ? AND created_at <= ? GROUP BY signal",
-        )
-        .bind(sinceTs, untilTs),
-    ]);
+          )
+          .bind(sinceTs, untilTs),
+        this.db
+          .prepare(
+            "SELECT signal, COUNT(*) AS n FROM feedback WHERE created_at >= ? AND created_at <= ? GROUP BY signal",
+          )
+          .bind(sinceTs, untilTs),
+        this.db
+          .prepare(
+            `SELECT COUNT(*) AS n FROM notifications
+           WHERE status = 'suppressed' AND error = 'daily push cap reached'
+             AND created_at >= ? AND created_at <= ?`,
+          )
+          .bind(sinceTs, untilTs),
+      ],
+    );
     const first = <T>(res: D1Result<T> | undefined): T | undefined => rowsOf(res)[0];
     const verdicts: Record<string, number> = {};
     for (const row of rowsOf(verdictsRes as D1Result<{ verdict: string; n: number }>)) {
@@ -2026,6 +2042,7 @@ export class Repo {
       })),
       verdicts,
       feedback,
+      suppressedByCap: Number(first(capRes as D1Result<{ n: number }>)?.n ?? 0),
     };
   }
 

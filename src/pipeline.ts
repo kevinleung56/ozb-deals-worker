@@ -54,6 +54,7 @@ export const CYCLE_KV_KEYS = [
   "rss_sync_state",
   "meta_failure_count",
   "discovery_swept_at",
+  "max_pushes_per_day",
 ];
 
 // Even if no deal/meta/classification changed, re-run discovery this often.
@@ -673,9 +674,12 @@ async function flushNotifications(
   }
 
   // The onboarding learning phase no longer changes the push cap: it always
-  // uses MAX_PUSHES_PER_DAY and only affects the prompt, push rule and hint.
+  // uses the daily cap (optionally overridden from Telegram via /limit) and
+  // only affects the prompt, push rule and hint.
   const learningMode = learning.active;
-  const pushCap = config.maxPushesPerDay;
+  const capOverride = await repo.getIntKV("max_pushes_per_day");
+  const pushCap =
+    capOverride !== null && capOverride >= 1 ? Math.min(50, capOverride) : config.maxPushesPerDay;
 
   const mutedKeys = new Set((await repo.listMutes(now)).map((mute) => mute.merchant_key));
   let sentLast24h = await repo.countSentSince(now - 86400);

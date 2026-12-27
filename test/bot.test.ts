@@ -460,6 +460,27 @@ describe("Telegram commands", () => {
     expect(telegram.texts[2].text).toContain("Also unmuted Harvey Norman.");
   });
 
+  it("shows and updates the daily alert cap with /limit", async () => {
+    const { repo, telegram, ctxFor } = await setup({ maxPushesPerDay: 15 });
+
+    await handleTelegramUpdate(commandUpdate("/limit"), ctxFor());
+    expect(telegram.texts[0].text).toContain("Daily alert cap: 15");
+
+    await handleTelegramUpdate(commandUpdate("/limit 5"), ctxFor());
+    expect(telegram.texts[1].text).toContain("Daily alert cap set to 5");
+    expect(await repo.getIntKV("max_pushes_per_day")).toBe(5);
+
+    await handleTelegramUpdate(commandUpdate("/limit 99"), ctxFor());
+    expect(telegram.texts[2].text).toContain("Usage: /limit <1-50>");
+
+    await handleTelegramUpdate(commandUpdate("/stats"), ctxFor());
+    expect(telegram.texts[3].text).toContain("Sent last 24h: 0 / 5");
+
+    await handleTelegramUpdate(commandUpdate("/limit reset"), ctxFor());
+    expect(telegram.texts[4].text).toContain("Daily alert cap reset to 15");
+    expect(await repo.getKV("max_pushes_per_day")).toBeNull();
+  });
+
   it("reports stats and handles unknown commands and plain text", async () => {
     const { repo, telegram, ctxFor } = await setup();
     await seedAlert(repo, 1010, "Samsung SSD $149 @ Amazon AU");

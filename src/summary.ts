@@ -26,10 +26,13 @@ function formatSummary(header: string, summary: PeriodSummary): string {
     `New deals: ${summary.newDeals} · Alerts sent: ${summary.alertsSent}`,
     `Verdicts: alert ${summary.verdicts.alert ?? 0} · maybe ${summary.verdicts.maybe ?? 0} · ignore ${summary.verdicts.ignore ?? 0}`,
   ];
-  const footerLines = [
-    "",
+  const footerLines = [""];
+  if (summary.suppressedByCap > 0) {
+    footerLines.push(`Suppressed by daily cap: ${summary.suppressedByCap}`);
+  }
+  footerLines.push(
     `Feedback: 👍 ${summary.feedback.like} · 👎 ${summary.feedback.nope} · 🔕 ${summary.feedback.mute}`,
-  ];
+  );
   const alertLines = summary.alerts.slice(0, 8).map((alert) => {
     const link = alert.permalink || `https://www.ozbargain.com.au/node/${alert.nodeId}`;
     return `• <a href="${htmlEscape(link)}">${htmlEscape(truncate(alert.title, 100))}</a>`;
