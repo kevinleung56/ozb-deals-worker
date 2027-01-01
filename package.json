@@ -20,7 +20,7 @@
     "cf-typegen": "cf workers types"
   },
   "devDependencies": {
-    "@cloudflare/workers-types": "^5.20261223.1",
+    "@cloudflare/workers-types": "^5.20261225.1",
     "@eslint/js": "^10.0.1",
     "cf": "^1.4.0",
     "eslint": "^10.17.0",
